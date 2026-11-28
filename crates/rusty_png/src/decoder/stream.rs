@@ -244,7 +244,7 @@ pub(crate) enum FormatErrorInner {
     // Errors specific to the IDAT/fdAT chunks.
     /// The compression of the data stream was faulty.
     CorruptFlateStream {
-        err: fdeflate::DecompressionError,
+        err: crate::flate::DecompressionError,
     },
     /// The image data chunk was too short for the expected pixel count.
     NoMoreImageData,
@@ -1548,17 +1548,17 @@ impl StreamingDecoder {
             }
         }
 
-        match fdeflate::decompress_to_vec_bounded(buf, self.limits.bytes) {
+        match crate::flate::decompress_to_vec_bounded(buf, self.limits.bytes) {
             Ok(profile) => {
                 self.limits.reserve_bytes(profile.len())?;
                 info.icc_profile = Some(Cow::Owned(profile));
             }
-            Err(fdeflate::BoundedDecompressionError::DecompressionError { inner: err }) => {
+            Err(crate::flate::BoundedDecompressionError::DecompressionError { inner: err }) => {
                 return Err(DecodingError::Format(
                     FormatErrorInner::CorruptFlateStream { err }.into(),
                 ))
             }
-            Err(fdeflate::BoundedDecompressionError::OutputTooLarge { .. }) => {
+            Err(crate::flate::BoundedDecompressionError::OutputTooLarge) => {
                 return Err(DecodingError::LimitsExceeded);
             }
         }

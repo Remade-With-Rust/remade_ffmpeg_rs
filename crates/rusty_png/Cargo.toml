@@ -37,18 +37,18 @@ name = "rusty_png"
 path = "src/lib.rs"
 
 [features]
-# `zlib-rs` is ON by default. Measured, single core, ABBA, z = 3.87 unless noted:
+# DEFLATE (inflate everywhere; deflate at `Default`/`Best` and for text and
+# iCCP chunks) is rusty_zlib, the house pure-Rust zlib: a fork of zlib-rs
+# 0.6.9 whose output is byte-identical to the flate2 + zlib-rs path this
+# crate shipped by default. `Compression::Fast` stays on fdeflate's own
+# encoder (its bytes are its own; no zlib reproduces them).
 #
+# The old `zlib-rs` measurement, still the reason zlib-rs's lineage wins:
 #   Compression::Default — zlib-rs faster on 13/13 images (1.26-2.72x), size
 #     within +-4.4%. Strictly dominates; no content class loses.
 #   Compression::Best    — photographic: faster (1.68-2.36x) AND smaller.
 #     Real graphics: SMALLER on 9/9 (-1.28% to -7.61%) but SLOWER on 5/9
-#     (0.62-0.88x). That is not a regression: it reaches sizes miniz_oxide
-#     cannot reach at any speed (gfx_diagram 198,896 B vs 215,275 B), and
-#     spending time for size is what `Best` exists to do.
-#
-# The speed sign-flip at `Best` is real and reproduced on real content — it is
-# recorded rather than averaged away. See WHYS.md.
+#     (0.62-0.88x) than miniz_oxide. See WHYS.md.
 default = ["zlib-rs"]
 # Exposes internal kernels (unfilter, expand_paletted) so benchmarks and the
 # scalar-oracle A/B tests can reach them. Upstream calls this `benchmarks`.
@@ -72,26 +72,18 @@ profile = []
 # so blocks are sized >= PAR_MIN_BLOCK and small images simply stay serial.
 parallel = []
 
-# ---------------------------------------------------------------------------
-# DEFLATE backend. This is the measured hot spot, not the PNG layer.
-#
-# At a matched output size, ffmpeg's PNG encoder (zlib) beat this crate's
-# `Compression::Default`/`Best` path by 2.6-4.4x on an 8.3 MPx frame, and the
-# PNG-specific work (filtering) was a minor share -- the DEFLATE stream is where
-# the time goes. Upstream routes those levels through `flate2`, whose default
-# backend is `miniz_oxide`.
-#
-# `zlib-rs` is flate2's PURE-RUST zlib rewrite (it maps to flate2's `any_zlib`,
-# NOT `any_c_zlib`), so selecting it keeps the no-C/no-FFI property this project
-# exists for. Off by default until it is measured here.
-zlib-rs = ["flate2/zlib-rs"]
+# Kept so `features = ["zlib-rs"]` and `default-features = false` still
+# resolve. It selects nothing now: rusty_zlib is the only zlib (it is the
+# zlib-rs lineage, pure Rust, no C/FFI), and the miniz_oxide fallback that
+# `default-features = false` used to select is gone.
+zlib-rs = []
 
 [dependencies]
 bitflags = "1.0"
 crc32fast = "1.2.0"
+# `Compression::Fast` only (fdeflate's encoder and its stored-block fallback).
 fdeflate = "0.3.3"
-flate2 = "1.0.11"
-miniz_oxide = { version = "0.8", features = ["simd"] }
+rusty_zlib = "0.1.3"
 # Adler-32 for the hand-assembled zlib container in the parallel path.
 simd-adler32 = "0.3"
 
