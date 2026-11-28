@@ -254,7 +254,11 @@ pub(crate) fn decompress_to_vec_bounded(
     let mut filled = 0usize;
     loop {
         let (i, o) = (d.total_in(), d.total_out());
-        let r = d.decompress(&input[i as usize..], &mut out[filled..], InflateFlush::NoFlush);
+        let r = d.decompress(
+            &input[i as usize..],
+            &mut out[filled..],
+            InflateFlush::NoFlush,
+        );
         filled += (d.total_out() - o) as usize;
         if filled > maxlen {
             return Err(E::OutputTooLarge);

@@ -105,8 +105,8 @@
 
 #![warn(missing_docs)]
 
-use crate::{chunk, encoder, DecodingError, EncodingError};
 use crate::flate::{BoundedDecompressionError, ZlibWriter as ZlibEncoder};
+use crate::{chunk, encoder, DecodingError, EncodingError};
 use std::{convert::TryFrom, io::Write};
 
 /// Default decompression limit for compressed text chunks.
@@ -288,7 +288,8 @@ impl ZTXtChunk {
     pub fn decompress_text_with_limit(&mut self, limit: usize) -> Result<(), DecodingError> {
         match &self.text {
             OptCompressed::Compressed(v) => {
-                let uncompressed_raw = match crate::flate::decompress_to_vec_bounded(&v[..], limit) {
+                let uncompressed_raw = match crate::flate::decompress_to_vec_bounded(&v[..], limit)
+                {
                     Ok(s) => s,
                     Err(BoundedDecompressionError::OutputTooLarge) => {
                         return Err(DecodingError::from(

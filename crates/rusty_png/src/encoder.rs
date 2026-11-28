@@ -3,8 +3,8 @@ use io::{Read, Write};
 use ops::{Deref, DerefMut};
 use std::{borrow, error, fmt, io, mem, ops, result};
 
-use crc32fast::Hasher as Crc32;
 use crate::flate::ZlibWriter as ZlibEncoder;
+use crc32fast::Hasher as Crc32;
 
 use crate::chunk::{self, ChunkType};
 use crate::common::{

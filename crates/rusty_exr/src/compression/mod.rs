@@ -286,7 +286,11 @@ pub(crate) fn deflate(data: &[u8], deflater: crate::Deflate) -> Vec<u8> {
             loop {
                 let consumed = usize::try_from(c.total_in()).unwrap_or(n).min(n);
                 let status = c
-                    .compress_vec(&data[consumed..], &mut out, rusty_zlib::DeflateFlush::Finish)
+                    .compress_vec(
+                        &data[consumed..],
+                        &mut out,
+                        rusty_zlib::DeflateFlush::Finish,
+                    )
                     .expect("in-memory deflate cannot fail");
                 if status == rusty_zlib::Status::StreamEnd {
                     break out;
