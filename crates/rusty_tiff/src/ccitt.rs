@@ -786,7 +786,10 @@ pub(crate) fn decode_append(
 
 /// [`decode_append`], returning the rows decoded, the bit position the last
 /// one ended at and (Group 3) how many rows had an EOL code before them.
-#[inline]
+// In line, so `decode_append` compiles to the loop it was before this was
+// split out of it (the extra results are dead there).
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn decode_core(
     data: &[u8],
     opts: &Options,
