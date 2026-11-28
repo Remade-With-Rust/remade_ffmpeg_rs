@@ -2,7 +2,8 @@
 
 Pure-Rust TIFF and BigTIFF decoder and encoder, including the TIFF layer DNG
 is built on. `#![forbid(unsafe_code)]`, no C, no `*-sys`; Deflate goes through
-flate2's pure-Rust zlib-rs backend and JPEG-in-TIFF through the house
+the house [`rusty_zlib`](https://crates.io/crates/rusty_zlib) (a pure-Rust
+zlib-rs fork, byte-identical output) and JPEG-in-TIFF through the house
 [`rusty_jpeg`](https://crates.io/crates/rusty_jpeg).
 
 ## What is verified

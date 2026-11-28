@@ -1,7 +1,8 @@
-//! Deflate (compression 8 and 32946) through flate2's pure-Rust zlib-rs
-//! backend. Both codes carry a zlib-wrapped stream.
+//! Deflate (compression 8 and 32946) through `rusty_zlib`, the house
+//! pure-Rust zlib (a fork of zlib-rs with byte-identical output). Both codes
+//! carry a zlib-wrapped stream.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use rusty_zlib::{Deflate as Compress, DeflateFlush, Inflate as Decompress, InflateFlush, Status};
 
 use crate::error::{TiffError, TiffResult};
 
@@ -15,9 +16,9 @@ pub(crate) fn decode(data: &[u8], out: &mut [u8]) -> TiffResult<()> {
 }
 
 /// Inflate exactly `n` bytes onto the end of `out`, straight into its spare
-/// capacity (no zero-fill first: flate2 1.1.11 and later hand zlib-rs the
-/// spare capacity uninitialised; 1.1.9 zero-filled all of it on every call,
-/// which is why the manifest asks for 1.1.11). Capacity is reserved for
+/// capacity (no zero-fill first: `rusty_zlib`'s `decompress_vec` hands the
+/// inflater the spare capacity uninitialised, as flate2 1.1.11 did; flate2
+/// 1.1.9 zero-filled all of it on every call). Capacity is reserved for
 /// `n` more, so a decompression bomb costs at most `n` bytes beyond room
 /// the caller already holds: the inflater writes into all of the spare
 /// capacity, which for a tile band (reserved once for the whole band) is
@@ -51,7 +52,7 @@ pub(crate) fn decode_append(
             d.reset(zlib);
             d
         }
-        None => state.insert(Decompress::new(zlib)),
+        None => state.insert(Decompress::new(zlib, 15)),
     };
     loop {
         if out.len() >= target {
@@ -61,7 +62,7 @@ pub(crate) fn decode_append(
         let in_before = d.total_in();
         let out_before = out.len();
         let ip = in_before as usize;
-        let status = match d.decompress_vec(&data[ip..], out, FlushDecompress::None) {
+        let status = match d.decompress_vec(&data[ip..], out, InflateFlush::NoFlush) {
             Ok(s) => s,
             // The trailing Adler-32 is checked only after the whole payload
             // has inflated: a failed check with every byte already out
@@ -73,14 +74,15 @@ pub(crate) fn decode_append(
             }
             // A failed check on a payload that did not fully inflate keeps
             // what did and zero-fills the rest, as the `tiff` crate does.
-            Err(e) if e.to_string().contains("data check") => {
+            Err(_) if inflate_message(d).contains("data check") => {
                 let real = out.len() - base;
                 out.resize(target, 0);
                 return Ok(real);
             }
-            Err(e) => {
+            Err(_) => {
                 let produced = d.total_out();
-                return Err(inflate_error(&e, d, zlib, data, produced));
+                let msg = inflate_message(d);
+                return Err(inflate_error(msg, d, zlib, data, produced));
             }
         };
         let progressed = d.total_in() != in_before || out.len() != out_before;
@@ -114,6 +116,16 @@ pub(crate) fn decode_append(
     }
 }
 
+/// The inflater's last error worded as flate2 worded it ("deflate
+/// decompression error: <zlib's message>"), so diagnostics read exactly as
+/// they did before the move to `rusty_zlib`.
+fn inflate_message(d: &Decompress) -> String {
+    match d.error_message() {
+        Some(m) => format!("deflate decompression error: {m}"),
+        None => "deflate decompression error".to_string(),
+    }
+}
+
 /// The error for a chunk the inflater refused, with zlib's own message.
 ///
 /// zlib-rs (0.6.x) loses the message of an error found by its fast loop,
@@ -136,13 +148,12 @@ pub(crate) fn decode_append(
 /// output the failed pass reached (`produced`), so it costs at most that
 /// chunk's inflate once more.
 fn inflate_error(
-    e: &flate2::DecompressError,
+    msg: String,
     d: &mut Decompress,
     zlib: bool,
     data: &[u8],
     produced: u64,
 ) -> TiffError {
-    let msg = e.to_string();
     let msg = if msg.contains("repeated call with bad state") {
         slow_loop_error(d, zlib, data, produced).unwrap_or(msg)
     } else {
@@ -164,8 +175,8 @@ fn slow_loop_error(d: &mut Decompress, zlib: bool, data: &[u8], produced: u64) -
             return None;
         }
         let rest = data.get(i as usize..)?;
-        match d.decompress(rest, &mut window, FlushDecompress::None) {
-            Err(e) => return Some(e.to_string()),
+        match d.decompress(rest, &mut window, InflateFlush::NoFlush) {
+            Err(_) => return Some(inflate_message(d)),
             Ok(Status::StreamEnd) => return None,
             Ok(_) if d.total_in() == i && d.total_out() == o => return None,
             Ok(_) => {}
@@ -193,7 +204,7 @@ pub(crate) struct DeflateEncoder {
 impl DeflateEncoder {
     pub(crate) fn new(level: u32) -> Self {
         Self {
-            c: Compress::new(Compression::new(level.min(9)), true),
+            c: Compress::new(level.min(9) as i32, true, 15),
         }
     }
 
@@ -215,7 +226,7 @@ fn encode_with(c: &mut Compress, data: &[u8]) -> Vec<u8> {
             out.reserve(out.capacity().max(4096));
         }
         let st = c
-            .compress_vec(&data[ip..], &mut out, FlushCompress::Finish)
+            .compress_vec(&data[ip..], &mut out, DeflateFlush::Finish)
             .unwrap_or(Status::StreamEnd);
         if st == Status::StreamEnd {
             break;
@@ -361,7 +372,7 @@ mod tests {
         // replay recovers the real message.
         let stream = too_far_back_stream();
         for n in [64, 259, 260, 4096, 1 << 20] {
-            for state in [&mut None, &mut Some(Decompress::new(true))] {
+            for state in [&mut None, &mut Some(Decompress::new(true, 15))] {
                 let e = decode_append(&stream, &mut Vec::new(), n, state).unwrap_err();
                 let msg = e.to_string();
                 assert!(
