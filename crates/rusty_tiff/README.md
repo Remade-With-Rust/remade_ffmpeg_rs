@@ -219,8 +219,9 @@ its row, the rest of the row is white, Group 3 resumes at the next EOL code,
 and data that ends early leaves the rest of the image white. Every repair is
 listed as a warning (`Decoding::warnings`, `Decoder::warnings()`); data the
 strict rules accept, and libtiff reads the same way, decodes as in strict
-mode with no warnings. On 21,000 damaged copies of libtiff-written faxes the
-lenient output equals libtiff's pixel for pixel (see the PR that added it).
+mode with no warnings. On 32,639 damaged copies of fax TIFFs (cut and
+bit-flipped) the lenient output equals libtiff 4.7's pixel for pixel in all
+but 41, each a strip whose only EOL code was destroyed (see #267 for the tables).
 
 ## Scope
 
