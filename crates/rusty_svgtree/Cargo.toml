@@ -33,7 +33,7 @@ fonts = ["text", "dep:fontdb", "dep:harfrust", "dep:skrifa"]
 
 [dependencies]
 rusty_raster.workspace = true
-rusty_xml = "0.10.6"
+rusty_xml = "0.11"
 rusty_png = { workspace = true, optional = true }
 rusty_jpeg = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
