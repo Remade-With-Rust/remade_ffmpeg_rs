@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_tiff-v0.1.11...rusty_tiff-v0.1.12) - 2026-11-28
+
+### Added
+
+- *(rusty_tiff)* lenient CCITT mode (libtiff's recovery) and bytes consumed ([#267](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/267))
+- rusty_zlib 0.1.4 compat encoders retire miniz_oxide and fdeflate from the house crates ([#266](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/266))
+- rusty_zlib replaces flate2/zlib-rs, fdeflate decode and miniz inflate in the house image crates ([#264](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/264))
+
 ### Added
 
 - *(ccitt)* `Recovery::Lenient`: decode damaged fax data the way libtiff 4.7 does (a bad code ends its row, Group 3 resumes at the next EOL, data that ends early leaves the rest white), every repair reported as a `Warning`. Through `ccitt::decode_with`, `FilterOptions::recovery` and `Limits::ccitt_recovery` with `Decoder::warnings()`. Strict stays the default and its output is unchanged.

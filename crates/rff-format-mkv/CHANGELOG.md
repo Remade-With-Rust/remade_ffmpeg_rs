@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-mkv-v0.9.7...rff-format-mkv-v0.9.8) - 2026-11-28
+
+### Added
+
+- rusty_zlib replaces flate2/zlib-rs, fdeflate decode and miniz inflate in the house image crates ([#264](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/264))
+
 ## [0.9.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-mkv-v0.9.0...rff-format-mkv-v0.9.1) - 2026-11-25
 
 ### Added

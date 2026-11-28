@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_exr-v0.2.3...rusty_exr-v0.2.4) - 2026-11-28
+
+### Added
+
+- rusty_zlib 0.1.4 compat encoders retire miniz_oxide and fdeflate from the house crates ([#266](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/266))
+- rusty_zlib replaces flate2/zlib-rs, fdeflate decode and miniz inflate in the house image crates ([#264](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/264))
+
 ## [0.2.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_exr-v0.2.2...rusty_exr-v0.2.3) - 2026-11-28
 
 ### Added

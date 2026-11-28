@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-heif-v0.9.7...rff-format-heif-v0.9.8) - 2026-11-28
+
+### Added
+
+- *(heif)* decode 4:2:2 and 4:4:4 HEIC/HEIF (sync rusty_h265 range extensions) ([#262](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/262))
+
 ## [0.9.5](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-heif-v0.9.4...rff-format-heif-v0.9.5) - 2026-11-27
 
 ### Added
