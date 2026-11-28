@@ -267,38 +267,35 @@ pub(crate) fn gunzip(data: &[u8], max: u64) -> Option<Vec<u8>> {
 /// it took.
 #[cfg(feature = "svgz")]
 fn inflate(data: &[u8], max: usize) -> Option<(Vec<u8>, usize)> {
-    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
-    use miniz_oxide::inflate::TINFLStatus;
-    let mut state = Box::<DecompressorOxide>::default();
-    let mut out = vec![
-        0u8;
-        data.len()
-            .saturating_mul(2)
-            .clamp(1024, 1 << 26)
-            .min(max.max(1))
-    ];
-    let (mut read, mut written) = (0, 0);
+    let mut d = rusty_zlib::Inflate::new(false, 15);
+    // One byte past `max` tells "exactly `max`" from "more than `max`".
+    let cap = max.saturating_add(1);
+    let mut out = vec![0u8; data.len().saturating_mul(2).clamp(1024, 1 << 26).min(cap)];
+    let mut written = 0usize;
     loop {
-        let (status, r, w) = decompress(
-            &mut state,
-            &data[read..],
-            &mut out,
-            written,
-            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-        );
-        read += r;
-        written += w;
-        match status {
-            TINFLStatus::Done => {
-                out.truncate(written);
-                return Some((out, read));
-            }
-            TINFLStatus::HasMoreOutput if out.len() < max => {
-                let len = out.len().saturating_mul(2).min(max);
-                out.try_reserve_exact(len - out.len()).ok()?;
-                out.resize(len, 0);
-            }
-            _ => return None,
+        let (i, o) = (d.total_in(), d.total_out());
+        let status = d
+            .decompress(
+                data.get(i as usize..)?,
+                &mut out[written..],
+                rusty_zlib::InflateFlush::NoFlush,
+            )
+            .ok()?;
+        written += (d.total_out() - o) as usize;
+        if written > max {
+            return None;
+        }
+        if status == rusty_zlib::Status::StreamEnd {
+            out.truncate(written);
+            return Some((out, d.total_in() as usize));
+        }
+        if written == out.len() {
+            let len = out.len().saturating_mul(2).min(cap);
+            out.try_reserve_exact(len - out.len()).ok()?;
+            out.resize(len, 0);
+        } else if d.total_in() == i && d.total_out() == o {
+            // Out of input before the end of the stream.
+            return None;
         }
     }
 }
@@ -569,10 +566,24 @@ mod tests {
     fn gzip(data: &[u8], flags: u8, extra: &[u8]) -> Vec<u8> {
         let mut out = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 255];
         out.extend_from_slice(extra);
-        out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(data, 6));
+        out.extend_from_slice(&raw_deflate(data));
         out.extend_from_slice(&crc32(data).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out
+    }
+
+    /// Raw deflate at level 6 (rusty_zlib).
+    #[cfg(feature = "svgz")]
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; rusty_zlib::compress_bound(data.len())];
+        let config = rusty_zlib::DeflateConfig {
+            level: 6,
+            window_bits: -15,
+            ..Default::default()
+        };
+        let (z, rc) = rusty_zlib::compress_slice(&mut out, data, config);
+        assert_eq!(rc, rusty_zlib::ReturnCode::Ok);
+        z.to_vec()
     }
 
     #[cfg(feature = "svgz")]

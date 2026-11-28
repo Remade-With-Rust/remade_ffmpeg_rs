@@ -21,9 +21,9 @@ default = ["raster-images", "svgz"]
 # Decode embedded `data:` PNG, JPEG, GIF and WebP images through the house
 # crates. Off, only embedded SVG images are drawn.
 raster-images = ["dep:rusty_png", "dep:rusty_jpeg", "dep:gif", "dep:rusty_webp"]
-# Read gzip-compressed documents (and embedded ones). The inflater is the
-# release rusty_png already pulls in.
-svgz = ["dep:miniz_oxide"]
+# Read gzip-compressed documents (and embedded ones). The inflater is
+# rusty_zlib, the house zlib the other image crates use.
+svgz = ["dep:rusty_zlib"]
 # Lay text out, with fonts from `Options::fonts` (a `FontProvider`). Off, text
 # nodes are in the tree but draw nothing.
 text = ["dep:kurbo", "dep:unicode-bidi", "dep:unicode-script", "dep:unicode-vo"]
@@ -38,7 +38,7 @@ rusty_png = { workspace = true, optional = true }
 rusty_jpeg = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 rusty_webp = { workspace = true, optional = true }
-miniz_oxide = { workspace = true, optional = true }
+rusty_zlib = { workspace = true, optional = true }
 kurbo = { version = "0.13.0", optional = true }
 unicode-bidi = { version = "0.3", optional = true }
 unicode-script = { version = "0.5", optional = true }
