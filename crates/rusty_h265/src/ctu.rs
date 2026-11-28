@@ -106,7 +106,12 @@ impl ScalingFactors {
     }
 }
 
-pub struct SliceDecoder<'a> {
+/// One slice segment's decode. `R` is chosen once per slice
+/// (`Decoder::push_slice`): `true` when the picture needs any rule beyond
+/// version 1 -- 4:2:2 or 4:4:4 geometry, or a range-extension tool -- so the
+/// 4:2:0 / 4:0:0 instantiation compiles every such branch out and runs the
+/// version-1 code with no per-block dispatch.
+pub struct SliceDecoder<'a, const R: bool> {
     sps: &'a Sps,
     pps: &'a Pps,
     sh: &'a SliceHeader,
@@ -318,7 +323,7 @@ pub(crate) fn wrap_qp(v: i32, qp_bd_offset: i32) -> i32 {
     t - qp_bd_offset
 }
 
-impl<'a> SliceDecoder<'a> {
+impl<'a, const R: bool> SliceDecoder<'a, R> {
     pub fn new(inp: SliceInputs<'a>) -> Result<Self> {
         let sh = inp.sh;
         // Taken before `inp` is consumed below.
@@ -651,7 +656,13 @@ impl<'a> SliceDecoder<'a> {
             // PPS range extension's `log2_sao_offset_scale_luma/chroma`, 0
             // when absent. (Version 1 wrote `BitDepth - Min(BitDepth, 10)`,
             // which no version-1 profile could make non-zero.)
-            let shift = if c == 0 { self.pps.log2_sao_offset_scale_luma } else { self.pps.log2_sao_offset_scale_chroma };
+            let shift = if !R {
+                0
+            } else if c == 0 {
+                self.pps.log2_sao_offset_scale_luma
+            } else {
+                self.pps.log2_sao_offset_scale_chroma
+            };
             if type_idx == 1 {
                 for a in abs.iter_mut() {
                     if *a != 0 && self.cab.bypass() == 1 {
@@ -721,7 +732,7 @@ impl<'a> SliceDecoder<'a> {
         }
         // §7.3.8.4: the chroma QP offset group is every node of at least
         // `Log2MinCuChromaQpOffsetSize` (RExt).
-        if self.cu_chroma_qp_offset_enabled && log2cb >= self.sps.log2_ctb_size as usize - self.pps.diff_cu_chroma_qp_offset_depth as usize {
+        if R && self.cu_chroma_qp_offset_enabled && log2cb >= self.sps.log2_ctb_size as usize - self.pps.diff_cu_chroma_qp_offset_depth as usize {
             self.is_cu_chroma_qp_offset_coded = false;
         }
         if split {
@@ -990,7 +1001,7 @@ impl<'a> SliceDecoder<'a> {
         if !self.chroma {
             return Ok(());
         }
-        let nc = if self.cat == 3 && parts == 4 { 4 } else { 1 };
+        let nc = if R && self.cat == 3 && parts == 4 { 4 } else { 1 };
         for j in 0..nc {
             let icpm = if self.cab.decode(CTX_INTRA_CHROMA_PRED_MODE) == 0 { 4 } else { self.cab.bypass_bits(2) as u8 };
             let (xp, yp) = (x0 + (j & 1) * pb, y0 + (j >> 1) * pb);
@@ -1008,13 +1019,16 @@ impl<'a> SliceDecoder<'a> {
             };
             // §8.4.3: 4:2:2 maps the mode through Table 8-3 so the angle
             // suits the half-width chroma grid.
-            if self.cat == 2 {
+            if R && self.cat == 2 {
                 m = crate::tables::INTRA_MODE_422[m as usize];
             }
             self.intra_chroma_modes[j] = m;
-            self.intra_chroma_dm[j] = icpm == 4;
+            if R {
+                self.intra_chroma_dm[j] = icpm == 4;
+            }
         }
-        if nc == 1 {
+        // Version 1 reads only entry 0 (see `intra_chroma_mode_at`).
+        if R && nc == 1 {
             self.intra_chroma_modes = [self.intra_chroma_modes[0]; 4];
             self.intra_chroma_dm = [self.intra_chroma_dm[0]; 4];
         }
@@ -1032,7 +1046,7 @@ impl<'a> SliceDecoder<'a> {
 
     /// `IntraPredModeC` of the prediction block holding luma (x, y).
     pub(super) fn intra_chroma_mode_at(&self, x: usize, y: usize) -> u8 {
-        if !self.intra_split {
+        if !R || !self.intra_split {
             return self.intra_chroma_modes[0];
         }
         let h = self.cu_size >> 1;
@@ -1103,7 +1117,7 @@ impl<'a> SliceDecoder<'a> {
         }
         // No chroma samples when ChromaArrayType is 0.
         let ncomp = if self.chroma { 3 } else { 1 };
-        let (sx, sy) = (self.ssx, self.ssy);
+        let (sx, sy) = if R { (self.ssx, self.ssy) } else { (1, 1) };
         for c in 1..ncomp {
             let pl = &mut self.pic.planes[c];
             for y in 0..n >> sy {

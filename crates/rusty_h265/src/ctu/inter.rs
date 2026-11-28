@@ -185,7 +185,7 @@ fn neutral_weights(t: &PredWeightTable, pu: &PuMv, used: [bool; 2], c: usize, of
     true
 }
 
-impl<'a> SliceDecoder<'a> {
+impl<'a, const R: bool> SliceDecoder<'a, R> {
     /// Parses and predicts every PU of an inter CU. Returns `merge_flag` of a 2N×2N PU.
     pub(super) fn inter_prediction_units(&mut self, x0: usize, y0: usize, n: usize, depth: u8) -> Result<bool> {
         let h = n / 2;
@@ -329,7 +329,7 @@ impl<'a> SliceDecoder<'a> {
         self.store_motion(xp, yp, w, h, &pu);
         // 4:2:0 and 4:0:0 take the instantiation whose chroma geometry is
         // constant; only 4:2:2 / 4:4:4 compile run-time subsampling in.
-        if self.cat >= 2 {
+        if R && self.cat >= 2 {
             self.motion_compensate::<true>(xp, yp, w, h, &pu)?;
         } else {
             self.motion_compensate::<false>(xp, yp, w, h, &pu)?;

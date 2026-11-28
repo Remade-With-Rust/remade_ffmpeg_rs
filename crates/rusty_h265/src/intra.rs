@@ -276,8 +276,7 @@ impl Default for RefSamples {
 /// chroma neither. See [`predict_filtered`].
 #[allow(clippy::too_many_arguments)]
 pub fn predict(refs: &mut RefSamples, n: usize, mode: u8, c_idx: usize, bit_depth: u8, strong_intra_smoothing: bool, out: &mut [u16], stride: usize, residual_follows: bool) -> Option<u16> {
-    let pf = if c_idx == 0 { PredFilters::luma(strong_intra_smoothing) } else { PredFilters::CHROMA };
-    predict_filtered(refs, n, mode, pf, bit_depth, out, stride, residual_follows)
+    predict_impl::<true>(refs, n, mode, c_idx, PredFilters::CHROMA, bit_depth, strong_intra_smoothing, out, stride, residual_follows)
 }
 
 /// Predicts an N×N block into `out` (row stride `stride`). `refs` must have
@@ -291,12 +290,31 @@ pub fn predict(refs: &mut RefSamples, n: usize, mode: u8, c_idx: usize, bit_dept
 /// §8.4.4.2.5 edge fix-ups make luma blocks below 32×32 non-constant.
 #[allow(clippy::too_many_arguments)]
 pub fn predict_filtered(refs: &mut RefSamples, n: usize, mode: u8, pf: PredFilters, bit_depth: u8, out: &mut [u16], stride: usize, residual_follows: bool) -> Option<u16> {
-    let edge_filters = pf.edge;
-    if pf.smooth {
+    predict_impl::<false>(refs, n, mode, 0, pf, bit_depth, pf.strong, out, stride, residual_follows)
+}
+
+/// The body of [`predict`] (`V1`: filters decided by `c_idx == 0`, exactly
+/// the version-1 code) and [`predict_filtered`] (filters from `pf`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn predict_impl<const V1: bool>(
+    refs: &mut RefSamples,
+    n: usize,
+    mode: u8,
+    c_idx: usize,
+    pf: PredFilters,
+    bit_depth: u8,
+    strong_intra_smoothing: bool,
+    out: &mut [u16],
+    stride: usize,
+    residual_follows: bool,
+) -> Option<u16> {
+    let edge_filters = if V1 { c_idx == 0 } else { pf.edge };
+    if if V1 { c_idx == 0 } else { pf.smooth } {
         // Route: §8.4.4.2.3 smoothing depends on mode, size and bit depth —
         // the filter runs on some blocks and not others.
         let before = refs.corner;
-        refs.filter(n, mode, bit_depth, pf.strong);
+        refs.filter(n, mode, bit_depth, strong_intra_smoothing);
         // Compile-time gate: `route` reads a `OnceLock`, and this runs on
         // every luma intra block -- 3.0 M of them on intra-heavy content.
         if accel::census::ALWAYS {

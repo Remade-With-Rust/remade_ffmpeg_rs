@@ -48,7 +48,7 @@ pub(super) struct Untransformed {
     pub rdpcm: Option<bool>,
 }
 
-impl<'a> SliceDecoder<'a> {
+impl<'a, const R: bool> SliceDecoder<'a, R> {
     /// `parent_cbf_cb` / `parent_cbf_cr` are bit sets: bit 0 is the flag of
     /// the (upper) chroma block, bit 1 the lower one that only 4:2:2 codes.
     #[allow(clippy::too_many_arguments)]
@@ -62,12 +62,12 @@ impl<'a> SliceDecoder<'a> {
             log2 > max_tb || (self.intra_split && depth == 0) || inter_split
         };
         let (mut cbf_cb, mut cbf_cr) = (0u8, 0u8);
-        if log2 > 2 || self.cat == 3 {
+        if log2 > 2 || (R && self.cat == 3) {
             // No chroma cbf at all when ChromaArrayType is 0: both stay 0
             // here, at the root or above, so every child inherits 0 (the
             // parents only gate whether a flag is CODED). The luma-cbf
             // condition below is then the version-1 one unchanged.
-            if self.cat == 2 {
+            if R && self.cat == 2 {
                 (cbf_cb, cbf_cr) = self.cbf_chroma_422(log2, depth, split, parent_cbf_cb, parent_cbf_cr);
             } else if self.chroma {
                 let ctx = CTX_CBF_CHROMA + depth as usize;
@@ -124,7 +124,7 @@ impl<'a> SliceDecoder<'a> {
             self.qp_y = wrap_qp(self.qp_y_pred + delta, self.sps.qp_bd_offset_y);
             self.set_cu_qp();
         }
-        if self.cu_chroma_qp_offset_enabled && cbf_chroma && !self.cu_transquant_bypass && !self.is_cu_chroma_qp_offset_coded {
+        if R && self.cu_chroma_qp_offset_enabled && cbf_chroma && !self.cu_transquant_bypass && !self.is_cu_chroma_qp_offset_coded {
             self.chroma_qp_offset_syntax();
         }
         // Luma
@@ -144,10 +144,10 @@ impl<'a> SliceDecoder<'a> {
         // Chroma, in chroma-plane coordinates (none in 4:0:0). A luma 4x4
         // block below 4:4:4 carries no chroma of its own: the fourth one
         // (blkIdx 3) codes the chroma of the whole 8x8 parent.
-        let (sx, sy) = (self.ssx, self.ssy);
+        let (sx, sy) = if R { (self.ssx, self.ssy) } else { (1, 1) };
         let (xc, yc, log2c, do_chroma) = if !self.chroma {
             (0, 0, 0, false)
-        } else if log2 > 2 || self.cat == 3 {
+        } else if log2 > 2 || (R && self.cat == 3) {
             (x0 >> sx, y0 >> sy, log2 - sx, true)
         } else if blk_idx == 3 {
             (xbase >> sx, ybase >> sy, 2, true)
@@ -159,13 +159,13 @@ impl<'a> SliceDecoder<'a> {
             let cmode = self.intra_chroma_mode_at(x0, y0);
             // 4:2:2: the chroma block is nc x 2nc, coded as two square
             // blocks, the lower one predicted from the reconstructed upper.
-            let nsub = if self.cat == 2 { 2 } else { 1 };
+            let nsub = if R && self.cat == 2 { 2 } else { 1 };
             for c in 1..3usize {
                 let cbf = if c == 1 { cbf_cb } else { cbf_cr };
                 // Cross-component prediction (4:4:4, RExt): chroma residual
                 // gains a scaled copy of the luma residual. Coded only when
                 // luma has a residual and chroma is inter or intra DM.
-                if self.ccp_active {
+                if R && self.ccp_active {
                     self.res_scale[c - 1] = if cbf_luma && (!self.cu_intra || self.intra_chroma_dm_at(x0, y0)) {
                         self.cross_comp_pred(c - 1)
                     } else {
@@ -181,7 +181,7 @@ impl<'a> SliceDecoder<'a> {
                     }
                     if coded {
                         self.residual_block_any(xc, ycs, log2c, c, cmode, dc_c)?;
-                    } else if self.ccp_active && self.res_scale[c - 1] != 0 {
+                    } else if R && self.ccp_active && self.res_scale[c - 1] != 0 {
                         self.ccp_only(xc, ycs, log2c, c);
                     }
                 }
@@ -350,7 +350,7 @@ impl<'a> SliceDecoder<'a> {
     /// `intra_smoothing_disabled_flag`, implicit RDPCM).
     #[inline(always)]
     fn intra_predict_any(&mut self, c: usize, xb: usize, yb: usize, n: usize, mode: u8, residual_follows: bool) -> Option<u16> {
-        if self.intra_range {
+        if R && self.intra_range {
             self.intra_predict::<true>(c, xb, yb, n, mode, residual_follows)
         } else {
             self.intra_predict::<false>(c, xb, yb, n, mode, residual_follows)
@@ -374,13 +374,9 @@ impl<'a> SliceDecoder<'a> {
             }
             (sx, sy, pf)
         } else {
-            let ss = (c > 0) as usize;
-            let pf = if c == 0 {
-                intra::PredFilters::luma(self.sps.strong_intra_smoothing_enabled)
-            } else {
-                intra::PredFilters::CHROMA
-            };
-            (ss, ss, pf)
+            // `pf` is unused here: the version-1 call below decides by `c`.
+            let ss = if c > 0 { 1 } else { 0 };
+            (ss, ss, intra::PredFilters::CHROMA)
         };
         let xl = (xb << sx) as i32;
         let yl = (yb << sy) as i32;
@@ -447,7 +443,11 @@ impl<'a> SliceDecoder<'a> {
             let plane = &mut self.pic.planes[c];
             let stride = plane.stride;
             let off = yb * stride + xb;
-            return intra::predict_filtered(refs, n, mode, pf, bit_depth, &mut plane.data[off..], stride, residual_follows);
+            return if RANGE {
+                intra::predict_filtered(refs, n, mode, pf, bit_depth, &mut plane.data[off..], stride, residual_follows)
+            } else {
+                intra::predict(refs, n, mode, c, bit_depth, self.sps.strong_intra_smoothing_enabled, &mut plane.data[off..], stride, residual_follows)
+            };
         }
         // Constrained intra prediction: availability also depends on each
         // neighbour's prediction mode, which is not uniform over a block, so
@@ -552,7 +552,11 @@ impl<'a> SliceDecoder<'a> {
         let plane = &mut self.pic.planes[c];
         let stride = plane.stride;
         let off = yb * stride + xb;
-        intra::predict_filtered(refs, n, mode, pf, bit_depth, &mut plane.data[off..], stride, residual_follows)
+        if RANGE {
+            intra::predict_filtered(refs, n, mode, pf, bit_depth, &mut plane.data[off..], stride, residual_follows)
+        } else {
+            intra::predict(refs, n, mode, c, bit_depth, self.sps.strong_intra_smoothing_enabled, &mut plane.data[off..], stride, residual_follows)
+        }
     }
 
     // ---- residual coding (§7.3.8.11) + reconstruction ----
@@ -560,11 +564,12 @@ impl<'a> SliceDecoder<'a> {
     /// Parses one transform block's coefficients (`x0, y0` in the
     /// component's own sample coordinates), scales, inverse-transforms and
     /// adds to the picture.
+    #[inline(always)]
     fn residual_block_any(&mut self, x0: usize, y0: usize, log2: usize, c_idx: usize, pred_mode_intra: u8, dc: Option<u16>) -> Result<()> {
-        // Two instantiations: without the range-extension residual tools the
-        // parse is the version-1 one with every RExt branch compiled out, so
-        // a stream that uses none of them pays one predictable branch here.
-        if self.rext_residual {
+        // Without the range-extension residual tools the parse is the
+        // version-1 one with every RExt branch compiled out; in the `!R`
+        // slice instantiation this is a direct call with no branch at all.
+        if R && self.rext_residual {
             self.residual_block::<true>(x0, y0, log2, c_idx, pred_mode_intra, dc)
         } else {
             self.residual_block::<false>(x0, y0, log2, c_idx, pred_mode_intra, dc)
@@ -625,7 +630,7 @@ impl<'a> SliceDecoder<'a> {
             return Err(Error::invalid("last significant coefficient outside the block"));
         }
         // scanIdx (§7.4.9.11)
-        let scan_idx = if self.cu_intra && (log2 == 2 || (log2 == 3 && (c_idx == 0 || self.cat == 3))) {
+        let scan_idx = if self.cu_intra && (log2 == 2 || (log2 == 3 && (c_idx == 0 || (R && self.cat == 3)))) {
             if (6..=14).contains(&pred_mode_intra) {
                 2
             } else if (22..=30).contains(&pred_mode_intra) {
@@ -715,9 +720,10 @@ impl<'a> SliceDecoder<'a> {
                     self.pps.cb_qp_offset + self.sh.cb_qp_offset
                 } else {
                     self.pps.cr_qp_offset + self.sh.cr_qp_offset
-                } + self.cu_qp_offset_c[c_idx - 1];
+                } + if R { self.cu_qp_offset_c[c_idx - 1] } else { 0 };
                 let qpi = (self.qp_y + off).clamp(-sps.qp_bd_offset_c, 57);
-                chroma_qp(qpi, self.cat) + sps.qp_bd_offset_c
+                // `!R` is 4:2:0 here (4:0:0 has no chroma residual).
+                chroma_qp(qpi, if R { self.cat } else { 1 }) + sps.qp_bd_offset_c
             };
             let m: Option<&[u8]> = match self.scaling {
                 Some(sf) if !(transform_skip && n > 4) => {
@@ -1020,7 +1026,7 @@ impl<'a> SliceDecoder<'a> {
             cx::bump(&cx::RT_TX_FULL_AREA, (n * n) as u64);
         }
         itx::inverse_transform(&mut self.coeffs[..nn], &mut self.itx_tmp, n, nz_w, nz_h, bit_depth, kind);
-        if ut.rotate || ut.rdpcm.is_some() || self.ccp_active {
+        if R && (ut.rotate || ut.rdpcm.is_some() || self.ccp_active) {
             self.modify_residual(n, c_idx, ut);
         }
         let max = (1i32 << bit_depth) - 1;

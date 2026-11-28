@@ -380,7 +380,16 @@ impl Decoder {
         cur.headers.push(sh.clone());
         let refs = cur.ref_lists.last().cloned().unwrap_or_default();
         let poc = cur.poc;
-        let r = SliceDecoder::new(SliceInputs {
+        // The slice decoder's `R` instantiation: any rule beyond version 1
+        // (4:2:2 / 4:4:4, or a range-extension tool the slice decoder reads).
+        let (sps, pps) = (&cur.sps, &cur.pps);
+        let range = sps.chroma_array_type >= 2
+            || sps.rext != crate::ps::SpsRangeExt::default()
+            || pps.cross_component_prediction_enabled
+            || pps.chroma_qp_offset_list_enabled
+            || pps.log2_sao_offset_scale_luma != 0
+            || pps.log2_sao_offset_scale_chroma != 0;
+        let inputs = SliceInputs {
             sps: &cur.sps,
             pps: &cur.pps,
             sh: &sh,
@@ -395,8 +404,12 @@ impl Decoder {
             ablate: self.ablate,
             slice_addr_rs: cur.slice_addr_rs,
             slice_idx,
-        })
-        .and_then(|d| d.decode());
+        };
+        let r = if range {
+            SliceDecoder::<true>::new(inputs).and_then(|d| d.decode())
+        } else {
+            SliceDecoder::<false>::new(inputs).and_then(|d| d.decode())
+        };
         if let Err(e) = r {
             cur.errored = true;
             return Err(e);
