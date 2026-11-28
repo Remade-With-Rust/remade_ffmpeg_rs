@@ -93,8 +93,10 @@ pub fn generate_rgba8_with_width_and_height(width: u32, height: u32) -> Vec<u8> 
     };
 
     let mut zlib_data = Vec::new();
-    let mut store_only_compressor =
-        fdeflate::StoredOnlyCompressor::new(std::io::Cursor::new(&mut zlib_data)).unwrap();
+    let mut store_only_compressor = rusty_zlib::compat::fdeflate::StoredOnlyCompressor::new(
+        std::io::Cursor::new(&mut zlib_data),
+    )
+    .unwrap();
     store_only_compressor.write_data(&image_pixels).unwrap();
     store_only_compressor.finish().unwrap();
 

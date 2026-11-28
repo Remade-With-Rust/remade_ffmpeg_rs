@@ -916,7 +916,9 @@ impl<W: Write> Writer<W> {
 
         let zlib_encoded = match self.info.compression {
             Compression::Fast => {
-                let mut compressor = fdeflate::Compressor::new(std::io::Cursor::new(Vec::new()))?;
+                let mut compressor = rusty_zlib::compat::fdeflate::Compressor::new(
+                    std::io::Cursor::new(Vec::new()),
+                )?;
 
                 let mut current = vec![0; in_len + 1];
                 for line in data.chunks(in_len) {
@@ -945,7 +947,9 @@ impl<W: Write> Writer<W> {
                     compressor.finish()?.into_inner()
                 };
                 if compressed.len()
-                    > fdeflate::StoredOnlyCompressor::<()>::compressed_size((in_len + 1) * height)
+                    > rusty_zlib::compat::fdeflate::StoredOnlyCompressor::<()>::compressed_size(
+                        (in_len + 1) * height,
+                    )
                 {
                     // Write uncompressed data since the result from fast compression would take
                     // more space than that.
@@ -954,8 +958,9 @@ impl<W: Write> Writer<W> {
                     // requested by the user. Doing filtering again would only add performance
                     // cost for both encoding and subsequent decoding, without improving the
                     // compression ratio.
-                    let mut compressor =
-                        fdeflate::StoredOnlyCompressor::new(std::io::Cursor::new(Vec::new()))?;
+                    let mut compressor = rusty_zlib::compat::fdeflate::StoredOnlyCompressor::new(
+                        std::io::Cursor::new(Vec::new()),
+                    )?;
                     for line in data.chunks(in_len) {
                         compressor.write_data(&[0])?;
                         compressor.write_data(line)?;
