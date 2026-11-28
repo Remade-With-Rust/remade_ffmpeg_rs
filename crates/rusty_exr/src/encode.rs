@@ -35,7 +35,8 @@ pub struct EncodeOptions {
 /// at level 4; any EXR reader decodes either).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Deflate {
-    /// miniz_oxide, as the `exr` crate uses: files are byte-identical to
+    /// miniz_oxide 0.8.9's compressor (rusty_zlib's `compat::miniz`), as
+    /// the `exr` crate uses: files are byte-identical to
     /// the ones `exr` writes for the same image.
     #[default]
     ExrCompatible,

@@ -40,8 +40,8 @@ path = "src/lib.rs"
 # DEFLATE (inflate everywhere; deflate at `Default`/`Best` and for text and
 # iCCP chunks) is rusty_zlib, the house pure-Rust zlib: a fork of zlib-rs
 # 0.6.9 whose output is byte-identical to the flate2 + zlib-rs path this
-# crate shipped by default. `Compression::Fast` stays on fdeflate's own
-# encoder (its bytes are its own; no zlib reproduces them).
+# crate shipped by default. `Compression::Fast` is fdeflate 0.3.7's encoder,
+# vendored byte-identical in rusty_zlib (`compat::fdeflate`).
 #
 # The old `zlib-rs` measurement, still the reason zlib-rs's lineage wins:
 #   Compression::Default — zlib-rs faster on 13/13 images (1.26-2.72x), size
@@ -81,9 +81,10 @@ zlib-rs = []
 [dependencies]
 bitflags = "1.0"
 crc32fast = "1.2.0"
-# `Compression::Fast` only (fdeflate's encoder and its stored-block fallback).
-fdeflate = "0.3.3"
-rusty_zlib = "0.1.3"
+# `fdeflate-compat`: fdeflate 0.3.7's encoder and its stored-block fallback,
+# vendored byte-identical (`rusty_zlib::compat::fdeflate`), for
+# `Compression::Fast`.
+rusty_zlib = { version = "0.1.4", features = ["fdeflate-compat"] }
 # Adler-32 for the hand-assembled zlib container in the parallel path.
 simd-adler32 = "0.3"
 

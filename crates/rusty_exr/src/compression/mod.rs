@@ -272,12 +272,14 @@ pub(crate) fn inflate_exact(src: &[u8], out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Deflate at level 4 (zlib framing): miniz_oxide (byte-identical to the
-/// `exr` crate) or rusty_zlib (about twice as fast, smaller output, and
-/// byte-identical to the zlib-rs this path used before).
+/// Deflate at level 4 (zlib framing): rusty_zlib's miniz_oxide 0.8.9
+/// compressor (byte-identical to the `exr` crate) or rusty_zlib's zlib
+/// (about twice as fast, smaller output, zlib-rs's bytes).
 pub(crate) fn deflate(data: &[u8], deflater: crate::Deflate) -> Vec<u8> {
     match deflater {
-        crate::Deflate::ExrCompatible => miniz_oxide::deflate::compress_to_vec_zlib(data, 4),
+        crate::Deflate::ExrCompatible => {
+            rusty_zlib::compat::miniz::deflate::compress_to_vec_zlib(data, 4)
+        }
         crate::Deflate::Fast => {
             let mut c = rusty_zlib::Deflate::new(4, true, 15);
             // zlib's compressBound: one call normally finishes.

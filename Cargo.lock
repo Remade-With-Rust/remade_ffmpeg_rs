@@ -5987,7 +5987,6 @@ checksum = "0c41a66390f96c0ee0bc0ee83a2bbef7990fd3144cb9d0e56f60396ac5f7fae7"
 name = "rusty_exr"
 version = "0.2.3"
 dependencies = [
- "miniz_oxide 0.8.9",
  "rusty_alloc-api",
  "rusty_zlib",
 ]
@@ -6138,7 +6137,6 @@ dependencies = [
  "byteorder",
  "crc32fast",
  "criterion",
- "fdeflate",
  "glob",
  "rand 0.8.6",
  "rusty_alloc-api",
@@ -6315,9 +6313,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_zlib"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "980ec12be86691b1f971a0cf4a216c55d39623319ffd973f95e03391337c408b"
+checksum = "5d90a0dba9495bcad1036aafe27ee9a48c2a3e7d49b87dfb1aec9a65555797d4"
 
 [[package]]
 name = "ryu"
