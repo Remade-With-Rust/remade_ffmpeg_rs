@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.2.1...rusty_svgtree-v0.3.0) - 2026-11-28
+
+### Added
+
+- *(rusty_svgtree)* [**breaking**] font-matching callbacks; abs transforms in bbox masks/patterns; shared patterns ([#261](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/261))
+- *(rusty_svgtree)* [**breaking**] image loader for linked images and nested SVG documents ([#258](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/258))
+- *(rusty_svgtree)* tree view for vector writers (glyph runs, font data, render_node, Image::decode) ([#256](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/256))
+
+### Other
+
+- *(rusty_svgtree)* move to rusty_xml 0.11 ([#263](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/263))
+
 ## [0.2.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.2.0...rusty_svgtree-v0.2.1) - 2026-11-28
 
 ### Other
