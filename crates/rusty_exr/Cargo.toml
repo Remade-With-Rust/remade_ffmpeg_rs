@@ -14,14 +14,17 @@ categories = ["multimedia::images", "multimedia::encoding"]
 include = ["/LICENSE", "/NOTICE.md", "/README.md", "/src/"]
 
 [dependencies]
-# Inflate (ZIP, ZIPS, PXR24, DWA sections) through flate2's PURE-RUST zlib-rs
-# backend, the same backend rusty_tiff and rusty_png ship. No C zlib.
-# `runtime_detection` lets zlib-rs pick its AVX2 adler32/inflate paths at
-# run time (pure Rust; without it every chunk runs the generic code).
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+# Inflate (ZIP, ZIPS, PXR24, DWA sections) and `Deflate::Fast` through
+# rusty_zlib, the house pure-Rust zlib (a fork of zlib-rs 0.6.9, output
+# byte-identical to it), the same inflater rusty_tiff and rusty_png ship. No
+# C zlib. 0.1.2 detects AVX2 at run time in every build (with or without
+# `std`), so the SIMD adler32/inflate paths run without a feature flag.
+rusty_zlib = "0.1.3"
 # Deflate on the write side: miniz_oxide at level 4 is what the `exr` crate
-# writes, so ZIP/ZIPS/PXR24 output is byte-identical to it. Already in the
-# workspace graph (rusty_png, rff-format-mkv).
+# writes, so ZIP/ZIPS/PXR24 output is byte-identical to it (a documented
+# gate), and DWA writes its AC/DC sections with miniz level 9. Stays until
+# rusty_zlib ships a miniz_oxide-identical deflate mode; no other house
+# crate needs miniz_oxide any more.
 miniz_oxide = "0.8.9"
 
 [dev-dependencies]
