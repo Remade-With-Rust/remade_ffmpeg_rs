@@ -7,7 +7,7 @@
 //! DCT (a basis-matrix product summed in input order, which is what `exr`
 //! runs on every x86-64 CPU, SSE2 and AVX2 alike), the same perceptual
 //! transfer table (built with the platform's `powf`/`ln`, as `exr` builds
-//! it), OpenEXR's half-float quantizer, and zlib level 9 (miniz_oxide) for
+//! it), OpenEXR's half-float quantizer, and zlib level 9 (miniz_oxide 0.8.9, via rusty_zlib::compat::miniz) for
 //! the unknown, DC and RLE sections with static Huffman for AC.
 //!
 //! OpenEXR's own encoder differs in the colour transform and the DCT, so
@@ -676,7 +676,7 @@ fn zlib9(data: &[u8]) -> Vec<u8> {
     if data.is_empty() {
         Vec::new()
     } else {
-        miniz_oxide::deflate::compress_to_vec_zlib(data, 9)
+        rusty_zlib::compat::miniz::deflate::compress_to_vec_zlib(data, 9)
     }
 }
 
