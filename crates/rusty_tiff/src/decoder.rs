@@ -34,6 +34,11 @@ pub struct Limits {
     /// `0` is strict: any short chunk is an error. Default 64 (a file cut
     /// down to about 1.5% of its image still decodes).
     pub max_fill_ratio: u64,
+    /// How CCITT (fax) strips and tiles treat damaged data. Default
+    /// [`ccitt::Recovery::Strict`]: a strip that breaks the coding rules is
+    /// an error. [`ccitt::Recovery::Lenient`] decodes it as libtiff does and
+    /// lists every repair in [`Decoder::warnings`].
+    pub ccitt_recovery: ccitt::Recovery,
 }
 
 impl Default for Limits {
@@ -45,6 +50,7 @@ impl Default for Limits {
             ifd_value_size: 16 << 20,
             intermediate_buffer_size: 128 << 20,
             max_fill_ratio: 64,
+            ccitt_recovery: ccitt::Recovery::Strict,
         }
     }
 }
@@ -58,6 +64,7 @@ impl Limits {
             ifd_value_size: usize::MAX,
             intermediate_buffer_size: usize::MAX,
             max_fill_ratio: u64::MAX,
+            ccitt_recovery: ccitt::Recovery::Strict,
         }
     }
 }
@@ -349,6 +356,24 @@ pub struct Decoder<R> {
     ifd: Ifd,
     chain: HashSet<u64>,
     image: Option<Image>,
+    warnings: Vec<DecodeWarning>,
+}
+
+/// A repair the decoder made to a damaged chunk (see
+/// [`Limits::ccitt_recovery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeWarning {
+    /// The strip or tile (its index in the offsets tag).
+    pub chunk: usize,
+    /// What was repaired; its row counts from the chunk's first row.
+    pub warning: ccitt::Warning,
+}
+
+impl std::fmt::Display for DecodeWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "chunk {}, {}", self.chunk, self.warning)
+    }
 }
 
 impl<R: Read + Seek> Decoder<R> {
@@ -367,6 +392,7 @@ impl<R: Read + Seek> Decoder<R> {
             ifd: first,
             chain,
             image: None,
+            warnings: Vec::new(),
         })
     }
 
@@ -882,7 +908,8 @@ impl<R: Read + Seek> Decoder<R> {
         let Some(img) = self.image.as_ref() else {
             return Err(TiffError::format("image not parsed"));
         };
-        let raw = decode_image(&mut self.s, img, &self.limits, true)?;
+        self.warnings.clear();
+        let raw = decode_image(&mut self.s, img, &self.limits, true, &mut self.warnings)?;
         let img = self.img()?;
         let info = &img.info;
         match info.photometric {
@@ -909,7 +936,15 @@ impl<R: Read + Seek> Decoder<R> {
         let Some(img) = self.image.as_ref() else {
             return Err(TiffError::format("image not parsed"));
         };
-        decode_image(&mut self.s, img, &self.limits, false)
+        self.warnings.clear();
+        decode_image(&mut self.s, img, &self.limits, false, &mut self.warnings)
+    }
+
+    /// The repairs the last [`Decoder::read_image`] or
+    /// [`Decoder::read_image_raw`] made (only in lenient mode, see
+    /// [`Limits::ccitt_recovery`]). Empty when the image decoded intact.
+    pub fn warnings(&self) -> &[DecodeWarning] {
+        &self.warnings
     }
 }
 
@@ -1121,6 +1156,8 @@ struct Budget<'a> {
     potential: u64,
     real: u64,
     filled: u64,
+    /// Repairs made to damaged CCITT chunks in lenient mode.
+    warnings: Vec<DecodeWarning>,
 }
 
 impl Budget<'_> {
@@ -1177,6 +1214,7 @@ fn decode_image<R: Read + Seek>(
     img: &Image,
     limits: &Limits,
     interpret: bool,
+    warnings: &mut Vec<DecodeWarning>,
 ) -> TiffResult<DecodingResult> {
     let info = &img.info;
     let bits = info.bits_per_sample;
@@ -1215,8 +1253,30 @@ fn decode_image<R: Read + Seek>(
         potential: stored.saturating_mul(per_byte),
         real: 0,
         filled: 0,
+        warnings: Vec::new(),
     };
-    let limits = &mut budget;
+    let r = decode_budgeted(
+        s,
+        img,
+        &mut budget,
+        interpret,
+        (total_bytes, stored, out_row_bytes),
+    );
+    warnings.append(&mut budget.warnings);
+    r
+}
+
+/// [`decode_image`] once its budget is set.
+fn decode_budgeted<R: Read + Seek>(
+    s: &mut Stream<R>,
+    img: &Image,
+    limits: &mut Budget<'_>,
+    interpret: bool,
+    (total_bytes, stored, out_row_bytes): (usize, u64, usize),
+) -> TiffResult<DecodingResult> {
+    let info = &img.info;
+    let bits = info.bits_per_sample;
+    let spp = info.samples_per_pixel;
     if total_bytes as u64
         > limits
             .potential
@@ -1904,7 +1964,18 @@ fn decode_chunk_append<R: Read + Seek>(
                 };
                 let mut o = ccitt::Options::new(coding, cw).with_rows(rows);
                 o.max_output_bytes = limits.intermediate_buffer_size;
-                ccitt::decode_append(&raw, &o, dst)?;
+                if limits.ccitt_recovery == ccitt::Recovery::Strict {
+                    ccitt::decode_append(&raw, &o, dst)?;
+                } else {
+                    let d = ccitt::decode_with(&raw, &o, limits.ccitt_recovery)?;
+                    dst.extend_from_slice(&d.data);
+                    budget
+                        .warnings
+                        .extend(d.warnings.into_iter().map(|warning| DecodeWarning {
+                            chunk: idx,
+                            warning,
+                        }));
+                }
                 dst.truncate(start + expected);
                 return budget.chunk(n, expected, expected);
             }

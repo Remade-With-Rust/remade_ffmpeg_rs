@@ -249,7 +249,7 @@ fn hostile_input_is_bounded() {
         .collect();
     for i in 0..6000u32 {
         let mut d = seeds[(i % 3) as usize].clone();
-        for _ in 0..1 + next() % 6 {
+        for _ in 0..=(next() % 6) {
             let at = next() as usize % d.len();
             d[at] = next() as u8;
         }

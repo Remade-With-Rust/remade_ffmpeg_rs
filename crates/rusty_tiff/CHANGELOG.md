@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(ccitt)* `Recovery::Lenient`: decode damaged fax data the way libtiff 4.7 does (a bad code ends its row, Group 3 resumes at the next EOL, data that ends early leaves the rest white), every repair reported as a `Warning`. Through `ccitt::decode_with`, `FilterOptions::recovery` and `Limits::ccitt_recovery` with `Decoder::warnings()`. Strict stays the default and its output is unchanged.
+- *(ccitt)* `bytes_consumed`: the input bytes a decode used, in `ccitt::Decoding` (from `decode_with`) and `ccitt::Decoded` (from `decode_filter`).
+
 ## [0.1.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_tiff-v0.1.10...rusty_tiff-v0.1.11) - 2026-11-28
 
 ### Other
