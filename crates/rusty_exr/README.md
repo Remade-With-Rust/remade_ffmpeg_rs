@@ -5,7 +5,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE)
 
 A pure-Rust OpenEXR decoder and encoder. No C, no `unsafe`, two
-dependencies (`flate2` on its pure-Rust zlib-rs backend, and `miniz_oxide`).
+dependencies ([`rusty_zlib`](https://crates.io/crates/rusty_zlib), the house
+pure-Rust zlib-rs fork, and `miniz_oxide`).
 
 ## What it reads
 
@@ -64,7 +65,7 @@ this crate writes, and decode it to exactly the samples this crate's
 decoder produces.
 
 `EncodeOptions { deflate: Deflate::Fast, .. }` swaps miniz_oxide for
-zlib-rs on ZIP/ZIPS/PXR24: about twice the deflate speed and slightly
+rusty_zlib (zlib-rs's bytes) on ZIP/ZIPS/PXR24: about twice the deflate speed and slightly
 smaller files, with different bytes.
 
 ## Speed
@@ -99,7 +100,7 @@ same-binary noise floor was up to about 10% per row.
   of `exr`.
 
 What remains is mostly deflate: OpenEXR links libdeflate, this crate uses
-pure-Rust zlib-rs (inflate, and `Deflate::Fast`) and miniz_oxide (the
+pure-Rust rusty_zlib (inflate, and `Deflate::Fast`) and miniz_oxide (the
 exr-compatible writer). The pull request that introduced the crate has the
 per-file tables and the method.
 

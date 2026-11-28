@@ -3,8 +3,8 @@ use io::{Read, Write};
 use ops::{Deref, DerefMut};
 use std::{borrow, error, fmt, io, mem, ops, result};
 
+use crate::flate::ZlibWriter as ZlibEncoder;
 use crc32fast::Hasher as Crc32;
-use flate2::write::ZlibEncoder;
 
 use crate::chunk::{self, ChunkType};
 use crate::common::{
@@ -886,7 +886,7 @@ impl<W: Write> Writer<W> {
             }
 
             {
-                let mut zlib = ZlibEncoder::new(&mut sink, self.info.compression.to_options());
+                let mut zlib = ZlibEncoder::new(&mut sink, self.info.compression.to_level());
                 for line in data.chunks(in_len) {
                     let filter_type = {
                         crate::prof_scope!(crate::prof::ENC_FILTER);
@@ -1005,7 +1005,7 @@ impl<W: Write> Writer<W> {
             _ => {
                 let mut current = vec![0; in_len];
 
-                let mut zlib = ZlibEncoder::new(Vec::new(), self.info.compression.to_options());
+                let mut zlib = ZlibEncoder::new(Vec::new(), self.info.compression.to_level());
                 for line in data.chunks(in_len) {
                     let filter_type = {
                         crate::prof_scope!(crate::prof::ENC_FILTER);
@@ -1358,7 +1358,7 @@ pub(crate) fn write_iccp_chunk<W: Write>(
 
     data.extend(profile_name.into_iter().chain([0, 0]));
 
-    let mut encoder = ZlibEncoder::new(data, flate2::Compression::default());
+    let mut encoder = ZlibEncoder::new(data, 6);
     encoder.write_all(icc_profile)?;
 
     write_chunk(w, chunk::iCCP, &encoder.finish()?)
@@ -1647,7 +1647,7 @@ impl<'a, W: Write> StreamWriter<'a, W> {
         let mut chunk_writer = ChunkWriter::new(writer, buf_len);
         let (line_len, to_write) = chunk_writer.next_frame_info();
         chunk_writer.write_header()?;
-        let zlib = ZlibEncoder::new(chunk_writer, compression.to_options());
+        let zlib = ZlibEncoder::new(chunk_writer, compression.to_level());
 
         Ok(StreamWriter {
             writer: Wrapper::Zlib(zlib),
@@ -1890,7 +1890,7 @@ impl<'a, W: Write> StreamWriter<'a, W> {
         // now it can be taken because the next statements cannot cause any errors
         match self.writer.take() {
             Wrapper::Chunk(wrt) => {
-                let encoder = ZlibEncoder::new(wrt, self.compression.to_options());
+                let encoder = ZlibEncoder::new(wrt, self.compression.to_level());
                 self.writer = Wrapper::Zlib(encoder);
             }
             _ => unreachable!(),
@@ -1991,23 +1991,18 @@ impl<W: Write> Drop for StreamWriter<'_, W> {
 /// Since this only contains trait impls, there is no need to make this public, they are simply
 /// available when the mod is compiled as well.
 impl Compression {
-    /// Numeric DEFLATE level, for the parallel path which drives `Compress`
-    /// directly rather than through `ZlibEncoder`.
-    #[cfg(feature = "parallel")]
+    /// The zlib level (0-9): the levels flate2's `Compression::default()`,
+    /// `fast()`, `best()` and `none()` stood for.
     fn to_level(self) -> u32 {
-        self.to_options().level()
-    }
-
-    fn to_options(self) -> flate2::Compression {
         #[allow(deprecated)]
         match self {
-            Compression::Default => flate2::Compression::default(),
-            Compression::Fast => flate2::Compression::fast(),
-            Compression::Best => flate2::Compression::best(),
+            Compression::Default => 6,
+            Compression::Fast => 1,
+            Compression::Best => 9,
             #[allow(deprecated)]
-            Compression::Huffman => flate2::Compression::none(),
+            Compression::Huffman => 0,
             #[allow(deprecated)]
-            Compression::Rle => flate2::Compression::none(),
+            Compression::Rle => 0,
         }
     }
 }

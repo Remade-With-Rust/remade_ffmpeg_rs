@@ -1,30 +1,38 @@
 use super::{stream::FormatErrorInner, DecodingError, CHUNK_BUFFER_SIZE};
 
-use fdeflate::Decompressor;
+use crate::flate::DecompressionError;
+use rusty_zlib::{Inflate, InflateError, InflateFlush, Status};
 
-/// Ergonomics wrapper around `miniz_oxide::inflate::stream` for zlib compressed data.
+/// The IDAT/fdAT inflater: one zlib stream fed in arbitrary pieces, through
+/// rusty_zlib.
+///
+/// rusty_zlib keeps its own 32 KiB window, so decoded bytes go straight to
+/// the caller through a reused scratch buffer. The Adler-32 is ignored by
+/// default (`ignore_adler32`), as fdeflate did here and as libpng does: the
+/// inflater still reads the four checksum bytes before it reports the end of
+/// the stream, it just does not compare them.
+///
+/// Each call is given exactly the output room fdeflate's look-back buffer
+/// gave it (`room_len`/`room_pos` replay that buffer's growth and compaction
+/// without holding its bytes), and a call that fails hands over none of its
+/// output, as before. So on a damaged stream the rows that reach the caller
+/// before the error are the ones fdeflate let through.
 pub(super) struct ZlibStream {
-    /// Current decoding state.
-    state: Box<fdeflate::Decompressor>,
+    /// The inflater, built on first use and reset between streams.
+    state: Option<Inflate>,
     /// If there has been a call to decompress already.
     started: bool,
-    /// Remaining buffered decoded bytes.
-    /// The decoder sometimes wants inspect some already finished bytes for further decoding. So we
-    /// keep a total of 32KB of decoded data available as long as more data may be appended.
+    /// The whole zlib stream, checksum included, has been read.
+    done: bool,
+    /// Scratch the inflater writes into, copied onto the caller's data.
     out_buffer: Vec<u8>,
-    /// The first index of `out_buffer` where new data can be written.
-    out_pos: usize,
-    /// The first index of `out_buffer` that hasn't yet been passed to our client
-    /// (i.e. not yet appended to the `image_data` parameter of `fn decompress` or `fn
-    /// finish_compressed_chunks`).
-    read_pos: usize,
-    /// Limit on how many bytes can be decompressed in total.  This field is mostly used for
-    /// performance optimizations (e.g. to avoid allocating and zeroing out large buffers when only
-    /// a small image is being decoded).
+    /// fdeflate's buffer length and write position, replayed.
+    room_len: usize,
+    room_pos: usize,
+    /// Limit on how many bytes can be decompressed in total. Sizes the
+    /// output room (as it sized fdeflate's buffer).
     max_total_output: usize,
     /// Ignore and do not calculate the Adler-32 checksum. Defaults to `true`.
-    ///
-    /// This flag overrides `TINFL_FLAG_COMPUTE_ADLER32`.
     ///
     /// This flag should not be modified after decompression has started.
     ignore_adler32: bool,
@@ -33,11 +41,12 @@ pub(super) struct ZlibStream {
 impl ZlibStream {
     pub(crate) fn new() -> Self {
         ZlibStream {
-            state: Box::new(Decompressor::new()),
+            state: None,
             started: false,
+            done: false,
             out_buffer: Vec::new(),
-            out_pos: 0,
-            read_pos: 0,
+            room_len: 0,
+            room_pos: 0,
             max_total_output: usize::MAX,
             ignore_adler32: true,
         }
@@ -45,11 +54,10 @@ impl ZlibStream {
 
     pub(crate) fn reset(&mut self) {
         self.started = false;
-        self.out_buffer.clear();
-        self.out_pos = 0;
-        self.read_pos = 0;
+        self.done = false;
+        self.room_len = 0;
+        self.room_pos = 0;
         self.max_total_output = usize::MAX;
-        *self.state = Decompressor::new();
     }
 
     pub(crate) fn set_max_total_output(&mut self, n: usize) {
@@ -87,36 +95,90 @@ impl ZlibStream {
         // There may be more data past the adler32 checksum at the end of the deflate stream. We
         // match libpng's default behavior and ignore any trailing data. In the future we may want
         // to add a flag to control this behavior.
-        if self.state.is_done() {
+        if self.done {
             return Ok(data.len());
         }
-
-        self.prepare_vec_for_appending();
-
-        if !self.started && self.ignore_adler32 {
-            self.state.ignore_adler32();
+        if !self.started {
+            self.begin();
         }
+        let (taken, _, _) = self.inflate(data, image_data)?;
+        Ok(taken)
+    }
 
-        let (in_consumed, out_consumed) = self
-            .state
-            .read(data, self.out_buffer.as_mut_slice(), self.out_pos, false)
-            .map_err(|err| {
-                DecodingError::Format(FormatErrorInner::CorruptFlateStream { err }.into())
-            })?;
-
+    /// Start the inflater for this stream.
+    fn begin(&mut self) {
         self.started = true;
-        self.out_pos += out_consumed;
-        self.transfer_finished_data(image_data);
-        self.compact_out_buffer_if_needed();
+        let d = match &mut self.state {
+            Some(d) => {
+                d.reset(true);
+                d
+            }
+            None => self.state.insert(Inflate::new(true, 15)),
+        };
+        // After the reset, which turns the check back on.
+        d.set_validate_checksum(!self.ignore_adler32);
+    }
 
-        Ok(in_consumed)
+    /// fdeflate's `prepare_vec_for_appending`, on lengths only.
+    fn prepare_room(&mut self) {
+        if self.room_pos >= self.max_total_output {
+            self.max_total_output = usize::MAX;
+        }
+        let desired = self
+            .room_pos
+            .saturating_add(CHUNK_BUFFER_SIZE)
+            .min(self.max_total_output);
+        if self.room_len >= desired {
+            return;
+        }
+        self.room_len = self
+            .room_len
+            .saturating_add(CHUNK_BUFFER_SIZE.max(self.room_len))
+            .min(isize::MAX as usize)
+            .min(self.max_total_output);
+    }
+
+    /// One inflate call into the room fdeflate would have had; its output
+    /// goes onto `image_data` only if the call succeeds. Returns (input
+    /// taken, output produced, output room).
+    fn inflate(
+        &mut self,
+        data: &[u8],
+        image_data: &mut Vec<u8>,
+    ) -> Result<(usize, usize, usize), DecodingError> {
+        self.prepare_room();
+        let room = self.room_len - self.room_pos;
+        if self.out_buffer.len() < room {
+            self.out_buffer.resize(room, 0);
+        }
+        let d = self.state.as_mut().expect("begun");
+        let (i, o) = (d.total_in(), d.total_out());
+        let r = d.decompress(data, &mut self.out_buffer[..room], InflateFlush::NoFlush);
+        let produced = (d.total_out() - o) as usize;
+        let taken = (d.total_in() - i) as usize;
+        match r {
+            // fdeflate refused a preset dictionary as a bad header.
+            Err(InflateError::NeedDict { .. }) => {
+                return Err(corrupt(DecompressionError::BadZlibHeader))
+            }
+            Err(_) => return Err(corrupt(DecompressionError::of(d))),
+            Ok(Status::StreamEnd) => self.done = true,
+            Ok(_) => {}
+        }
+        image_data.extend_from_slice(&self.out_buffer[..produced]);
+        self.room_pos += produced;
+        // fdeflate's `compact_out_buffer_if_needed`: keep 32 KiB of look-back.
+        const LOOKBACK_SIZE: usize = 32768;
+        if self.room_pos > LOOKBACK_SIZE * 4 {
+            self.room_pos = LOOKBACK_SIZE;
+        }
+        Ok((taken, produced, room))
     }
 
     /// Called after all consecutive IDAT chunks were handled.
     ///
-    /// The compressed stream can be split on arbitrary byte boundaries. This enables some cleanup
-    /// within the decompressor and flushing additional data which may have been kept back in case
-    /// more data were passed to it.
+    /// The compressed stream can be split on arbitrary byte boundaries. This flushes any data
+    /// the inflater still holds, and reports a stream that ended early.
     pub(crate) fn finish_compressed_chunks(
         &mut self,
         image_data: &mut Vec<u8>,
@@ -124,107 +186,21 @@ impl ZlibStream {
         if !self.started {
             return Ok(());
         }
-
-        while !self.state.is_done() {
-            self.prepare_vec_for_appending();
-            let (_in_consumed, out_consumed) = self
-                .state
-                .read(&[], self.out_buffer.as_mut_slice(), self.out_pos, true)
-                .map_err(|err| {
-                    DecodingError::Format(FormatErrorInner::CorruptFlateStream { err }.into())
-                })?;
-
-            self.out_pos += out_consumed;
-
-            if !self.state.is_done() {
-                let transferred = self.transfer_finished_data(image_data);
-                assert!(
-                    transferred > 0 || out_consumed > 0,
-                    "No more forward progress made in stream decoding."
-                );
-                self.compact_out_buffer_if_needed();
+        while !self.done {
+            // fdeflate, told the input had ended, failed a call that left the
+            // stream unfinished with output room to spare (and handed over
+            // none of that call's output).
+            let mark = image_data.len();
+            let (_, produced, room) = self.inflate(&[], image_data)?;
+            if !self.done && produced < room {
+                image_data.truncate(mark);
+                return Err(corrupt(DecompressionError::InsufficientInput));
             }
         }
-
-        self.transfer_finished_data(image_data);
-        self.out_buffer.clear();
         Ok(())
     }
+}
 
-    /// Resize the vector to allow allocation of more data.
-    fn prepare_vec_for_appending(&mut self) {
-        // The `debug_assert` below explains why we can use `>=` instead of `>` in the condition
-        // that compares `self.out_post >= self.max_total_output` in the next `if` statement.
-        debug_assert!(!self.state.is_done());
-        if self.out_pos >= self.max_total_output {
-            // This can happen when the `max_total_output` was miscalculated (e.g.
-            // because the `IHDR` chunk was malformed and didn't match the `IDAT` chunk).  In
-            // this case, let's reset `self.max_total_output` before further calculations.
-            self.max_total_output = usize::MAX;
-        }
-
-        let current_len = self.out_buffer.len();
-        let desired_len = self
-            .out_pos
-            .saturating_add(CHUNK_BUFFER_SIZE)
-            .min(self.max_total_output);
-        if current_len >= desired_len {
-            return;
-        }
-
-        let buffered_len = self.decoding_size(self.out_buffer.len());
-        debug_assert!(self.out_buffer.len() <= buffered_len);
-        self.out_buffer.resize(buffered_len, 0u8);
-    }
-
-    fn decoding_size(&self, len: usize) -> usize {
-        // Allocate one more chunk size than currently or double the length while ensuring that the
-        // allocation is valid and that any cursor within it will be valid.
-        len
-            // This keeps the buffer size a power-of-two, required by miniz_oxide.
-            .saturating_add(CHUNK_BUFFER_SIZE.max(len))
-            // Ensure all buffer indices are valid cursor positions.
-            // Note: both cut off and zero extension give correct results.
-            .min(u64::MAX as usize)
-            // Ensure the allocation request is valid.
-            // TODO: maximum allocation limits?
-            .min(isize::MAX as usize)
-            // Don't unnecessarily allocate more than `max_total_output`.
-            .min(self.max_total_output)
-    }
-
-    fn transfer_finished_data(&mut self, image_data: &mut Vec<u8>) -> usize {
-        let transferred = &self.out_buffer[self.read_pos..self.out_pos];
-        image_data.extend_from_slice(transferred);
-        self.read_pos = self.out_pos;
-        transferred.len()
-    }
-
-    fn compact_out_buffer_if_needed(&mut self) {
-        // [PNG spec](https://www.w3.org/TR/2003/REC-PNG-20031110/#10Compression) says that
-        // "deflate/inflate compression with a sliding window (which is an upper bound on the
-        // distances appearing in the deflate stream) of at most 32768 bytes".
-        //
-        // `fdeflate` requires that we keep this many most recently decompressed bytes in the
-        // `out_buffer` - this allows referring back to them when handling "length and distance
-        // codes" in the deflate stream).
-        const LOOKBACK_SIZE: usize = 32768;
-
-        // Compact `self.out_buffer` when "needed".  Doing this conditionally helps to put an upper
-        // bound on the amortized cost of copying the data within `self.out_buffer`.
-        //
-        // TODO: The factor of 4 is an ad-hoc heuristic.  Consider measuring and using a different
-        // factor.  (Early experiments seem to indicate that factor of 4 is faster than a factor of
-        // 2 and 4 * `LOOKBACK_SIZE` seems like an acceptable memory trade-off.  Higher factors
-        // result in higher memory usage, but the compaction cost is lower - factor of 4 means
-        // that 1 byte gets copied during compaction for 3 decompressed bytes.)
-        if self.out_pos > LOOKBACK_SIZE * 4 {
-            // Only preserve the `lookback_buffer` and "throw away" the earlier prefix.
-            let lookback_buffer = self.out_pos.saturating_sub(LOOKBACK_SIZE)..self.out_pos;
-            let preserved_len = lookback_buffer.len();
-            self.out_buffer.copy_within(lookback_buffer, 0);
-            self.read_pos = preserved_len;
-            self.out_pos = preserved_len;
-        }
-    }
+fn corrupt(err: DecompressionError) -> DecodingError {
+    DecodingError::Format(FormatErrorInner::CorruptFlateStream { err }.into())
 }

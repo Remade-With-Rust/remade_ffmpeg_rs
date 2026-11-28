@@ -1115,7 +1115,7 @@ const FILL_FLOOR: u64 = 64 << 10;
 /// still produce. And the inflater the Deflate chunks share (reset for each).
 struct Budget<'a> {
     limits: &'a Limits,
-    inflate: Option<flate2::Decompress>,
+    inflate: Option<rusty_zlib::Inflate>,
     /// Most bytes one stored byte can decode to with this compression.
     per_byte: u64,
     potential: u64,

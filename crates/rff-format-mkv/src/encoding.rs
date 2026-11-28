@@ -117,10 +117,45 @@ pub(crate) fn decode(codings: &[Coding], data: &[u8]) -> Option<Vec<u8>> {
                 v.extend_from_slice(&cur);
                 v
             }
-            Coding::Zlib => {
-                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&cur, MAX_INFLATE).ok()?
-            }
+            Coding::Zlib => inflate_zlib(&cur, MAX_INFLATE)?,
         };
     }
     Some(cur)
+}
+
+/// Inflate one zlib stream (header and Adler-32 checked; bytes after the
+/// stream ignored) through rusty_zlib. `None` when the stream is corrupt,
+/// truncated, or inflates to more than `max` bytes.
+fn inflate_zlib(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    let mut d = rusty_zlib::Inflate::new(true, 15);
+    // One byte past `max` tells "exactly `max`" from "more than `max`".
+    let cap = max.saturating_add(1);
+    let mut out = vec![0u8; data.len().saturating_mul(2).max(1024).min(cap)];
+    let mut filled = 0usize;
+    loop {
+        let (i, o) = (d.total_in(), d.total_out());
+        let status = d
+            .decompress(
+                data.get(i as usize..)?,
+                &mut out[filled..],
+                rusty_zlib::InflateFlush::NoFlush,
+            )
+            .ok()?;
+        filled += (d.total_out() - o) as usize;
+        if filled > max {
+            return None;
+        }
+        if status == rusty_zlib::Status::StreamEnd {
+            out.truncate(filled);
+            return Some(out);
+        }
+        if filled == out.len() {
+            let len = out.len().saturating_mul(2).min(cap);
+            out.try_reserve_exact(len - out.len()).ok()?;
+            out.resize(len, 0);
+        } else if d.total_in() == i && d.total_out() == o {
+            // Out of input before the end of the stream.
+            return None;
+        }
+    }
 }

@@ -159,7 +159,7 @@ pub(crate) struct Scratch {
     pub lut: Vec<u16>,
     pub huf: huffman::HufScratch,
     pub dwa: dwa::DwaScratch,
-    inflater: Option<flate2::Decompress>,
+    inflater: Option<rusty_zlib::Inflate>,
 }
 
 /// Where a decompressed chunk's bytes are, and in which layout.
@@ -178,27 +178,41 @@ pub(crate) enum Layout<'s> {
     PlanarU16(&'s [u16], &'s [bool]),
 }
 
-/// Inflate a zlib stream into `out`, which ends up exactly `n` bytes long.
-/// `out`'s capacity is reused and never zero-filled first.
-pub(crate) fn inflate_vec(
-    inflater: &mut Option<flate2::Decompress>,
-    src: &[u8],
-    out: &mut Vec<u8>,
-    n: usize,
-) -> Result<()> {
-    let d = match inflater {
+/// The inflater's last error worded as flate2 worded it, so diagnostics
+/// read as they did before the move to rusty_zlib.
+fn inflate_error(d: &rusty_zlib::Inflate) -> Error {
+    match d.error_message() {
+        Some(m) => Error::invalid(format!("zlib data: deflate decompression error: {m}")),
+        None => Error::invalid("zlib data: deflate decompression error".to_string()),
+    }
+}
+
+/// A worker's inflater, reset for a new zlib stream (built on first use).
+fn reset_inflater(inflater: &mut Option<rusty_zlib::Inflate>) -> &mut rusty_zlib::Inflate {
+    match inflater {
         Some(d) => {
             d.reset(true);
             d
         }
-        None => inflater.insert(flate2::Decompress::new(true)),
-    };
+        None => inflater.insert(rusty_zlib::Inflate::new(true, 15)),
+    }
+}
+
+/// Inflate a zlib stream into `out`, which ends up exactly `n` bytes long.
+/// `out`'s capacity is reused and never zero-filled first.
+pub(crate) fn inflate_vec(
+    inflater: &mut Option<rusty_zlib::Inflate>,
+    src: &[u8],
+    out: &mut Vec<u8>,
+    n: usize,
+) -> Result<()> {
+    let d = reset_inflater(inflater);
     out.clear();
     out.reserve_exact(n);
     let status = d
-        .decompress_vec(src, out, flate2::FlushDecompress::Finish)
-        .map_err(|e| Error::invalid(format!("zlib data: {e}")))?;
-    if status != flate2::Status::StreamEnd || out.len() != n {
+        .decompress_vec(src, out, rusty_zlib::InflateFlush::Finish)
+        .map_err(|_| inflate_error(d))?;
+    if status != rusty_zlib::Status::StreamEnd || out.len() != n {
         return Err(Error::invalid(format!(
             "zlib data inflates to {} or more bytes, expected {n}",
             out.len()
@@ -222,23 +236,17 @@ impl Scratch {
 /// bytes of `out` (grown, never re-zeroed: every byte is written on
 /// success). Same checks and error text as [`inflate_exact`].
 pub(crate) fn inflate_exact_reuse(
-    inflater: &mut Option<flate2::Decompress>,
+    inflater: &mut Option<rusty_zlib::Inflate>,
     src: &[u8],
     out: &mut Vec<u8>,
     n: usize,
 ) -> Result<()> {
-    let d = match inflater {
-        Some(d) => {
-            d.reset(true);
-            d
-        }
-        None => inflater.insert(flate2::Decompress::new(true)),
-    };
+    let d = reset_inflater(inflater);
     let out = grow(out, n);
     let status = d
-        .decompress(src, out, flate2::FlushDecompress::Finish)
-        .map_err(|e| Error::invalid(format!("zlib data: {e}")))?;
-    if status != flate2::Status::StreamEnd || d.total_out() != n as u64 {
+        .decompress(src, out, rusty_zlib::InflateFlush::Finish)
+        .map_err(|_| inflate_error(d))?;
+    if status != rusty_zlib::Status::StreamEnd || d.total_out() != n as u64 {
         return Err(Error::invalid(format!(
             "zlib data inflates to {} bytes, expected {}",
             d.total_out(),
@@ -250,11 +258,11 @@ pub(crate) fn inflate_exact_reuse(
 
 /// Inflate a zlib stream into exactly `out.len()` bytes.
 pub(crate) fn inflate_exact(src: &[u8], out: &mut [u8]) -> Result<()> {
-    let mut d = flate2::Decompress::new(true);
+    let mut d = rusty_zlib::Inflate::new(true, 15);
     let status = d
-        .decompress(src, out, flate2::FlushDecompress::Finish)
-        .map_err(|e| Error::invalid(format!("zlib data: {e}")))?;
-    if status != flate2::Status::StreamEnd || d.total_out() != out.len() as u64 {
+        .decompress(src, out, rusty_zlib::InflateFlush::Finish)
+        .map_err(|_| inflate_error(&d))?;
+    if status != rusty_zlib::Status::StreamEnd || d.total_out() != out.len() as u64 {
         return Err(Error::invalid(format!(
             "zlib data inflates to {} bytes, expected {}",
             d.total_out(),
@@ -265,21 +273,26 @@ pub(crate) fn inflate_exact(src: &[u8], out: &mut [u8]) -> Result<()> {
 }
 
 /// Deflate at level 4 (zlib framing): miniz_oxide (byte-identical to the
-/// `exr` crate) or zlib-rs (about twice as fast, smaller output).
+/// `exr` crate) or rusty_zlib (about twice as fast, smaller output, and
+/// byte-identical to the zlib-rs this path used before).
 pub(crate) fn deflate(data: &[u8], deflater: crate::Deflate) -> Vec<u8> {
     match deflater {
         crate::Deflate::ExrCompatible => miniz_oxide::deflate::compress_to_vec_zlib(data, 4),
         crate::Deflate::Fast => {
-            let mut c = flate2::Compress::new(flate2::Compression::new(4), true);
+            let mut c = rusty_zlib::Deflate::new(4, true, 15);
             // zlib's compressBound: one call normally finishes.
             let n = data.len();
             let mut out = Vec::with_capacity(n + (n >> 12) + (n >> 14) + (n >> 25) + 64);
             loop {
                 let consumed = usize::try_from(c.total_in()).unwrap_or(n).min(n);
                 let status = c
-                    .compress_vec(&data[consumed..], &mut out, flate2::FlushCompress::Finish)
+                    .compress_vec(
+                        &data[consumed..],
+                        &mut out,
+                        rusty_zlib::DeflateFlush::Finish,
+                    )
                     .expect("in-memory deflate cannot fail");
-                if status == flate2::Status::StreamEnd {
+                if status == rusty_zlib::Status::StreamEnd {
                     break out;
                 }
                 out.reserve(out.capacity().max(4096));

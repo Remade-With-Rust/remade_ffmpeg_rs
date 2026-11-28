@@ -923,7 +923,13 @@ fn nested_documents_have_no_access_either() {
 fn svgz_bomb_is_an_error() {
     let svg = format!(r#"<svg {NS}>{}</svg>"#, " ".repeat(8 << 20));
     let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
-    gz.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(svg.as_bytes(), 6));
+    let mut raw = vec![0u8; rusty_zlib::compress_bound(svg.len())];
+    let config = rusty_zlib::DeflateConfig {
+        level: 6,
+        window_bits: -15,
+        ..Default::default()
+    };
+    gz.extend_from_slice(rusty_zlib::compress_slice(&mut raw, svg.as_bytes(), config).0);
     gz.extend_from_slice(&[0; 8]);
     let opt = Options {
         max_svgz_bytes: 1 << 20,

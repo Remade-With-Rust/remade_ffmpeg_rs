@@ -653,7 +653,7 @@ fn header_stripping_comes_off_before_the_avcc_conversion() {
 
 #[test]
 fn zlib_frames_and_codec_private_inflate() {
-    let z = |d: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(d, 6);
+    let z = |d: &[u8]| zlib6(d);
     let head = opus_head(312);
     // Scope 3: frames and CodecPrivate. Chained after a header strip of
     // order 1, which was applied last, so comes off first.
@@ -747,7 +747,7 @@ fn kitchen_sink() -> Vec<u8> {
         enc,
     ]
     .concat();
-    let z = |d: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(d, 6)[1..].to_vec();
+    let z = |d: &[u8]| zlib6(d)[1..].to_vec();
     let group = |rel: i16, refer: bool, payload: &[u8]| {
         let mut g = el(
             crate::ID_BLOCK,
@@ -930,4 +930,16 @@ fn audio_time_base_with_codec_delay_keeps_its_rounding() {
         p.iter().map(|p| p.pts).collect::<Vec<_>>(),
         [Some(0), Some(20), Some(40), Some(60)]
     );
+}
+
+/// A zlib stream at level 6 (rusty_zlib), for the content-compression tests.
+fn zlib6(d: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; rusty_zlib::compress_bound(d.len())];
+    let config = rusty_zlib::DeflateConfig {
+        level: 6,
+        ..Default::default()
+    };
+    let (z, rc) = rusty_zlib::compress_slice(&mut out, d, config);
+    assert_eq!(rc, rusty_zlib::ReturnCode::Ok);
+    z.to_vec()
 }

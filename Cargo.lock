@@ -5536,10 +5536,10 @@ dependencies = [
 name = "rff-format-mkv"
 version = "0.9.7"
 dependencies = [
- "miniz_oxide 0.8.9",
  "rff-core",
  "rff-format",
  "rff-subtitle",
+ "rusty_zlib",
 ]
 
 [[package]]
@@ -5987,9 +5987,9 @@ checksum = "0c41a66390f96c0ee0bc0ee83a2bbef7990fd3144cb9d0e56f60396ac5f7fae7"
 name = "rusty_exr"
 version = "0.2.3"
 dependencies = [
- "flate2",
  "miniz_oxide 0.8.9",
  "rusty_alloc-api",
+ "rusty_zlib",
 ]
 
 [[package]]
@@ -6139,11 +6139,10 @@ dependencies = [
  "crc32fast",
  "criterion",
  "fdeflate",
- "flate2",
  "glob",
- "miniz_oxide 0.8.9",
  "rand 0.8.6",
  "rusty_alloc-api",
+ "rusty_zlib",
  "simd-adler32",
 ]
 
@@ -6163,7 +6162,6 @@ dependencies = [
  "fontdb",
  "harfrust",
  "kurbo",
- "miniz_oxide 0.8.9",
  "resvg",
  "rusty_alloc-api",
  "rusty_gif",
@@ -6173,6 +6171,7 @@ dependencies = [
  "rusty_svgtree",
  "rusty_webp",
  "rusty_xml",
+ "rusty_zlib",
  "skrifa",
  "unicode-bidi",
  "unicode-script",
@@ -6185,9 +6184,9 @@ version = "0.1.11"
 dependencies = [
  "bytemuck",
  "fax",
- "flate2",
  "rusty_alloc-api",
  "rusty_jpeg",
+ "rusty_zlib",
  "tiff",
  "weezl",
 ]
@@ -6313,6 +6312,12 @@ checksum = "5197ec5d527c840745aac0462b061d2841ad869ce2f878f5712cb0e549cd6027"
 dependencies = [
  "rusty_xml-tree",
 ]
+
+[[package]]
+name = "rusty_zlib"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "980ec12be86691b1f971a0cf4a216c55d39623319ffd973f95e03391337c408b"
 
 [[package]]
 name = "ryu"

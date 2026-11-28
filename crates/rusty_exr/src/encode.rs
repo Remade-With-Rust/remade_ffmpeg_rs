@@ -39,7 +39,8 @@ pub enum Deflate {
     /// the ones `exr` writes for the same image.
     #[default]
     ExrCompatible,
-    /// zlib-rs: about twice as fast as miniz_oxide on image data and
+    /// rusty_zlib (the house fork of zlib-rs; the same bytes zlib-rs
+    /// writes): about twice as fast as miniz_oxide on image data and
     /// slightly smaller output; the bytes differ from `exr`'s.
     Fast,
 }

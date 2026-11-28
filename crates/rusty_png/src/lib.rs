@@ -67,6 +67,7 @@ mod common;
 mod decoder;
 mod encoder;
 mod filter;
+mod flate;
 #[cfg(feature = "parallel")]
 pub mod pardeflate;
 pub mod prof;
