@@ -108,6 +108,103 @@ impl fmt::Display for CcittError {
 
 impl std::error::Error for CcittError {}
 
+mod recover;
+
+/// How a decode treats damaged data.
+///
+/// [`Recovery::Strict`], the default, refuses data that breaks the coding
+/// rules: an unknown code, an EOL code inside a row where none may be, data
+/// that ends before the last row.
+///
+/// [`Recovery::Lenient`] decodes such data as far as it goes, the way libtiff
+/// 4.7 (and so most fax viewers) does, and says what it repaired in
+/// [`Decoding::warnings`] / [`Decoded::warnings`]. Intact data decodes
+/// exactly as in strict mode, with no warnings. Some damage passes the strict
+/// rules (they let a Group 3 row start without its EOL code, so bits a
+/// damaged row left unused are read as the next row); libtiff's rules catch
+/// it, and lenient mode then gives libtiff's reading with a warning.
+///
+/// A lenient picture is only as good as its warnings say. Rows with no
+/// warning before the first one are exact. A [`WarningKind::ConcealedRow`]
+/// row is exact up to the damage and white after it; in 2-D coding the rows
+/// after it, up to the next 1-D row, are decoded against that repaired row
+/// and can be wrong without a warning of their own. After a
+/// [`WarningKind::Truncated`] row everything is fill. And a bit flip that
+/// turns one valid code into another can't be seen by any decoder: the row
+/// decodes, wrongly, with no warning, as it does in strict mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Recovery {
+    /// Refuse damaged data (an error).
+    #[default]
+    Strict,
+    /// Decode damaged data as far as it goes and report every repair.
+    Lenient,
+}
+
+/// What a [`Warning`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WarningKind {
+    /// The row is damaged and was repaired; decoding went on after it.
+    /// [`decode_with`] keeps the pixels decoded before the damage and makes
+    /// the rest of the row white, as libtiff does. [`decode_filter`] (PDF
+    /// `DamagedRowsBeforeError`) repeats the row before instead.
+    ConcealedRow,
+    /// Decoding stopped in this row: the data ended, or what followed could
+    /// not be decoded at all. With a known row count the row keeps the pixels
+    /// decoded before that point and the rest of it, and every later row, is
+    /// white. Without one, the output ends here.
+    Truncated,
+    /// `EndOfLine` was set but a row had no EOL code; it was decoded anyway.
+    /// The pixels are what the codes say; only the framing was missing.
+    MissingEndOfLine,
+}
+
+/// A repair a lenient decode made (see [`Recovery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Warning {
+    /// The row it concerns (0-based, in output rows).
+    pub row: u32,
+    /// What happened.
+    pub kind: WarningKind,
+    /// Details, for a person.
+    pub message: String,
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "row {}: {}", self.row, self.message)
+    }
+}
+
+/// What [`decode_with`] produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Decoding {
+    /// Packed rows, as [`decode`] returns them.
+    pub data: Vec<u8>,
+    /// Rows in `data`: `rows` from the options when it is set.
+    pub rows: u32,
+    /// Bytes of the input the decode used: up to the end of the last row, or
+    /// of the end-of-block code (RTC or EOFB) right after it, rounded up to
+    /// a whole byte; the whole input when it ran out early. Bytes past this
+    /// belong to whatever follows the image.
+    pub bytes_consumed: usize,
+    /// Every repair, in row order. Empty for intact data (and always empty
+    /// in strict mode).
+    pub warnings: Vec<Warning>,
+}
+
+impl Decoding {
+    /// No repair was needed: the data decoded under the strict rules.
+    #[must_use]
+    pub fn is_intact(&self) -> bool {
+        self.warnings.is_empty()
+    }
+}
+
 fn err<T>(row: u32, msg: impl Into<String>) -> Result<T, CcittError> {
     Err(CcittError {
         row,
@@ -684,6 +781,17 @@ pub(crate) fn decode_append(
     opts: &Options,
     out: &mut Vec<u8>,
 ) -> Result<(), CcittError> {
+    decode_core(data, opts, out).map(|_| ())
+}
+
+/// [`decode_append`], returning the rows decoded, the bit position the last
+/// one ended at and (Group 3) how many rows had an EOL code before them.
+#[inline]
+fn decode_core(
+    data: &[u8],
+    opts: &Options,
+    out: &mut Vec<u8>,
+) -> Result<(u32, usize, u32), CcittError> {
     let width = opts.columns;
     if width == 0 || width > 1 << 20 {
         return err(0, format!("unsupported column count {width}"));
@@ -701,6 +809,7 @@ pub(crate) fn decode_append(
     let mut cur: Vec<u32> = Vec::new();
     let mut eol_pending = false;
     let mut row: u32 = 0;
+    let mut eol_rows: u32 = 0;
 
     loop {
         if let Some(rows) = opts.rows {
@@ -741,12 +850,14 @@ pub(crate) fn decode_append(
                 decode_2d_row(&mut b, width, &reference, &mut cur, row)?
             }
             Coding::Group3_1D | Coding::Group3_2D => {
+                let row_start = b.pos;
                 let mut had_eol = eol_pending || b.take_eol();
                 if !had_eol && opts.encoded_byte_align {
                     b.align();
                     had_eol = b.take_eol();
                 }
                 eol_pending = false;
+                eol_rows += u32::from(had_eol);
                 if had_eol {
                     // Another EOL straight away (after an optional tag bit in
                     // 2-D mode) is RTC: end of page.
@@ -755,6 +866,8 @@ pub(crate) fn decode_append(
                         b.consume(1);
                     }
                     if b.take_eol() {
+                        // `decode_with` measures the RTC from its start.
+                        b.pos = row_start;
                         break;
                     }
                     b.pos = save;
@@ -809,7 +922,225 @@ pub(crate) fn decode_append(
             return err(row, format!("only {row} of {rows} rows present"));
         }
     }
-    Ok(())
+    Ok((row, b.pos, eol_rows))
+}
+
+/// [`decode`] with a choice of [`Recovery`], reporting the rows, the bytes
+/// of input used and, in lenient mode, every repair.
+///
+/// In strict mode the output is [`decode`]'s, and so are the errors. In
+/// lenient mode damaged data is decoded the way libtiff decodes it (see
+/// [`Recovery`]); the only errors are bad options (`columns` 0 or over
+/// 2^20, output over `max_output_bytes`).
+///
+/// ```
+/// use rusty_tiff::ccitt::{self, Coding, Options, Recovery, WarningKind};
+/// // 16x4, Group 3 1-D: every row starts with an EOL code.
+/// let pixels = [0x00, 0x00, 0xFF, 0x00, 0x0F, 0xF0, 0x00, 0x00];
+/// let opts = Options::new(Coding::Group3_1D, 16).with_rows(4);
+/// let mut coded = ccitt::encode(&pixels, &opts).unwrap();
+/// let whole = ccitt::decode_with(&coded, &opts, Recovery::Strict).unwrap();
+/// assert_eq!((whole.data.as_slice(), whole.bytes_consumed), (&pixels[..], coded.len()));
+///
+/// coded.truncate(7); // the data now ends inside row 2
+/// assert!(ccitt::decode(&coded, &opts).is_err());
+/// let cut = ccitt::decode_with(&coded, &opts, Recovery::Lenient).unwrap();
+/// assert_eq!(cut.data[..4], pixels[..4]); // rows 0 and 1 are intact
+/// assert_eq!(cut.data[6..], [0, 0]); // the last row is white
+/// assert_eq!(cut.warnings[0].kind, WarningKind::Truncated);
+/// ```
+pub fn decode_with(
+    data: &[u8],
+    opts: &Options,
+    recovery: Recovery,
+) -> Result<Decoding, CcittError> {
+    let mut out = Vec::new();
+    let strict = match decode_core(data, opts, &mut out) {
+        Ok((rows, pos, eol_rows)) => {
+            let mut b = Bits::new(data);
+            b.pos = pos;
+            skip_end_code(&mut b, opts.coding, opts.encoded_byte_align);
+            let intact = Decoding {
+                data: out,
+                rows,
+                bytes_consumed: bytes_of(&b),
+                warnings: Vec::new(),
+            };
+            let g3 = matches!(opts.coding, Coding::Group3_1D | Coding::Group3_2D);
+            // libtiff's rules need an EOL code before every Group 3 row and
+            // know no byte-aligned Group 3 or 4 (PDF's EncodedByteAlign):
+            // data like that which decodes is as good as it gets. (Data with
+            // EOL codes the strict decode never reached is not like that.)
+            let no_eols = g3 && eol_rows == 0 && !has_eol(data);
+            if recovery == Recovery::Strict || no_eols || opts.encoded_byte_align {
+                return Ok(intact);
+            }
+            Ok(intact)
+        }
+        Err(e) => Err(e),
+    };
+    let width = opts.columns;
+    let stride = width.div_ceil(8) as usize;
+    let bad_options = width == 0
+        || width > 1 << 20
+        || opts
+            .rows
+            .is_some_and(|r| (r as usize).saturating_mul(stride) > opts.max_output_bytes);
+    let e = match strict {
+        Err(e) if recovery == Recovery::Strict || bad_options => return Err(e),
+        s => s,
+    };
+    let mut out = Vec::new();
+    let mut warnings = recover::Warnings::default();
+    let done = match recover::decode(
+        data,
+        opts.coding,
+        width,
+        opts.rows,
+        opts.encoded_byte_align,
+        &mut out,
+        opts.max_output_bytes,
+        &mut warnings,
+    ) {
+        Ok(done) => done,
+        Err(_) if e.is_ok() => return e,
+        Err(row) => {
+            return err(row, "output would exceed max_output_bytes");
+        }
+    };
+    if !opts.black_is_1 {
+        for row in out.chunks_exact_mut(stride) {
+            for byte in row.iter_mut() {
+                *byte = !*byte;
+            }
+            if !width.is_multiple_of(8) {
+                row[stride - 1] &= 0xFFu8 << (8 - width % 8);
+            }
+        }
+    }
+    let rows = opts.rows.unwrap_or(done.rows);
+    let mut warnings = warnings.list;
+    let e = match e {
+        // Damage the strict rules let pass (a row without its EOL code, a
+        // row that runs past its width, a short row) is what libtiff's rules
+        // repair: their output wins. Intact data decodes alike under both,
+        // and the strict decode stands.
+        Ok(intact) if warnings.is_empty() && intact.data == out => return Ok(intact),
+        // Neither rule set saw damage, yet they read the rows differently:
+        // the data is damaged in a way that still decodes. libtiff's reading
+        // wins, and the first row where they part is reported.
+        Ok(intact) if warnings.is_empty() => {
+            let at = intact
+                .data
+                .chunks(stride)
+                .zip(out.chunks(stride))
+                .position(|(a, b)| a != b)
+                .unwrap_or(0) as u32;
+            warnings.push(Warning {
+                row: at,
+                kind: WarningKind::ConcealedRow,
+                message: "the codes from this row on read differently under the strict                           rules; damaged data, decoded as libtiff decodes it"
+                    .into(),
+            });
+            return Ok(Decoding {
+                data: out,
+                rows,
+                bytes_consumed: done.bits.div_ceil(8).min(data.len()),
+                warnings,
+            });
+        }
+        Ok(_) => {
+            return Ok(Decoding {
+                data: out,
+                rows,
+                bytes_consumed: done.bits.div_ceil(8).min(data.len()),
+                warnings,
+            })
+        }
+        Err(e) => e,
+    };
+    if warnings.is_empty() {
+        // The strict decoder refused something libtiff's rules let pass
+        // (say a row with no EOL code before it): still a repair.
+        warnings.push(Warning {
+            row: e.row,
+            kind: WarningKind::ConcealedRow,
+            message: e.message,
+        });
+    }
+    Ok(Decoding {
+        data: out,
+        rows,
+        bytes_consumed: done.bits.div_ceil(8).min(data.len()),
+        warnings,
+    })
+}
+
+/// Whether the data holds an EOL code anywhere: eleven zero bits, then a 1.
+fn has_eol(data: &[u8]) -> bool {
+    let mut zeros = 0u32;
+    for &byte in data {
+        if byte == 0 {
+            zeros += 8;
+            continue;
+        }
+        // Zero runs inside a byte are shorter than 11: only the run that
+        // reaches into this byte from the ones before can make an EOL.
+        if zeros + byte.leading_zeros() >= 11 {
+            return true;
+        }
+        zeros = byte.trailing_zeros();
+    }
+    false
+}
+
+/// Bytes used up to the reader's position, rounded up, within the data.
+fn bytes_of(b: &Bits<'_>) -> usize {
+    b.pos.div_ceil(8).min(b.data.len())
+}
+
+/// Consume the end-of-block code that follows the last row, if one does:
+/// EOFB for Group 4 (byte-aligned with `encoded_byte_align` when it is
+/// there), RTC (or any run of EOL codes, the 2-D tag bit after each) for
+/// Group 3.
+fn skip_end_code(b: &mut Bits<'_>, coding: Coding, aligned: bool) {
+    match coding {
+        Coding::ModifiedHuffman => b.align(),
+        Coding::Group4 => {
+            let save = b.pos;
+            if aligned && b.peek(24) != 0x00_1001 {
+                b.align();
+            }
+            if b.peek(24) == 0x00_1001 {
+                b.consume(24);
+            } else if b.peek(12) == 1 {
+                // The second half of an EOFB whose first EOL ended a row.
+                b.consume(12);
+            } else {
+                b.pos = save;
+            }
+        }
+        Coding::Group3_1D | Coding::Group3_2D => skip_eols(b, coding, 6),
+    }
+}
+
+/// Consume a run of up to `max` EOL codes (with fill). In 2-D a tag bit
+/// after an EOL is consumed when another EOL follows it, or when it ends a
+/// run of two or more (RTC's last tag bit). At most RTC's six: the zero fill
+/// after the last one and the bytes after the image can look like another.
+fn skip_eols(b: &mut Bits<'_>, coding: Coding, max: u32) {
+    let mut n = 0u32;
+    while n < max && b.take_eol() {
+        n += 1;
+        if coding == Coding::Group3_2D && b.peek(1) == 1 {
+            let save = b.pos;
+            b.consume(1);
+            if n < 2 && !at_eol(b, Coding::Group3_1D) {
+                b.pos = save;
+                break;
+            }
+        }
+    }
 }
 
 /// Decode Group 4 (T.6) data of `width` x `height` pixels. `opts.coding`,
@@ -863,6 +1194,13 @@ pub struct FilterOptions {
     pub options: Options,
     /// `EndOfLine`: an EOL code is required before every Group 3 row. EOL
     /// codes are accepted either way. Default false.
+    ///
+    /// The requirement is the standard's (ISO 32000-1 table 11: the codes
+    /// "shall" be present), so in strict mode a row without one is an error,
+    /// and with no `damaged_rows_before_error` the decode fails at row 0 on
+    /// data that has none at all. Writers do set the flag on such data, and
+    /// viewers read it anyway: [`Recovery::Lenient`] decodes the rows and
+    /// reports one [`WarningKind::MissingEndOfLine`].
     pub end_of_line: bool,
     /// `EndOfBlock`: the data ends with an end-of-block code (EOFB or RTC),
     /// which overrides `rows`: rows are decoded until it, or until the data
@@ -878,6 +1216,19 @@ pub struct FilterOptions {
     /// is replaced by the row before it, or by a white row if that one was
     /// damaged too, and decoding resumes at the next EOL. Default 0.
     pub damaged_rows_before_error: u32,
+    /// What to do with damaged data. Default [`Recovery::Strict`].
+    ///
+    /// [`Recovery::Lenient`] never fails on damaged data:
+    /// - Group 3 rows without an EOL code are decoded even when
+    ///   `end_of_line` is set (one [`WarningKind::MissingEndOfLine`]).
+    /// - Once the data has had an EOL code, any number of damaged rows are
+    ///   repaired as `damaged_rows_before_error` repairs them
+    ///   ([`WarningKind::ConcealedRow`] each).
+    /// - Damage with no EOL code to resume at (Group 4, Modified Huffman,
+    ///   Group 3 without EOLs), and data that ends before `rows` rows or the
+    ///   end-of-block code, end the output there
+    ///   ([`WarningKind::Truncated`]); the rows before are returned.
+    pub recovery: Recovery,
 }
 
 impl FilterOptions {
@@ -889,7 +1240,15 @@ impl FilterOptions {
             end_of_line: false,
             end_of_block: true,
             damaged_rows_before_error: 0,
+            recovery: Recovery::Strict,
         }
+    }
+
+    /// Set [`FilterOptions::recovery`].
+    #[must_use]
+    pub fn with_recovery(mut self, v: Recovery) -> Self {
+        self.recovery = v;
+        self
     }
 
     /// The PDF filter's parameters as they appear in `DecodeParms`: `K`,
@@ -958,6 +1317,16 @@ pub struct Decoded {
     pub rows: u32,
     /// How many of them replace damaged ones.
     pub damaged_rows: u32,
+    /// Bytes of the input the decode used: through the end-of-block code
+    /// (and any EOL codes right after the last row), or through the last
+    /// row when there is none, rounded up to a whole byte. When the output
+    /// was cut short by damage ([`WarningKind::Truncated`]), the bytes up to
+    /// where decoding stopped. A PostScript `CCITTFaxDecode` filter reads on
+    /// from here.
+    pub bytes_consumed: usize,
+    /// Every repair: the damaged rows, and in lenient mode missing EOL codes
+    /// and where the output was cut short. Empty for intact data.
+    pub warnings: Vec<Warning>,
 }
 
 /// How one row attempt ended.
@@ -990,48 +1359,88 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
     }
     let stride = width.div_ceil(8) as usize;
     let g3 = matches!(o.coding, Coding::Group3_1D | Coding::Group3_2D);
-    let tolerant = opts.end_of_line && g3;
+    let lenient = opts.recovery == Recovery::Lenient;
     let mut out = Decoded {
         data: Vec::new(),
         rows: 0,
         damaged_rows: 0,
+        bytes_consumed: 0,
+        warnings: Vec::new(),
     };
     let mut r = RowReader {
         b: Bits::new(data),
         reference: vec![width; 3],
         cur: Vec::new(),
         eol_pending: false,
-        eols: opts.end_of_line,
+        // In lenient mode only EOL codes really in the data count.
+        eols: opts.end_of_line && !lenient,
+        lenient,
+        warnings: Vec::new(),
     };
     // Changing elements of the last row, which a damaged one repeats, and
     // whether that row was itself damaged.
     let mut previous: Vec<u32> = Vec::new();
     let mut previous_damaged = true;
+    // Where the last row ended.
+    let mut end = 0usize;
+    // How the loop ended: at an end-of-block code (consumed after the loop),
+    // after the rows asked for (EOL codes or an EOFB right after them are
+    // consumed too), or elsewhere (nothing more is consumed).
+    let mut at_block_end = false;
+    let mut after_rows = false;
     loop {
         let row = out.rows;
         let enough = o.rows.is_some_and(|n| row >= n);
         if enough && !opts.end_of_block {
+            after_rows = true;
             break;
         }
-        let damaged = match r.next(opts, row) {
-            Ok(Next::Row) => false,
-            Ok(Next::EndOfBlock) => break,
+        let damage = match r.next(opts, row) {
+            Ok(Next::Row) => None,
+            Ok(Next::EndOfBlock) => {
+                at_block_end = true;
+                break;
+            }
             Ok(Next::EndOfData) => {
                 if opts.end_of_block && o.rows.is_some_and(|n| row < n) {
-                    return err(row, "data ended before the end-of-block code");
+                    if !lenient {
+                        return err(row, "data ended before the end-of-block code");
+                    }
+                    let n = o.rows.unwrap_or(0);
+                    r.warnings.push(Warning {
+                        row,
+                        kind: WarningKind::Truncated,
+                        message: format!("data ended after {row} of {n} rows"),
+                    });
                 }
                 break;
             }
             // Past the declared rows there was no end-of-block code to find.
-            Err(_) if enough => break,
+            Err(_) if enough => {
+                after_rows = true;
+                break;
+            }
             Err(e) => {
-                if !tolerant || out.damaged_rows >= opts.damaged_rows_before_error {
+                // Damaged rows are repaired only where an EOL code can
+                // frame the next row.
+                let tolerant = g3 && if lenient { r.eols } else { opts.end_of_line };
+                if tolerant && (lenient || out.damaged_rows < opts.damaged_rows_before_error) {
+                    Some(e.message)
+                } else if lenient {
+                    r.warnings.push(Warning {
+                        row,
+                        kind: WarningKind::Truncated,
+                        message: format!("{}; no EOL code to resume at, output ends", e.message),
+                    });
+                    end = r.b.pos.min(r.b.total());
+                    break;
+                } else {
                     return Err(e);
                 }
-                true
             }
         };
-        if damaged {
+        let damaged = damage.is_some();
+        if let Some(message) = damage {
             if !r.eol_pending {
                 while !r.b.rest_is_zero() && !r.eol_pending {
                     r.eol_pending = r.b.take_eol();
@@ -1041,6 +1450,11 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
                 }
             }
             out.damaged_rows += 1;
+            r.warnings.push(Warning {
+                row,
+                kind: WarningKind::ConcealedRow,
+                message: format!("{message}; row replaced by the one before"),
+            });
             r.cur.clear();
             if !previous_damaged {
                 r.cur.extend_from_slice(&previous);
@@ -1058,7 +1472,35 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
         previous.clone_from(&r.cur);
         previous_damaged = damaged;
         out.rows += 1;
+        // A damaged row ends where its EOL code starts (already consumed).
+        end = r.b.pos;
     }
+    if at_block_end {
+        // The reader stands at the code, or for Group 3 just past its first
+        // EOL (before a 2-D tag bit).
+        if g3 {
+            let save = r.b.pos;
+            if o.coding == Coding::Group3_2D && r.b.peek(1) == 1 {
+                r.b.consume(1);
+                if !at_eol(&mut r.b, Coding::Group3_1D) {
+                    r.b.pos = save;
+                }
+            }
+            // The first of RTC's six EOLs is behind the reader.
+            skip_eols(&mut r.b, o.coding, 5);
+        } else {
+            skip_end_code(&mut r.b, o.coding, o.encoded_byte_align);
+        }
+        end = r.b.pos;
+    } else if after_rows && o.coding != Coding::ModifiedHuffman {
+        r.b.pos = end;
+        skip_end_code(&mut r.b, o.coding, o.encoded_byte_align);
+        end = r.b.pos;
+    } else if o.coding == Coding::ModifiedHuffman {
+        end = end.div_ceil(8) * 8;
+    }
+    out.bytes_consumed = end.div_ceil(8).min(data.len());
+    out.warnings = r.warnings;
     Ok(out)
 }
 
@@ -1068,8 +1510,11 @@ struct RowReader<'a> {
     cur: Vec<u32>,
     /// An EOL has been consumed that belongs to the next row.
     eol_pending: bool,
-    /// Rows have EOLs (always expected when required).
+    /// Rows have EOLs (always expected when required, in strict mode).
     eols: bool,
+    /// [`Recovery::Lenient`].
+    lenient: bool,
+    warnings: Vec<Warning>,
 }
 
 /// Whether an EOL follows, after the tag bit of the one before in 2-D mode.
@@ -1139,7 +1584,22 @@ impl RowReader<'_> {
                     return Ok(Next::EndOfData);
                 }
                 if opts.end_of_line && !had_eol {
-                    return err(row, "end-of-line code missing");
+                    if !self.lenient {
+                        return err(row, "end-of-line code missing");
+                    }
+                    if !self
+                        .warnings
+                        .iter()
+                        .any(|w| w.kind == WarningKind::MissingEndOfLine)
+                    {
+                        self.warnings.push(Warning {
+                            row,
+                            kind: WarningKind::MissingEndOfLine,
+                            message:
+                                "EndOfLine is set but the row has no EOL code; decoded without"
+                                    .into(),
+                        });
+                    }
                 }
                 if o.coding == Coding::Group3_2D {
                     two_d = b.peek(1) == 0;

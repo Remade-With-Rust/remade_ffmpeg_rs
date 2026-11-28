@@ -208,7 +208,19 @@ decodes one, `dec.exif_ifd()?` plus `dec.find_tag_in(&ifd, tag)?` read EXIF.
 The encoder writes the same shape with `new_subimage` and `write_directory`.
 The CCITT codec is usable on its own (for PDF `CCITTFaxDecode`):
 `rusty_tiff::ccitt::decode(data, &Options { .. })`, whose fields map onto the
-PDF filter parameters.
+PDF filter parameters. `ccitt::decode_with` and `ccitt::decode_filter` also
+report the input bytes a decode used (`bytes_consumed`, for a PostScript
+filter that reads on after the image).
+
+Damaged fax data is refused by default. `ccitt::Recovery::Lenient` (in
+`ccitt::decode_with`, `FilterOptions::recovery`, or `Limits::ccitt_recovery`
+for the TIFF decoder) decodes it the way libtiff 4.7 does: a bad code ends
+its row, the rest of the row is white, Group 3 resumes at the next EOL code,
+and data that ends early leaves the rest of the image white. Every repair is
+listed as a warning (`Decoding::warnings`, `Decoder::warnings()`); data the
+strict rules accept, and libtiff reads the same way, decodes as in strict
+mode with no warnings. On 21,000 damaged copies of libtiff-written faxes the
+lenient output equals libtiff's pixel for pixel (see the PR that added it).
 
 ## Scope
 
