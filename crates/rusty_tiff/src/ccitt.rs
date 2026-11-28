@@ -1101,8 +1101,10 @@ fn bytes_of(b: &Bits<'_>) -> usize {
 
 /// Consume the end-of-block code that follows the last row, if one does:
 /// EOFB for Group 4 (byte-aligned with `encoded_byte_align` when it is
-/// there), RTC (or any run of EOL codes, the 2-D tag bit after each) for
-/// Group 3.
+/// there), RTC for Group 3 (two or more EOL codes, the 2-D tag bit after
+/// each). A lone EOL is left alone: the zero fill after the last row and
+/// the bytes after the image (PostScript, in an EPS file) can look like
+/// one, and the decode must not run into them.
 fn skip_end_code(b: &mut Bits<'_>, coding: Coding, aligned: bool) {
     match coding {
         Coding::ModifiedHuffman => b.align(),
@@ -1113,14 +1115,15 @@ fn skip_end_code(b: &mut Bits<'_>, coding: Coding, aligned: bool) {
             }
             if b.peek(24) == 0x00_1001 {
                 b.consume(24);
-            } else if b.peek(12) == 1 {
-                // The second half of an EOFB whose first EOL ended a row.
-                b.consume(12);
             } else {
                 b.pos = save;
             }
         }
-        Coding::Group3_1D | Coding::Group3_2D => skip_eols(b, coding, 6),
+        Coding::Group3_1D | Coding::Group3_2D => {
+            if at_rtc(b, coding) {
+                skip_eols(b, coding, 6);
+            }
+        }
     }
 }
 
@@ -1387,6 +1390,8 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
     // after the rows asked for (EOL codes or an EOFB right after them are
     // consumed too), or elsewhere (nothing more is consumed).
     let mut at_block_end = false;
+    // Group 3: the reader stopped at the RTC's first EOL, not past it.
+    let mut rtc_ahead = false;
     let mut after_rows = false;
     loop {
         let row = out.rows;
@@ -1395,10 +1400,12 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
             after_rows = true;
             break;
         }
+        let before = r.b.pos;
         let damage = match r.next(opts, row) {
             Ok(Next::Row) => None,
             Ok(Next::EndOfBlock) => {
                 at_block_end = true;
+                rtc_ahead = r.b.pos == before;
                 break;
             }
             Ok(Next::EndOfData) => {
@@ -1486,10 +1493,14 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
                     r.b.pos = save;
                 }
             }
-            // The first of RTC's six EOLs is behind the reader.
-            skip_eols(&mut r.b, o.coding, 5);
-        } else {
+            // Unless the reader is at its start, the first of RTC's six EOLs
+            // is behind it.
+            skip_eols(&mut r.b, o.coding, if rtc_ahead { 6 } else { 5 });
+        } else if r.b.peek(24) == 0x00_1001 || o.encoded_byte_align {
             skip_end_code(&mut r.b, o.coding, o.encoded_byte_align);
+        } else if r.b.peek(12) == 1 {
+            // The second half of an EOFB whose first EOL ended a row.
+            r.b.consume(12);
         }
         end = r.b.pos;
     } else if after_rows && o.coding != Coding::ModifiedHuffman {

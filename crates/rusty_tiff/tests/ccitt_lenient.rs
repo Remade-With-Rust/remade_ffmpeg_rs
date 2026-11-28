@@ -413,3 +413,32 @@ fn tiff_decoder_lenient_reports_repairs() {
     assert!(first > 0);
     assert_eq!(out[..first * 20], grey[..first * 20]);
 }
+
+/// libtiff ends a Group 3 strip with no RTC, its last byte zero fill. The
+/// fill and a newline after it look like an EOL; the count must not take it.
+#[test]
+fn bytes_consumed_ignores_a_lone_eol_lookalike_after_the_image() {
+    // One 256-pixel row from libtiff (EOL, codes, zero fill to two bytes).
+    let row = [
+        0b0000_0000,
+        0b0001_0001,
+        0b0100_0100,
+        0b0010_0110,
+        0b1001_0101,
+        0b1010_1001,
+        0b0000_1101,
+        0b0000_0000,
+    ];
+    let o = Options::new(Coding::Group3_1D, 256).with_rows(1);
+    let mut more = row.to_vec();
+    more.extend_from_slice(b"\nshowpage\n");
+    let f = FilterOptions::new(o.clone()).with_end_of_block(false);
+    let alone = decode_filter(&row, &f).unwrap();
+    let followed = decode_filter(&more, &f).unwrap();
+    assert_eq!(alone.data, followed.data);
+    assert_eq!(alone.bytes_consumed, followed.bytes_consumed);
+    let a = decode_with(&row, &o, Recovery::Strict).unwrap();
+    let b = decode_with(&more, &o, Recovery::Strict).unwrap();
+    assert_eq!(a.bytes_consumed, alone.bytes_consumed);
+    assert_eq!(b.bytes_consumed, alone.bytes_consumed);
+}
