@@ -49,13 +49,14 @@ mod values;
 mod writer;
 
 #[cfg(feature = "fonts")]
-pub use fonts::Fonts;
+pub use fonts::{FaceInfo, FallbackFn, Fonts, FontsDb, SelectFn};
 pub use rusty_raster;
 pub use tree::{
     BaseGradient, ClipPath, Color, Fill, Group, Image, ImageKind, LinearGradient, Mask, Node,
     Paint, PaintOrder, Path, Pattern, RadialGradient, Stop, Stroke,
 };
 
+pub use image::{ImageLoad, ImageLoader, ImageRequest, ImageSource};
 pub use writer::WriteOptions;
 
 use rusty_raster::{PixmapMut, Size, Transform};
@@ -76,6 +77,9 @@ pub enum Error {
     /// The document exceeds [`Options::max_nodes`] or
     /// [`Options::max_depth`] (after `use` expansion).
     ElementsLimitReached,
+    /// The [`Options::image_loader`] answered [`ImageLoad::Fail`] for an
+    /// image of the document (or of a document embedded in it).
+    ImageRefused,
 }
 
 impl std::fmt::Display for Error {
@@ -86,6 +90,7 @@ impl std::fmt::Display for Error {
             Error::InvalidSize => f.write_str("the SVG has an invalid size"),
             Error::MalformedGzip => f.write_str("the compressed data is not valid gzip"),
             Error::ElementsLimitReached => f.write_str("the SVG exceeds the element limits"),
+            Error::ImageRefused => f.write_str("an image of the SVG was refused"),
         }
     }
 }
@@ -108,6 +113,10 @@ pub struct Options {
     /// The size used when `width`/`height` are percentages without a
     /// `viewBox`.
     pub default_size: Size,
+    /// Loads `<image>` and `feImage` references: linked files, URLs, and
+    /// `data:` URIs under the application's rules (see [`ImageLoader`]).
+    /// With `None`, only `data:` URIs are loaded.
+    pub image_loader: Option<std::sync::Arc<dyn ImageLoader>>,
     /// Languages for `systemLanguage` matching.
     pub languages: Vec<String>,
     /// Maximum elements after `use` expansion. Bounds `use` amplification
@@ -147,6 +156,7 @@ impl Default for Options {
             #[cfg(feature = "text")]
             fonts: None,
             default_size: Size::from_wh(100.0, 100.0).unwrap_or_else(|| unreachable!()),
+            image_loader: None,
             languages: vec!["en".to_string()],
             max_nodes: 500_000,
             max_depth: 1024,
@@ -191,6 +201,9 @@ pub struct Tree {
     max_layer_bytes: u64,
     max_image_pixels: u64,
     max_filter_work: u64,
+    /// The provider the text was laid out with.
+    #[cfg(feature = "text")]
+    fonts: Option<std::sync::Arc<dyn text::FontProvider>>,
 }
 
 impl Tree {
@@ -200,6 +213,7 @@ impl Tree {
         let mut limits = image::Nested {
             depth: 0,
             nodes_left: opt.max_nodes,
+            failed: false,
         };
         Tree::parse(data, opt, &mut limits)
     }
@@ -237,6 +251,9 @@ impl Tree {
         let node_count = doc.len();
         limits.nodes_left = limits.nodes_left.saturating_sub(node_count);
         let converted = convert::convert_doc(&doc, opt, limits)?;
+        if limits.failed {
+            return Err(Error::ImageRefused);
+        }
         drop(doc);
         drop(xml);
         let s = converted.size;
@@ -251,6 +268,8 @@ impl Tree {
             max_layer_bytes: opt.max_layer_bytes,
             max_image_pixels: opt.max_image_pixels,
             max_filter_work: opt.max_filter_work,
+            #[cfg(feature = "text")]
+            fonts: opt.fonts.clone(),
         })
     }
 
@@ -299,6 +318,14 @@ impl Tree {
     pub fn root(&self) -> &Group {
         &self.root
     }
+
+    /// The font provider the tree's text was laid out with
+    /// ([`Options::fonts`]): the one the [`FontId`](text::FontId)s of
+    /// [`Text::glyph_runs`](text::Text::glyph_runs) belong to.
+    #[cfg(feature = "text")]
+    pub fn fonts(&self) -> Option<&std::sync::Arc<dyn text::FontProvider>> {
+        self.fonts.as_ref()
+    }
 }
 
 /// Renders `tree` onto `pixmap` with `transform` applied to the canvas.
@@ -312,5 +339,29 @@ pub fn render(tree: &Tree, transform: Transform, pixmap: &mut PixmapMut) {
     ) else {
         return;
     };
-    render::render_nodes(&tree.root, &mut ctx, transform, pixmap);
+    render::render_nodes(&tree.root.children, &mut ctx, transform, pixmap);
+}
+
+/// Renders one node of `tree` (or of a tree inside it: a clip path's, a
+/// mask's, a pattern's or an embedded document's) onto `pixmap`, with the
+/// limits `tree` was parsed with. As `resvg::render_node`: the node's own
+/// transform, opacity, blend mode, clip path, mask and filters apply, its
+/// parents' do not, and `transform` maps the parent's coordinates to the
+/// pixmap.
+///
+/// To rasterise a filtered group at scale `s` (a PDF writer drawing what it
+/// cannot express): take its [`Group::layer_bounding_box`] through its
+/// [`Group::transform`], size a pixmap to that box times `s`, and render
+/// with `Transform::from_scale(s, s).pre_translate(-box.x(), -box.y())`.
+pub fn render_node(tree: &Tree, node: &Node, transform: Transform, pixmap: &mut PixmapMut) {
+    let Some(mut ctx) = render::Context::new(
+        pixmap.width(),
+        pixmap.height(),
+        tree.max_layer_bytes,
+        tree.max_image_pixels,
+        tree.max_filter_work,
+    ) else {
+        return;
+    };
+    render::render_nodes(std::slice::from_ref(node), &mut ctx, transform, pixmap);
 }

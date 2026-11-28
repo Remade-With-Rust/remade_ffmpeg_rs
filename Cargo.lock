@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.26"
+version = "0.4.27"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5656,7 +5656,7 @@ version = "0.9.7"
 
 [[package]]
 name = "rff-server"
-version = "0.3.43"
+version = "0.3.44"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6099,7 +6099,7 @@ checksum = "b35bb38ede33530215847029cc10d006b9bd23d24bc46c84b24aa4d07675c40f"
 
 [[package]]
 name = "rusty_jpx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rusty_alloc-api",
 ]
@@ -6157,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_svgtree"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "fontdb",
  "harfrust",
@@ -6215,10 +6215,11 @@ dependencies = [
 
 [[package]]
 name = "rusty_xml"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb630b333cf9e9b8651721480d189c480cd5ada556d76b1d23573cf33d34e10"
+checksum = "9f95d8d14b241299b982841741930a4464ff43f80f428a71036041228b59679a"
 dependencies = [
+ "rusty_xml-html",
  "rusty_xml-parser",
  "rusty_xml-reader",
  "rusty_xml-sax",
@@ -6229,20 +6230,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusty_xml-parser"
-version = "0.10.6"
+name = "rusty_xml-core"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c783519ea7a90141d44dc8b9ea93a7b96b26ae524ffa0c7e0f6a4a8d8aea4164"
+checksum = "afd625a7379a0279077efa19357810fbab907995f64f66e5f92c3c27d8e28818"
 dependencies = [
+ "rusty_xml-tree",
+]
+
+[[package]]
+name = "rusty_xml-html"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c827295649c388339688fddf260c87b60e7ed82edefa93dd97517e9065e7c251"
+dependencies = [
+ "rusty_xml-core",
+ "rusty_xml-tree",
+]
+
+[[package]]
+name = "rusty_xml-parser"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "059e8aa6bb8afa276585362f12bb44be2f3df4ded715cf516f465bc0aa7e439c"
+dependencies = [
+ "rusty_xml-core",
  "rusty_xml-sax",
  "rusty_xml-tree",
 ]
 
 [[package]]
 name = "rusty_xml-reader"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a958fc88aba53a88944d6af3525e7d6bf3e3b8d096d6f5f8cd9fedd306eb2347"
+checksum = "3af3b4dbde7451c1817490082218ac323665903862a845e020ed41fb49bc853a"
 dependencies = [
  "rusty_xml-parser",
  "rusty_xml-tree",
@@ -6250,24 +6271,24 @@ dependencies = [
 
 [[package]]
 name = "rusty_xml-sax"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7919b6798f51c4dcce5630d563dab40f0cc8762b143d2a614340dd33d5f7df43"
+checksum = "e7dbe289c462de0764cc0d5e53db1e98f1b69422e76ea94eaa46def72ef49012"
 
 [[package]]
 name = "rusty_xml-tree"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23ee0a1b3118a863a2e1ac424774042da8e750aaac5303e59a3fd8a0aaaa013d"
+checksum = "0c7d9fd30da99cd94a6bb837a0850e449f2fbf44a911c626c7e0d236f263aff4"
 dependencies = [
  "compact_str",
 ]
 
 [[package]]
 name = "rusty_xml-valid"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a7b7d3dedd16a3987157c14e9dabd85cc8c4326d0fc761199a0e99c951647cf"
+checksum = "7e38dc12b49b572aba9a2de7da7e2cd454de64f148add67ef86aa2d57ac2cd4c"
 dependencies = [
  "rusty_xml-parser",
  "rusty_xml-tree",
@@ -6276,18 +6297,18 @@ dependencies = [
 
 [[package]]
 name = "rusty_xml-writer"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d2c3287748e01d38348007bbd3c36b1d7ae245981efe66b6698ee0d5908fbc"
+checksum = "a36eec84dc96f91ed49306196a11aa66f75359ca4d22aa59f815d8aab5feccaf"
 dependencies = [
  "rusty_xml-tree",
 ]
 
 [[package]]
 name = "rusty_xml-xpath"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eaff86947895a287988a27a17935c0c0c59cc53c7c921ce73a00ee219c4d164"
+checksum = "5197ec5d527c840745aac0462b061d2841ad869ce2f878f5712cb0e549cd6027"
 dependencies = [
  "rusty_xml-tree",
 ]

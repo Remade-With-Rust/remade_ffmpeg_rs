@@ -142,6 +142,70 @@ let opt = rusty_svgtree::Options {
 };
 ```
 
+### An application's own font matching
+
+`Fonts::set_select` and `Fonts::set_fallback` replace the built-in matching
+with the application's, as usvg's `FontResolver` does. The callbacks get a
+`FontsDb`: the built-in matching (`query`, `default_fallback`), the faces
+and their names (`faces`, `face`, `has_char`, `with_face_data`), and adding
+faces while text is laid out, from a file (`add_file`, read when first used)
+or from shared memory without a copy (`add_shared`).
+
+```rust,ignore
+let mut fonts = rusty_svgtree::Fonts::new();
+fonts.set_select(|font, db| {
+    for f in &font.families {
+        if let rusty_svgtree::text::FontFamily::Named(name) = f {
+            if let Some(face) = db.faces().find(|face| {
+                face.post_script_name.eq_ignore_ascii_case(name)
+                    || face.families.iter().any(|n| n.eq_ignore_ascii_case(name))
+            }) {
+                return Some(face.id);
+            }
+            if let Some(path) = app_font_path(name) {
+                return db.add_file(path).first().copied();
+            }
+        }
+    }
+    db.query(font)
+});
+```
+
+## Drawing the tree elsewhere (a PDF, a vector surface)
+
+The tree is a public, read-only view of the resolved document (after CSS,
+`use` expansion and unit resolution), the stage a usvg tree gives krilla-svg.
+A writer walks `Tree::root()`: groups (transform, opacity, blend mode,
+isolation, clip path, mask, filters), paths (`Path::data().segments()` in
+user space, fill, stroke), paints (colour, linear and radial gradients and
+patterns, all already in user space: `objectBoundingBox` is folded into their
+transforms), images (encoded bytes, so JPEG passes through; `ImageKind::Svg`
+is a nested `Tree`) and text. Structs have accessor methods; `Node`,
+`ImageKind`, `filter::Kind` and the new types are `#[non_exhaustive]`.
+
+| what | needs | for |
+|---|---|---|
+| `Text::glyph_runs()`: shaped glyphs (font id, glyph id, placement, the source text of the cluster) and the decoration paths | `text` | text kept as text, with `ToUnicode` |
+| `FontProvider::font_data()`, `FontData`, `Tree::fonts()` | `text` | embedding the fonts: a provided method, `None` unless the provider gives the file |
+| `Fonts`' `font_data` (the file's bytes, read once, shared) | `fonts` | |
+| `render_node(&Tree, &Node, Transform, &mut PixmapMut)` | none | rasterising what a writer cannot express (a filtered group), as `resvg::render_node` |
+| `Image::decode(max_pixels)` | `raster-images` (default) | premultiplied RGBA8 pixels; `None` without the feature |
+
+With `default-features = false, features = ["text"]` and an application's
+own `FontProvider` in `Options::fonts`, glyph runs and `font_data` work
+without `fontdb` or a system-font scan. A provider's `FontId` is the key to
+de-duplicate fonts on: the same provider and id are the same face in every
+tree parsed with it (nested `ImageKind::Svg` trees included). A run's
+`variations` (plus `opsz` from `optical_size`) are the axis values its glyphs
+were shaped and drawn with.
+
+A node's `abs_transform` is the product of the transforms down from the root
+of the tree, or of the clip path, mask or pattern it is in, including the
+`objectBoundingBox` and `viewBox` wrappers of mask and pattern content (usvg
+0.48 leaves the box out in bounding-box pattern content). A pattern that
+needs nothing from the painted element is one `Arc` for all of its uses, so
+a renderer can cache its tile by address.
+
 ## Writing SVG
 
 `Tree::to_svg_string` writes the tree back with every style resolved. All 1718
@@ -179,12 +243,47 @@ bound style-sheet matching, `use` cycle checks and the re-conversion of shared
 clip paths, patterns and markers. `use` reference cycles are
 skipped (resvg instead fails the whole document); clip-path, mask and pattern
 cycles are broken. Embedded documents share the limits of the one around them
-and nest 8 deep. Only `data:` image URIs are loaded: no file or network
-access. `Tree::skipped` says what was left out.
+and nest 8 deep. By default only `data:` image URIs are loaded: no file or
+network access. `Tree::skipped` says what was left out.
+
+## Linked images and nested documents
+
+`Options::image_loader` takes an `ImageLoader`, asked once per distinct
+`<image>` / `feImage` reference before anything is decoded, with the source
+(a `data:` URI's MIME type and decoded bytes, or the URL text as written) and
+the nesting depth. It answers `Default` (as without a loader), `Skip`,
+`Fail` (the parse fails with `Error::ImageRefused`, for a strict caller) or
+`Data(bytes)`: PNG, JPEG, GIF or WebP by content, or else an SVG document,
+which is parsed with the same options, shares the element limit of the
+documents around it and asks the loader for its own images one level deeper.
+
+```rust,ignore
+#[derive(Debug)]
+struct Files(std::path::PathBuf);
+
+impl rusty_svgtree::ImageLoader for Files {
+    fn load(&self, r: &rusty_svgtree::ImageRequest) -> rusty_svgtree::ImageLoad {
+        use rusty_svgtree::{ImageLoad, ImageSource};
+        match r.source {
+            ImageSource::Url(href) => match std::fs::read(self.0.join(href)) {
+                Ok(data) => ImageLoad::Data(std::sync::Arc::new(data)),
+                Err(_) => ImageLoad::Skip,
+            },
+            _ => ImageLoad::Default,
+        }
+    }
+}
+```
+
+Against resvg 0.48.1 loading the same files from its `resources_dir`: the
+1,281 SVGs of the identity corpus (Vector's and Fig's corpora and real SVGs
+from the house repos) drawn as nested documents are 1,280 pixel-identical,
+the other 58.73 dB; linked copies of every `data:` image in them draw
+exactly as the embedded ones.
 
 ## Not done yet
 
-- No external `href`s (by design), no animation.
+- No animation; external `href`s only through `Options::image_loader`.
 - A house font stack: see Text.
 
 ## License
