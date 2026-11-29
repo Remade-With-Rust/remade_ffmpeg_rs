@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- *(ccitt)* lenient `decode_with` no longer reports damage on intact data the strict rules accept (pdf.js `ccitt_EndOfBlock_false.pdf`, Group 3 rows without EOL codes before an RTC); a strict decode stands wherever libtiff's rules read the same pixels. `decode_with` is documented as the TIFF reading; PDF/EPS callers want `decode_filter`.
+- *(ccitt)* `decode_filter` (both modes) and lenient `decode_with` report `Truncated` at the first missing row whenever the output has fewer rows than `Rows`.
+
 ## [0.1.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_tiff-v0.1.11...rusty_tiff-v0.1.12) - 2026-11-28
 
 ### Added
