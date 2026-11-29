@@ -442,3 +442,113 @@ fn bytes_consumed_ignores_a_lone_eol_lookalike_after_the_image() {
     assert_eq!(a.bytes_consumed, alone.bytes_consumed);
     assert_eq!(b.bytes_consumed, alone.bytes_consumed);
 }
+
+fn pdfjs(k: i32, eob: bool) -> Vec<u8> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/ccitt-pdfjs")
+        .join(format!("k{k}_eob{}.fax", u8::from(eob)));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// pdf.js's `ccitt_EndOfBlock_false.pdf`: intact streams strict mode reads
+/// are intact in lenient mode too, through both entry points. (0.1.12's
+/// `decode_with` read the K 0 stream, whose rows have no EOL codes and whose
+/// RTC has, by libtiff's rules and reported rows 0-4 as damaged.)
+#[test]
+fn pdfjs_intact_streams_stay_intact_in_lenient_mode() {
+    for k in [-1, 0, 1] {
+        for eob in [false, true] {
+            let data = pdfjs(k, eob);
+            let f = FilterOptions::from_pdf(k, 81, 26).with_end_of_block(eob);
+            let strict = ccitt::decode(&data, &f.options).unwrap();
+            assert_eq!(strict.len(), 26 * 11);
+            let l = decode_with(&data, &f.options, Recovery::Lenient).unwrap();
+            assert!(l.is_intact(), "k{k} eob{eob}: {:?}", l.warnings);
+            assert_eq!(l.data, strict, "k{k} eob{eob}");
+            assert_eq!(l.bytes_consumed, data.len(), "k{k} eob{eob}");
+            let fs = decode_filter(&data, &f).unwrap();
+            let fl = decode_filter(&data, &f.clone().with_recovery(Recovery::Lenient)).unwrap();
+            assert_eq!(
+                (fl.rows, &fl.data, fl.bytes_consumed),
+                (26, &fs.data, data.len())
+            );
+            assert_eq!(fs.data, strict);
+            assert!(
+                fl.warnings.is_empty() && fs.warnings.is_empty(),
+                "k{k} eob{eob}"
+            );
+        }
+    }
+}
+
+/// The same streams cut in half: every entry point that returns fewer rows
+/// than `Rows` says where with a `Truncated`. (0.1.12's lenient
+/// `decode_filter` returned 12 of the K 1 / `EndOfBlock` false stream's 26
+/// rows with only a `ConcealedRow`.)
+#[test]
+fn pdfjs_cut_streams_report_the_missing_rows() {
+    for k in [-1, 0, 1] {
+        for eob in [false, true] {
+            let full = pdfjs(k, eob);
+            let data = &full[..full.len() / 2];
+            let f = FilterOptions::from_pdf(k, 81, 26).with_end_of_block(eob);
+            for r in [Recovery::Strict, Recovery::Lenient] {
+                let Ok(d) = decode_filter(data, &f.clone().with_recovery(r)) else {
+                    assert_eq!(r, Recovery::Strict);
+                    continue;
+                };
+                assert!(d.rows < 26, "k{k} eob{eob} {r:?}");
+                let t: Vec<_> = d
+                    .warnings
+                    .iter()
+                    .filter(|w| w.kind == WarningKind::Truncated)
+                    .collect();
+                assert_eq!(t.len(), 1, "k{k} eob{eob} {r:?}: {:?}", d.warnings);
+                assert_eq!(t[0].row, d.rows, "k{k} eob{eob} {r:?}");
+                // The rows before the damage are the intact stream's.
+                let whole = decode_filter(&full, &f).unwrap();
+                let first = d.warnings[0].row as usize;
+                assert_eq!(d.data[..first * 11], whole.data[..first * 11]);
+            }
+            let l = decode_with(data, &f.options, Recovery::Lenient).unwrap();
+            assert_eq!(l.rows, 26);
+            assert!(
+                l.warnings.iter().any(|w| w.kind == WarningKind::Truncated),
+                "k{k} eob{eob}"
+            );
+        }
+    }
+}
+
+/// The intact-data gate: wherever strict `decode` succeeds on intact data,
+/// lenient `decode_with` is intact and gives the same rows. Over every
+/// Ghostscript-encoded parameter combination and the pdf.js streams.
+#[test]
+fn lenient_is_intact_wherever_strict_decodes_intact_data() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut checked = 0;
+    for (sub, w, h) in [("ccitt-pdf", 123u32, 40u32), ("ccitt-pdfjs", 81, 26)] {
+        for e in std::fs::read_dir(dir.join(sub)).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".fax") else {
+                continue;
+            };
+            let k: i32 = stem[1..stem.find('_').unwrap()].parse().unwrap();
+            let data = std::fs::read(&p).unwrap();
+            for rows in [Some(h), None] {
+                let mut o = FilterOptions::from_pdf(k, w, h).options;
+                o.rows = rows;
+                o.encoded_byte_align = stem.contains("al1");
+                let Ok(strict) = ccitt::decode(&data, &o) else {
+                    continue;
+                };
+                let l = decode_with(&data, &o, Recovery::Lenient).unwrap();
+                assert!(l.is_intact(), "{name} rows {rows:?}: {:?}", l.warnings);
+                assert_eq!(l.data, strict, "{name} rows {rows:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 30, "{checked}");
+}

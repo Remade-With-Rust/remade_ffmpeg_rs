@@ -192,13 +192,16 @@ pub struct Decoding {
     /// a whole byte; the whole input when it ran out early. Bytes past this
     /// belong to whatever follows the image.
     pub bytes_consumed: usize,
-    /// Every repair, in row order. Empty for intact data (and always empty
-    /// in strict mode).
+    /// Every repair, in row order. Empty when the data decoded under the
+    /// strict rules and libtiff's rules read the same pixels (and always
+    /// empty in strict mode). With a row count, rows the data did not reach
+    /// are reported as [`WarningKind::Truncated`] at the first of them.
     pub warnings: Vec<Warning>,
 }
 
 impl Decoding {
-    /// No repair was needed: the data decoded under the strict rules.
+    /// No repair was needed: the data decoded under the strict rules, and
+    /// this is the strict decode.
     #[must_use]
     pub fn is_intact(&self) -> bool {
         self.warnings.is_empty()
@@ -860,7 +863,6 @@ fn decode_core(
                     had_eol = b.take_eol();
                 }
                 eol_pending = false;
-                eol_rows += u32::from(had_eol);
                 if had_eol {
                     // Another EOL straight away (after an optional tag bit in
                     // 2-D mode) is RTC: end of page.
@@ -875,6 +877,8 @@ fn decode_core(
                     }
                     b.pos = save;
                 }
+                // Rows framed by an EOL (RTC's first EOL frames none).
+                eol_rows += u32::from(had_eol);
                 if b.at_end() {
                     if opts.rows.is_none() {
                         break;
@@ -936,6 +940,15 @@ fn decode_core(
 /// [`Recovery`]); the only errors are bad options (`columns` 0 or over
 /// 2^20, output over `max_output_bytes`).
 ///
+/// This is the TIFF reading: lenient mode repairs by libtiff's rules, which
+/// assume TIFF's framing (every Group 3 row after an EOL code, a known row
+/// count, no end-of-block code to look for). Data the strict rules accept
+/// is never changed unless libtiff's rules read its pixels differently, and
+/// then only Group 3 data framed with EOL codes, or Group 4 / Modified
+/// Huffman. PDF and PostScript callers want [`decode_filter`] with the
+/// filter's parameters (`EndOfLine`, `EndOfBlock`, `Rows`,
+/// `DamagedRowsBeforeError`), which repairs by those instead.
+///
 /// ```
 /// use rusty_tiff::ccitt::{self, Coding, Options, Recovery, WarningKind};
 /// // 16x4, Group 3 1-D: every row starts with an EOL code.
@@ -972,9 +985,13 @@ pub fn decode_with(
             let g3 = matches!(opts.coding, Coding::Group3_1D | Coding::Group3_2D);
             // libtiff's rules need an EOL code before every Group 3 row and
             // know no byte-aligned Group 3 or 4 (PDF's EncodedByteAlign):
-            // data like that which decodes is as good as it gets. (Data with
-            // EOL codes the strict decode never reached is not like that.)
-            let no_eols = g3 && eol_rows == 0 && !has_eol(data);
+            // data like that which decodes is as good as it gets. Group 3
+            // rows without EOL codes are like that unless an EOL code hides
+            // in the bits the rows were read from, or follows the end of the
+            // decode (past the RTC, if there is one): those are EOL-framed
+            // rows that damage made the strict rules read another way. An
+            // RTC alone does not count: EOL-less PDF data ends with one.
+            let no_eols = g3 && eol_rows == 0 && !has_eol_outside(data, pos..b.pos);
             if recovery == Recovery::Strict || no_eols || opts.encoded_byte_align {
                 return Ok(intact);
             }
@@ -1023,16 +1040,35 @@ pub fn decode_with(
     }
     let rows = opts.rows.unwrap_or(done.rows);
     let mut warnings = warnings.list;
+    // Rows the decode never reached are fill: say where they start.
+    if let Some(n) = opts.rows {
+        if done.rows < n && !warnings.iter().any(|w| w.kind == WarningKind::Truncated) {
+            warnings.push(Warning {
+                row: done.rows,
+                kind: WarningKind::Truncated,
+                message: format!("only {} of {n} rows decoded; the rest are white", done.rows),
+            });
+        }
+    }
     let e = match e {
-        // Damage the strict rules let pass (a row without its EOL code, a
-        // row that runs past its width, a short row) is what libtiff's rules
-        // repair: their output wins. Intact data decodes alike under both,
-        // and the strict decode stands.
-        Ok(intact) if warnings.is_empty() && intact.data == out => return Ok(intact),
-        // Neither rule set saw damage, yet they read the rows differently:
-        // the data is damaged in a way that still decodes. libtiff's reading
-        // wins, and the first row where they part is reported.
-        Ok(intact) if warnings.is_empty() => {
+        // Where both rule sets read the same pixels, the strict decode
+        // stands and nothing was repaired, whatever libtiff's rules would
+        // have warned about.
+        Ok(intact) if intact.data == out => return Ok(intact),
+        // The strict rules accepted the data but libtiff's read it
+        // differently: damage the strict rules let pass (a Group 3 row
+        // without its EOL code reads the bits a damaged row left as the
+        // next row). libtiff's reading wins, with its warnings, or the first
+        // row where the two part.
+        Ok(_) if !warnings.is_empty() => {
+            return Ok(Decoding {
+                data: out,
+                rows,
+                bytes_consumed: done.bits.div_ceil(8).min(data.len()),
+                warnings,
+            })
+        }
+        Ok(intact) => {
             let at = intact
                 .data
                 .chunks(stride)
@@ -1042,7 +1078,8 @@ pub fn decode_with(
             warnings.push(Warning {
                 row: at,
                 kind: WarningKind::ConcealedRow,
-                message: "the codes from this row on read differently under the strict                           rules; damaged data, decoded as libtiff decodes it"
+                message: "the codes from this row on read differently under the strict \
+                          rules; damaged data, decoded as libtiff decodes it"
                     .into(),
             });
             return Ok(Decoding {
@@ -1051,14 +1088,6 @@ pub fn decode_with(
                 bytes_consumed: done.bits.div_ceil(8).min(data.len()),
                 warnings,
             });
-        }
-        Ok(_) => {
-            return Ok(Decoding {
-                data: out,
-                rows,
-                bytes_consumed: done.bits.div_ceil(8).min(data.len()),
-                warnings,
-            })
         }
         Err(e) => e,
     };
@@ -1093,6 +1122,44 @@ fn has_eol(data: &[u8]) -> bool {
             return true;
         }
         zeros = byte.trailing_zeros();
+    }
+    false
+}
+
+/// Whether the data holds an EOL code (eleven zero bits, then a 1) outside
+/// the bit range `skip` (an end-of-block code already accounted for).
+fn has_eol_outside(data: &[u8], skip: std::ops::Range<usize>) -> bool {
+    if skip.is_empty() {
+        return has_eol(data);
+    }
+    let mut zeros = 0usize;
+    for (i, &byte) in data.iter().enumerate() {
+        let base = i * 8;
+        if base + 8 <= skip.start || base >= skip.end {
+            // A whole byte outside the range.
+            if byte == 0 {
+                zeros += 8;
+                continue;
+            }
+            if zeros + byte.leading_zeros() as usize >= 11 {
+                return true;
+            }
+            zeros = byte.trailing_zeros() as usize;
+            continue;
+        }
+        for k in 0..8 {
+            let at = base + k;
+            if skip.contains(&at) {
+                zeros = 0;
+            } else if byte & (0x80 >> k) == 0 {
+                zeros += 1;
+            } else {
+                if zeros >= 11 {
+                    return true;
+                }
+                zeros = 0;
+            }
+        }
     }
     false
 }
@@ -1216,6 +1283,10 @@ pub struct FilterOptions {
     /// Writers often leave the code out, so data that ends at a row boundary
     /// is accepted either way, unless `rows` asks for more; and bytes after
     /// `rows` rows that do not decode are ignored.
+    ///
+    /// Whenever the output has fewer rows than `rows` (in either mode, and
+    /// whichever way it came to end) [`Decoded::warnings`] holds a
+    /// [`WarningKind::Truncated`] at the first missing row.
     pub end_of_block: bool,
     /// `DamagedRowsBeforeError`: how many damaged rows to tolerate. It applies
     /// only if `end_of_line` is set and the coding is Group 3. A damaged row
@@ -1514,6 +1585,21 @@ pub fn decode_filter(data: &[u8], opts: &FilterOptions) -> Result<Decoded, Ccitt
         end = end.div_ceil(8) * 8;
     }
     out.bytes_consumed = end.div_ceil(8).min(data.len());
+    // Fewer rows than `rows` asked for: say where the output ends, however
+    // it came to end (data used up, damage with nothing to resume at), in
+    // either mode.
+    if let Some(n) = o.rows {
+        if out.rows < n && !r.warnings.iter().any(|w| w.kind == WarningKind::Truncated) {
+            r.warnings.push(Warning {
+                row: out.rows,
+                kind: WarningKind::Truncated,
+                message: format!(
+                    "the data gave {} of {n} rows; the output ends there",
+                    out.rows
+                ),
+            });
+        }
+    }
     out.warnings = r.warnings;
     Ok(out)
 }
