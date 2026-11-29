@@ -986,11 +986,12 @@ pub fn decode_with(
             // libtiff's rules need an EOL code before every Group 3 row and
             // know no byte-aligned Group 3 or 4 (PDF's EncodedByteAlign):
             // data like that which decodes is as good as it gets. Group 3
-            // rows without EOL codes are like that unless EOL codes follow
-            // what the decode used (past the RTC, if there is one): those
-            // are rows a damaged row swallowed.
-            let rest = data.get(bytes_of(&b)..).unwrap_or(&[]);
-            let no_eols = g3 && eol_rows == 0 && !has_eol(rest);
+            // rows without EOL codes are like that unless an EOL code hides
+            // in the bits the rows were read from, or follows the end of the
+            // decode (past the RTC, if there is one): those are EOL-framed
+            // rows that damage made the strict rules read another way. An
+            // RTC alone does not count: EOL-less PDF data ends with one.
+            let no_eols = g3 && eol_rows == 0 && !has_eol_outside(data, pos..b.pos);
             if recovery == Recovery::Strict || no_eols || opts.encoded_byte_align {
                 return Ok(intact);
             }
@@ -1121,6 +1122,44 @@ fn has_eol(data: &[u8]) -> bool {
             return true;
         }
         zeros = byte.trailing_zeros();
+    }
+    false
+}
+
+/// Whether the data holds an EOL code (eleven zero bits, then a 1) outside
+/// the bit range `skip` (an end-of-block code already accounted for).
+fn has_eol_outside(data: &[u8], skip: std::ops::Range<usize>) -> bool {
+    if skip.is_empty() {
+        return has_eol(data);
+    }
+    let mut zeros = 0usize;
+    for (i, &byte) in data.iter().enumerate() {
+        let base = i * 8;
+        if base + 8 <= skip.start || base >= skip.end {
+            // A whole byte outside the range.
+            if byte == 0 {
+                zeros += 8;
+                continue;
+            }
+            if zeros + byte.leading_zeros() as usize >= 11 {
+                return true;
+            }
+            zeros = byte.trailing_zeros() as usize;
+            continue;
+        }
+        for k in 0..8 {
+            let at = base + k;
+            if skip.contains(&at) {
+                zeros = 0;
+            } else if byte & (0x80 >> k) == 0 {
+                zeros += 1;
+            } else {
+                if zeros >= 11 {
+                    return true;
+                }
+                zeros = 0;
+            }
+        }
     }
     false
 }
