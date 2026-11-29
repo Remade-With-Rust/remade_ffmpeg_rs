@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.28"
+version = "0.4.29"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5656,7 +5656,7 @@ version = "0.9.8"
 
 [[package]]
 name = "rff-server"
-version = "0.3.45"
+version = "0.3.46"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6178,7 +6178,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_tiff"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "bytemuck",
  "fax",
