@@ -6129,6 +6129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_nvenc"
+version = "0.1.0"
+dependencies = [
+ "rusty_alloc-api",
+]
+
+[[package]]
 name = "rusty_png"
 version = "0.3.2"
 dependencies = [

@@ -1,6 +1,8 @@
 # NVENC encoder in pure Rust (`rusty_nvenc`)
 
-Status: plan, 2026-12-02. Nothing is built yet.
+Status: B0 to B2 built, 2026-12-02 (`crates/rusty_nvenc`: ABI and driver loader, Linux).
+B3 onward is not started. Section 10 lists what B0 to B2 found that differs from this plan
+as first written; the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -98,7 +100,7 @@ Each brick ends with a check that can fail. Do not start a brick before the prev
 |---|---|---|
 | B0 | **Census.** List every struct, enum and GUID the first release needs, and the SDK version to target. | A table in this folder: name, size, alignment, version constant. |
 | B1 | **ABI.** Write the `#[repr(C)]` definitions. | Size and field-offset assertions compile, checked against values dumped once from the real header (section 5.1). |
-| B2 | **Loader.** Load the driver, read the maximum supported API version, fetch the function table. | On the dev machine it reports the driver's version; on a machine with no driver it returns `Unsupported` without panicking. |
+| B2 | **Loader.** Load the driver, read the maximum supported API version, fetch the function table. | On the dev machine it reports the driver's version; with no driver it returns `NoDriver` without panicking (`Unsupported` is kept for targets where NVENC cannot work at all). |
 | B3 | **Device.** Create a CUDA context and device memory for frame upload (D3D11 comes with the Windows release). | A session opens and closes 1,000 times with no leak (handle and memory counts flat). |
 | B4 | **Capabilities.** Query supported codecs, presets, profiles, input formats and per-codec limits. | Output matches what `ffmpeg -h encoder=h264_nvenc` and `nvidia-smi` report for this GPU. |
 | B5 | **First frame.** Configure H.264 at constant QP, upload one NV12 frame, encode, read the bitstream. | The bitstream decodes in our own `rusty_h264` and in FFmpeg, and both decodes are identical. |
@@ -133,8 +135,9 @@ success. So:
   and offsets. A wrong field breaks the build, on every platform.
 - **Version constants.** Each struct's version field is built from the same formula as the
   header. Test them against the dumped values.
-- **Both pointer widths of alignment are covered** by running the dump for Windows and Linux
-  x86-64, since the header packs some structs differently per platform.
+- **Both platforms are covered** by running the dump for Windows and Linux x86-64. (B1 found
+  the two layouts identical: the header does not pack anything differently per platform, and
+  both are 64-bit. See section 10.)
 
 ### 5.2 The stream is right
 
@@ -230,6 +233,46 @@ local-first-state-safety, unslop.
 
 1. **Name:** `rusty_nvenc`. AMD and Intel get their own sibling crates later.
 2. **Driver:** we talk to NVIDIA's driver and do not replace it (section 2.1). The minimum
-   version is proposed as API 12.1 and is still to be confirmed.
+   version is API 12.1: driver 530.41.03 on Linux, 531.61 on Windows (confirmed in B0).
 3. **Platforms:** Linux first, Windows second.
 4. **NVDEC:** on hold.
+
+## 10. What B0 to B2 found (2026-12-02)
+
+Corrections to this plan as first written, from building the first three bricks.
+
+1. **A session opens under WSL.** The open question of section 4 is answered: on the dev
+   machine (RTX 4060 Laptop, driver 616.64, WSL 2) a CUDA context is created through
+   `libcuda.so.1` and `nvEncOpenEncodeSessionEx` succeeds, then closes cleanly. Development
+   can stay in WSL; no native Linux host is needed for B3 to B5.
+2. **The Windows and Linux layouts are identical.** Section 5.1 expected the header to pack
+   some structs differently per platform. It does not: the two dumps agree on every size,
+   offset and bitfield position. Both targets are also 64-bit, so the dump pair never covered
+   "both pointer widths". The differences that exist are not layout: the calling convention
+   macro, and `GUID`/`NVENC_RECT` coming from `<windows.h>`.
+3. **No layout is proven outside x86-64.** On a 32-bit target the structs are different
+   sizes and a different union member is the largest. The crate compiles everywhere (wasm32
+   included) and reports `Unsupported` off x86-64 Linux; ARM64 Linux would need its own dump
+   before the loader is enabled there.
+4. **`Unsupported` and `NoDriver` are different errors.** B2's "done when" said a machine
+   with no driver returns `Unsupported`. The loader returns `NoDriver` for that, with the
+   library name and the loader's message, and keeps `Unsupported` for a build target that
+   cannot use NVENC. `DriverTooOld { have, need }` and `MissingSymbol` are separate too.
+5. **Two version encodings.** The driver reports its maximum API version as
+   `(major << 4) | minor`; the client states its own as `major | (minor << 24)`. They are easy
+   to confuse and are kept as two functions.
+6. **The Windows dump was made with MSVC `cl`, not clang.** The dev machine has no Windows
+   clang (`C:\Program Files\LLVM\bin` is on `PATH` but does not exist; the Build Tools carry
+   only `clang-format` and `clang-tidy`). MSVC is the compiler that defines the
+   `x86_64-pc-windows-msvc` ABI, so it is the better witness anyway.
+7. **Scope wording against API 12.1.** Rate control has three modes (constant QP, VBR, CBR);
+   the "constant-quality target" of section 2 is VBR with `targetQuality`, not a fourth mode.
+   The tuning modes are exactly the four listed. Presets are P1 to P7 only.
+8. **Library names.** The CUDA driver library is `libcuda.so.1` on Linux (section 1 says
+   `libcuda.so`, which is the development symlink and is not always installed).
+9. **The crate has no dependencies.** The loader is hand-written `dlopen`/`dlsym`
+   declarations; no loader crate was needed. The only dev-dependency is `rusty_alloc-api`,
+   for the example binary.
+10. **`Driver` is not `Send` or `Sync` yet.** The threading contract (which thread may call
+    into a session, whether the CUDA context must be current) is B3's to settle; the session
+    probe pushes the context around the call and pops it afterwards, as FFmpeg does.
