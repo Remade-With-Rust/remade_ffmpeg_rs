@@ -4,7 +4,7 @@
 //! an NVIDIA GPU with
 //!
 //! ```sh
-//! cargo test -p rusty_nvenc --release --features fault-injection --test hardware -- --ignored --nocapture
+//! cargo test -p rusty_nvenc --release --features fault-injection --test hardware -- --ignored --test-threads 1 --nocapture
 //! ```
 //!
 //! The negative controls need the `fault-injection` feature; without it they
@@ -347,6 +347,61 @@ fn b_frames_reorder_and_account() {
     println!("B-frames: decoded {decoded}, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB");
     assert_eq!(decoded, FRAMES);
     assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+}
+
+/// Presets P6 and P7 turn on the driver's lookahead: it holds back a run of
+/// frames before it encodes the first, so "output ready" covers only the
+/// frames that have left the lookahead. Collecting every packet as early as
+/// possible, with and without B-frames, must give every frame exactly once,
+/// and the same stream as collecting everything at the end.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn lookahead_presets_hand_out_only_finished_pictures() {
+    const N: usize = 75;
+    let clip = clip(N);
+    for preset in [Preset::P6, Preset::P7] {
+        for b_frames in [0, 1, 2, 3] {
+            let mut c = config();
+            c.preset = preset;
+            c.b_frames = Some(b_frames);
+            c.gop_length = Some(17);
+            let what = format!("{} with {b_frames} B-frames", preset.name());
+
+            // Eager: after every frame, take everything that is ready.
+            let mut encoder = Encoder::new(&c).expect("encoder");
+            let mut eager = Vec::new();
+            for (i, data) in clip.iter().enumerate() {
+                let frame = Frame::from_nv12(data, WIDTH, HEIGHT, i as u64).expect("frame");
+                encoder
+                    .send_frame(&frame)
+                    .unwrap_or_else(|e| panic!("{what}: send {i}: {e}"));
+                while let Some(p) = encoder
+                    .receive_packet()
+                    .unwrap_or_else(|e| panic!("{what}: receive after frame {i}: {e}"))
+                {
+                    eager.push(p);
+                }
+            }
+            encoder.finish().expect("finish");
+            while let Some(p) = encoder.receive_packet().expect("drain") {
+                eager.push(p);
+            }
+            let mut order: Vec<u32> = eager.iter().map(|p| p.frame_index).collect();
+            order.sort_unstable();
+            assert_eq!(order, (0..N as u32).collect::<Vec<_>>(), "{what}");
+
+            // One packet per frame sent, the rest at the end.
+            let late = encode(&c, &clip).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(stream(&eager), stream(&late), "{what}");
+
+            let (decoded, luma, chroma) = decode_and_score(&stream(&eager), &clip);
+            assert_eq!(decoded, N, "{what}");
+            assert!(
+                luma >= FLOOR_DB && chroma >= FLOOR_DB,
+                "{what}: {luma} {chroma}"
+            );
+        }
+    }
 }
 
 /// A caller who never collects packets is told so, loses nothing, and gets

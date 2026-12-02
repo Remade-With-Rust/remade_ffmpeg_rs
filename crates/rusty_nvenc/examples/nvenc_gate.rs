@@ -483,6 +483,7 @@ fn main() -> ExitCode {
             || "without B-frames the packets must come out in input order".to_owned(),
         );
     }
+    let mut last_keyframe: Option<u32> = None;
     let mut idr_packets = 0usize;
     let mut types = [0usize; 4];
     for p in &packets {
@@ -517,13 +518,24 @@ fn main() -> ExitCode {
                 )
             });
         }
+        // The keyframe distance is an upper bound, not a schedule: with
+        // lookahead (presets P6 and P7) the driver adds keyframes of its own
+        // at scene changes, and FFmpeg's h264_nvenc stream has the same
+        // ones. Without B-frames the packets are in frame order, so the gap
+        // can be measured here.
         if b_frames == 0 && gop != u32::MAX {
-            gates.check(p.keyframe == (p.frame_index % gop == 0), || {
-                format!(
-                    "frame {}: keyframe flag {} with a keyframe distance of {gop}",
-                    p.frame_index, p.keyframe
-                )
-            });
+            if p.keyframe {
+                last_keyframe = Some(p.frame_index);
+            }
+            gates.check(
+                last_keyframe.is_some_and(|k| p.frame_index - k < gop),
+                || {
+                    format!(
+                        "frame {}: no keyframe within the keyframe distance of {gop} (last at {last_keyframe:?})",
+                        p.frame_index
+                    )
+                },
+            );
         }
     }
     gates.check(packets.first().is_some_and(|p| p.keyframe), || {

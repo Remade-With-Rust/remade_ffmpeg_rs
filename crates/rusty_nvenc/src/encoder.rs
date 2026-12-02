@@ -75,8 +75,14 @@ struct Slot<'s> {
 pub struct Encoder {
     /// Slots whose output the driver has announced, oldest first.
     ready: VecDeque<usize>,
-    /// Slots submitted and still held by the driver, oldest first.
-    pending: VecDeque<usize>,
+    /// Slots submitted and still held by the driver, oldest first, each with
+    /// the number of the frame it was submitted with (counted from 0 and
+    /// never wrapping, unlike `frames_sent`).
+    pending: VecDeque<(usize, u64)>,
+    /// Frames submitted so far.
+    submitted: u64,
+    /// Frames the driver's lookahead holds back before it encodes any.
+    lookahead: u64,
     /// Slots free for the next frame.
     free: Vec<usize>,
     /// What the caller said about each frame the driver still holds: (frame
@@ -159,6 +165,8 @@ impl Encoder {
             ready: VecDeque::with_capacity(slot_count),
             pending: VecDeque::with_capacity(slot_count),
             free: Vec::with_capacity(slot_count),
+            submitted: 0,
+            lookahead: u64::from(init.lookahead),
             in_flight: Vec::with_capacity(slot_count),
             slots: Vec::with_capacity(slot_count),
             session,
@@ -310,9 +318,22 @@ impl Encoder {
                 self.in_flight
                     .push((self.frames_sent, frame.pts, frame.duration));
                 self.frames_sent = self.frames_sent.wrapping_add(1);
-                self.pending.push_back(index);
+                let number = self.submitted;
+                self.submitted += 1;
+                self.pending.push_back((index, number));
                 if output_ready {
-                    self.ready.append(&mut self.pending);
+                    // "Ready" covers the pictures the encoder has finished,
+                    // in submission order. With lookahead (presets P6 and
+                    // P7 turn it on) the newest `lookahead` frames have not
+                    // reached the encoder yet, so their outputs cannot be
+                    // locked: the driver answers NV_ENC_ERR_INVALID_PARAM.
+                    while let Some(&(slot, sent_as)) = self.pending.front() {
+                        if sent_as + self.lookahead > number {
+                            break;
+                        }
+                        self.pending.pop_front();
+                        self.ready.push_back(slot);
+                    }
                 }
                 Ok(())
             }
@@ -446,7 +467,9 @@ impl Encoder {
             self.session().end_of_stream()?;
         }
         self.finished = true;
-        self.ready.append(&mut self.pending);
+        // End of stream empties the lookahead: everything is ready.
+        self.ready
+            .extend(self.pending.drain(..).map(|(slot, _)| slot));
         Ok(())
     }
 
