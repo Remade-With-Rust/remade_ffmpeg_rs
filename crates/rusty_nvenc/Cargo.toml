@@ -9,14 +9,26 @@ license = "Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>"]
-description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder: hand-written ABI (API 12.1) proven against the C header's layout, a run-time driver loader, capability queries and H.264 encoding on Linux. No bindgen, no -sys crate, no C toolchain in the build."
+description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder. 0.1: H.264 at constant QP on Linux, byte-identical to FFmpeg's h264_nvenc at matched settings; hand-written ABI (API 12.1) proven against the C header's layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
+documentation = "https://docs.rs/rusty_nvenc"
 readme = "README.md"
-keywords = ["nvenc", "nvidia", "encoder", "h264", "hevc"]
-categories = ["multimedia::video", "multimedia::encoding", "external-ffi-bindings"]
-include = ["/LICENSE", "/NOTICE.md", "/README.md", "/src/"]
-# Not published yet: bricks B0 to B5 of docs/plans/nvenc-enc.md (ABI, loader,
-# device, capabilities, first H.264 frames on Linux).
-publish = false
+keywords = ["nvenc", "nvidia", "h264", "encoder", "gpu"]
+categories = ["multimedia::video", "multimedia::encoding", "hardware-support", "external-ffi-bindings"]
+# The hardware tests and the examples ship with the crate: they are how a
+# user checks it against their own GPU and driver.
+include = [
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE.md",
+    "/README.md",
+    "/examples/",
+    "/src/",
+    "/tests/",
+]
+
+[package.metadata.docs.rs]
+# docs.rs builds on Linux x86-64, the one target where everything exists.
+targets = ["x86_64-unknown-linux-gnu"]
 
 # No dependencies. The driver libraries are opened at run time with
 # hand-written dlopen/dlsym declarations (src/loader.rs); there is no build

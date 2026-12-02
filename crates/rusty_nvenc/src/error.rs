@@ -132,7 +132,8 @@ pub enum Error {
         /// What it returned.
         status: Status,
         /// The driver's own description of the failure
-        /// (`nvEncGetLastErrorString`), or empty if it gave none.
+        /// (`nvEncGetLastErrorString`), or empty if it gave none. Many
+        /// failures have none.
         detail: String,
     },
     /// The CUDA driver library could not be opened.

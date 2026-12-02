@@ -106,7 +106,8 @@ pub struct Config {
     pub frame_rate: (u32, u32),
     /// Speed/quality preset.
     pub preset: Preset,
-    /// What the preset is tuned for.
+    /// What the preset is tuned for. [`Tuning::Lossless`] is refused for
+    /// now: it needs settings this crate does not make yet.
     pub tuning: Tuning,
     /// Profile; [`Profile::Auto`] lets the driver choose.
     pub profile: Profile,
@@ -161,6 +162,9 @@ impl Config {
         if self.codec != Codec::H264 {
             return invalid("only H.264 can be encoded so far");
         }
+        if self.tuning == Tuning::Lossless {
+            return invalid("lossless encoding is not supported yet");
+        }
         if self.width == 0 || self.height == 0 {
             return invalid("width and height must be non-zero");
         }
@@ -183,6 +187,14 @@ impl Config {
         }
         if self.gop_length == Some(0) {
             return invalid("the keyframe distance must be at least 1");
+        }
+        if let (Some(gop), Some(b)) = (self.gop_length, self.b_frames) {
+            // A distance of 1 is intra-only and ignores the B-frame count.
+            // Otherwise the driver refuses a GOP that does not hold a whole
+            // run of B-frames and the P picture after it, plus one.
+            if gop != 1 && u64::from(gop) <= u64::from(b) + 1 {
+                return invalid("the keyframe distance must be more than the B-frame count plus 1");
+            }
         }
         if !matches!(
             self.profile,
@@ -410,6 +422,9 @@ mod tests {
         c.codec = Codec::Hevc;
         assert!(reason(&c).contains("H.264"));
         c = ok.clone();
+        c.tuning = Tuning::Lossless;
+        assert!(reason(&c).contains("lossless"));
+        c = ok.clone();
         c.frame_rate = (30, 0);
         assert!(reason(&c).contains("frame rate"));
         c = ok.clone();
@@ -420,6 +435,22 @@ mod tests {
         c = ok.clone();
         c.gop_length = Some(0);
         assert!(reason(&c).contains("keyframe"));
+        // GOP against B-frames: the driver's own rule, at its boundary.
+        c = ok.clone();
+        (c.gop_length, c.b_frames) = (Some(3), Some(2));
+        assert!(reason(&c).contains("B-frame count plus 1"));
+        (c.gop_length, c.b_frames) = (Some(4), Some(2));
+        assert_eq!(
+            c.validate(),
+            Ok(()),
+            "4 is the first GOP that holds 2 B-frames"
+        );
+        (c.gop_length, c.b_frames) = (Some(2), Some(0));
+        assert_eq!(c.validate(), Ok(()));
+        (c.gop_length, c.b_frames) = (Some(1), Some(3));
+        assert_eq!(c.validate(), Ok(()), "intra-only ignores the B-frame count");
+        (c.gop_length, c.b_frames) = (Some(5), Some(u32::MAX));
+        assert!(reason(&c).contains("B-frame count plus 1"), "no overflow");
         c = ok.clone();
         c.profile = Profile::HevcMain;
         assert!(reason(&c).contains("profile"));

@@ -9,21 +9,24 @@
 //!
 //! # Status
 //!
-//! Early. This is bricks B0 to B5 of `docs/plans/nvenc-enc.md`:
+//! Early: 0.1 is a Linux-only H.264 encode path, validated at constant QP.
+//! The API is unstable.
 //!
 //! - [`abi`]: the NVENC API 12.1 structs, enums, GUIDs and version constants,
 //!   each checked at compile time against the real header's layout.
 //! - [`Driver`]: loads the driver, reads the newest API version it supports,
 //!   and fetches its function table.
-//! - [`CudaContext`]: a CUDA context on one GPU, for the device memory
+//! - `CudaContext`: a CUDA context on one GPU, for the device memory
 //!   frames are uploaded to.
-//! - [`Session`]: an encode session, and what the GPU's encoder can do
+//! - `Session`: an encode session, and what the GPU's encoder can do
 //!   ([`CodecCapabilities`]).
 //! - [`Encoder`]: H.264 at constant QP from NV12 frames, in synchronous
 //!   mode.
 //!
-//! HEVC, AV1, bitrate rate control, timestamps for B-frame streams and the
-//! `rff` wrapper are later bricks. Nothing here is tuned for speed yet.
+//! Not here yet: HEVC and AV1 encoding (their definitions and capability
+//! queries are present), bitrate rate control, decode timestamps for B-frame
+//! streams, and Windows (the loader is a stub there). Nothing is tuned for
+//! speed yet.
 //!
 //! # Platforms
 //!
@@ -71,8 +74,8 @@
 //! | Type | `Send` | `Sync` | Why |
 //! |---|---|---|---|
 //! | [`Driver`] | yes | yes | a library handle and a function table that never changes |
-//! | [`CudaContext`] | yes | yes | CUDA contexts are made current per thread, around each call |
-//! | [`Session`] | yes | no | the driver allows one call at a time per session, from any thread |
+//! | `CudaContext` | yes | yes | CUDA contexts are made current per thread, around each call |
+//! | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 //! | [`Encoder`] | yes | no | it owns a session and everything made from it |
 //!
 //! No CUDA context is ever left current on a thread: each driver call pushes
@@ -126,3 +129,9 @@ pub use encoder::Encoder;
 pub use encoder_stub::Encoder;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use session::{probe_session, Session};
+
+/// Compiles the README's Rust examples as doctests, so that the page shown
+/// on crates.io cannot drift from the API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

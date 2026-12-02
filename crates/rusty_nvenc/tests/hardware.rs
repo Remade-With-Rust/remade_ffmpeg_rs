@@ -400,6 +400,102 @@ fn a_full_queue_is_an_error_not_a_loss() {
     assert_eq!(encoder.receive_packet().expect("empty"), None);
 }
 
+/// The scenario that used to kill the process: with B-frames the driver
+/// keeps a frame back, and the encoder is dropped while it does, without
+/// `finish`. Releasing the buffers of a frame the driver still held was a
+/// use-after-free inside the driver (SIGSEGV in `nvEncDestroyEncoder`).
+/// The encoder now flushes the driver before it releases anything held.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn dropping_with_frames_held_by_the_driver() {
+    let clip = clip(6);
+    for (b_frames, frames) in [(2, 2), (2, 3), (3, 4), (4, 6), (1, 2)] {
+        let mut c = config();
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(30);
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        let mut received = 0;
+        for data in clip.iter().take(frames) {
+            let frame = Frame::from_nv12(data, WIDTH, HEIGHT, 0).expect("frame");
+            encoder.send_frame(&frame).expect("send");
+            received += usize::from(encoder.receive_packet().expect("receive").is_some());
+        }
+        // The point of the test: the driver is holding at least one frame.
+        assert!(
+            received < frames,
+            "{b_frames} B-frames: nothing was held back"
+        );
+        drop(encoder);
+    }
+}
+
+/// Drops encoders at random points of random streams: any number of
+/// B-frames, any number of frames sent, packets collected or not, finished
+/// or not, drained or not. No sequence of safe calls followed by a drop may
+/// crash, and an encoder made afterwards must still give the reference
+/// bytes. `NVENC_STRESS` sets the number of rounds (default 60).
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn dropping_at_random_points_never_crashes() {
+    let rounds: u32 = std::env::var("NVENC_STRESS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let clip = clip(FRAMES);
+    let reference = stream(&encode(&config(), &clip).expect("reference"));
+    let mut seed = 0x9E37_79B9u32;
+    let mut next = |bound: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % bound
+    };
+    let mut held_drops = 0;
+    for round in 0..rounds {
+        let mut c = config();
+        let b_frames = next(5);
+        c.b_frames = Some(b_frames);
+        // The driver wants a GOP longer than one P distance.
+        c.gop_length = Some(b_frames + 2 + next(40));
+        let frames = next(14) as usize;
+        let receive_one_in = 1 + next(4);
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        let (mut sent, mut received) = (0u32, 0u32);
+        for data in clip.iter().take(frames) {
+            let mut frame = Frame::from_nv12(data, WIDTH, HEIGHT, u64::from(sent)).expect("frame");
+            frame.force_keyframe = next(9) == 0;
+            match encoder.send_frame(&frame) {
+                Ok(()) => sent += 1,
+                Err(Error::QueueFull) => {
+                    received += u32::from(encoder.receive_packet().expect("receive").is_some());
+                }
+                Err(e) => panic!("round {round}: {e}"),
+            }
+            if next(receive_one_in) == 0 {
+                received += u32::from(encoder.receive_packet().expect("receive").is_some());
+            }
+        }
+        if next(3) == 0 {
+            encoder.finish().expect("finish");
+            for _ in 0..next(16) {
+                received += u32::from(encoder.receive_packet().expect("drain").is_some());
+            }
+        }
+        assert!(received <= sent, "round {round}: more packets than frames");
+        held_drops += u32::from(received < sent);
+        drop(encoder);
+        if round % 15 == 14 {
+            assert!(
+                stream(&encode(&config(), &clip).expect("after drops")) == reference,
+                "round {round}: the encoder after the drops differs"
+            );
+        }
+    }
+    println!("{rounds} rounds, {held_drops} dropped with frames not yet received");
+    assert!(
+        held_drops > rounds / 4,
+        "the rounds did not exercise held frames"
+    );
+}
+
 /// Dropping an encoder that still holds frames (mapped inputs, pending
 /// outputs) releases everything; the next encoder is unaffected.
 #[test]
@@ -459,6 +555,7 @@ fn bad_input_is_a_typed_error() {
         Err(Error::UnsupportedConfig { .. })
     ));
     let mut many_b = config();
+    many_b.gop_length = Some(250);
     many_b.b_frames = Some(64);
     assert!(matches!(
         Encoder::new(&many_b),

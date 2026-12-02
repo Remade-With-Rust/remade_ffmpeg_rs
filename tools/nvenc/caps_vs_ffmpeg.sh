@@ -99,10 +99,13 @@ for codec in h264 hevc av1; do
     minw="$(cap "$codec" WIDTH_MIN)" minh="$(cap "$codec" HEIGHT_MIN)"
     eminw=$(((minw + 1) / 2 * 2)) eminh=$(((minh + 1) / 2 * 2))
     row "$codec" "smallest even size (${eminw}x${eminh})" yes "$(ff "$codec" "${eminw}x${eminh}" nv12)"
-    # The driver compares the minimum against the size rounded up to its
-    # coding block (measured: AV1, minimum 192x128, takes 190x128 and
-    # 192x126). So "under the minimum" is probed a whole block lower, where
-    # no rounding can bring it back.
+    # "Under the minimum" is probed a whole 16-pixel block lower, so that
+    # rounding inside the driver cannot bring the size back up. For H.264 and
+    # HEVC the driver then refuses, as the capability says. For AV1 on the
+    # RTX 4060 it does not: the capability says 192x128, and the driver takes
+    # sizes down to 144x128 and 192x80 (128x128 and 192x64 are refused). That
+    # is not explained; the two AV1 rows are expected to disagree until it is
+    # (docs/plans/nvenc-enc.md, section 11.7).
     row "$codec" "a block under the smallest width ($((eminw - 16))x${eminh})" no \
         "$(ff "$codec" "$((eminw - 16))x${eminh}" nv12)"
     row "$codec" "a block under the smallest height (${eminw}x$((eminh - 16)))" no \

@@ -12,7 +12,7 @@
 #          an FFmpeg equivalent (for example --entropy cavlc and -coder cavlc)
 #
 # Both encoders are given the same settings. Three of them are not obvious and
-# were found by diffing the two streams (docs/plans/nvenc-enc.md, section 10):
+# were found by diffing the two streams (docs/plans/nvenc-enc.md, section 11.1):
 #   - FFmpeg's -qp sets the P QP only; the I and B QPs follow i_qfactor and
 #     b_qfactor (defaults 0.8 and 1.25). They are set to 1 here.
 #   - FFmpeg always asks for the picture timing SEI and one slice per picture,

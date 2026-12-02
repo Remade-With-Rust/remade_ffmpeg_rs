@@ -18,6 +18,31 @@
 //! or freed while mapped; a `LockedBitstream` borrows its buffer mutably, so
 //! the buffer cannot be locked twice or destroyed while locked.
 //!
+//! # What the driver holds
+//!
+//! Submitting a picture hands the driver two things until that picture's
+//! output has been read: the mapped input and the output buffer. With
+//! B-frames or lookahead the driver keeps them across calls. Releasing
+//! either one while the driver still holds it is a use-after-free inside
+//! the driver: it writes the held pictures out when it is flushed or
+//! destroyed, into buffers that are gone. (Measured: the process dies with
+//! SIGSEGV in `nvEncDestroyEncoder`. Destroying the encoder without
+//! releasing them first does not crash; neither does flushing first.)
+//!
+//! So the rule is: **flush before releasing anything the driver holds**,
+//! and it is enforced here, not left to callers:
+//!
+//! - a submitted input moves into its [`BitstreamBuffer`] and can only be
+//!   taken back after the output has been locked;
+//! - dropping a `BitstreamBuffer` whose output has not been read first tells
+//!   the driver the stream has ended (`Session::flush_before_release`),
+//!   which makes it let go of everything, and only then unmaps and destroys;
+//! - if that flush fails, the objects are leaked instead of released. The
+//!   driver frees its side with the encoder, and the CUDA context frees the
+//!   device memory.
+//!
+//! No order of drops in safe code can release a held buffer unflushed.
+//!
 //! # Threads
 //!
 //! The NVENC API allows one call at a time per session and does not care
@@ -36,7 +61,9 @@
 //! reads: a union member the driver filled in, and the bytes of a locked
 //! bitstream.
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_void, CStr};
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use std::sync::Arc;
 
@@ -80,6 +107,16 @@ fn check(call: &'static str, status: NVENCSTATUS) -> Result<(), Error> {
             detail: String::new(),
         })
     }
+}
+
+/// What is worth keeping of the driver's last-error string: nothing if it
+/// is empty, is not plain text, or is the "Success." the driver leaves there
+/// when the failing call did not set a message.
+fn usable_error_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let plain = text.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+    let says_something = text.len() >= 4 && !text.eq_ignore_ascii_case("success.");
+    (plain && says_something).then_some(text)
 }
 
 /// Opens an encode session on `cuda` and returns the raw encoder handle.
@@ -190,6 +227,9 @@ pub(crate) struct Initialized {
 pub struct Session {
     encoder: NonNull<c_void>,
     initialized: Option<Initialized>,
+    /// Whether a picture has been submitted since the last end-of-stream:
+    /// the driver may be holding inputs and output buffers.
+    unflushed: Cell<bool>,
     cuda: Arc<CudaContext>,
     driver: Arc<Driver>,
 }
@@ -198,9 +238,9 @@ pub struct Session {
 // requires only that calls on one session do not overlap and that the
 // session's CUDA context is current on the calling thread; every method
 // makes the context current around its driver call, and overlap is ruled out
-// because `Session` is not `Sync` (it holds a raw pointer and no `Sync` impl
-// is given), so moving it moves the only way to call into the session. The
-// other fields are `Arc`s of `Send + Sync` types.
+// because `Session` is not `Sync` (it holds a raw pointer and a `Cell`, and no
+// `Sync` impl is given), so moving it moves the only way to call into the
+// session. The other fields are plain data and `Arc`s of `Send + Sync` types.
 unsafe impl Send for Session {}
 
 impl Session {
@@ -217,6 +257,7 @@ impl Session {
         Ok(Self {
             encoder,
             initialized: None,
+            unflushed: Cell::new(false),
             cuda,
             driver,
         })
@@ -236,6 +277,10 @@ impl Session {
 
     /// The driver's description of the last error on this session, if it has
     /// one. Useful next to an [`Error::Driver`].
+    ///
+    /// The driver does not always have one. After some failures it still
+    /// says "Success." and after others its buffer holds bytes that are not
+    /// text (both measured); those read as `None`.
     #[must_use]
     pub fn last_error_string(&self) -> Option<String> {
         let get = self.driver.functions().nvEncGetLastErrorString?;
@@ -251,8 +296,7 @@ impl Session {
         // session; it is copied out before this method returns, and the
         // session cannot be called meanwhile (`&self`, not `Sync`).
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        usable_error_text(&text).map(str::to_owned)
     }
 
     /// Turns an `NVENCSTATUS` into a `Result`, attaching the driver's own
@@ -649,23 +693,21 @@ impl Session {
         Ok(BitstreamBuffer {
             session: self,
             buffer,
+            held: None,
+            read: false,
         })
     }
 
-    /// Submits one mapped picture for encoding into `output`.
+    /// Submits one mapped picture for encoding into an output buffer.
     ///
-    /// Returns `true` when the driver has output ready: `output`, and every
-    /// buffer submitted before it that was still waiting, may now be locked,
-    /// in submission order. Returns `false` when the driver needs more
-    /// input first (B-frames, lookahead); the picture and the buffer are
-    /// then held by the driver.
-    ///
-    /// The caller keeps `input` mapped and `output` alive and unlocked until
-    /// the output for this submission has been locked.
-    pub(crate) fn encode_picture(
+    /// Returns `true` when the driver has output ready, `false` when it
+    /// needs more input first. Either way the driver now holds both.
+    /// Private: [`BitstreamBuffer::submit`] is the only caller, and it is
+    /// what keeps the two alive and unreleased.
+    fn encode_raw(
         &self,
         input: &MappedInput<'_>,
-        output: &BitstreamBuffer<'_>,
+        output: NonNull<c_void>,
         picture: &Picture,
     ) -> Result<bool, Error> {
         let init = self.initialized()?;
@@ -686,7 +728,7 @@ impl Session {
         // the frame index; the caller's own timestamp stays on our side.
         params.inputTimeStamp = u64::from(picture.frame_index);
         params.inputBuffer = input.mapped.as_ptr();
-        params.outputBitstream = output.buffer.as_ptr();
+        params.outputBitstream = output.as_ptr();
         params.bufferFmt = input.format;
         params.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
 
@@ -698,13 +740,17 @@ impl Session {
         }
 
         let _current = self.cuda.make_current()?;
+        // From here the driver may hold the picture, whatever it returns.
+        self.unflushed.set(true);
         // SAFETY: live, initialised session handle, context current.
         // `params` is a live struct with the driver's layout, version set,
         // reserved fields zero and every optional pointer null. `inputBuffer`
-        // is a mapping of this session that `input` keeps mapped;
-        // `outputBitstream` is a bitstream buffer of this session that
-        // `output` keeps alive; the caller holds both until the output is
-        // read (see above).
+        // is a mapping of this session and `outputBitstream` a bitstream
+        // buffer of this session, alive and not locked. The driver may keep
+        // using both after this call returns; the one caller,
+        // `BitstreamBuffer::submit`, moves the mapping into the buffer, and
+        // the buffer releases neither before the output is read or the
+        // session is flushed.
         let status = unsafe { encode(self.encoder.as_ptr(), &mut *params) };
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
@@ -713,8 +759,9 @@ impl Session {
         Ok(true)
     }
 
-    /// Tells the driver the stream has ended. Every submission still waiting
-    /// for output may be locked afterwards, in submission order.
+    /// Tells the driver the stream has ended. It lets go of every picture
+    /// it was holding: each submission still waiting for output may be
+    /// locked afterwards, in submission order, or released unread.
     pub(crate) fn end_of_stream(&self) -> Result<(), Error> {
         self.initialized()?;
         let encode = entry!(self, nvEncEncodePicture)?;
@@ -725,10 +772,20 @@ impl Session {
         // SAFETY: live, initialised session handle, context current.
         // `params` is a live struct with the driver's layout, version set
         // and only the end-of-stream flag besides: the API takes no input
-        // and no output buffer for this call.
-        self.check("nvEncEncodePicture", unsafe {
-            encode(self.encoder.as_ptr(), &mut *params)
-        })
+        // and no output buffer for this call. Every buffer the driver holds
+        // is still alive: a held buffer is never released unflushed.
+        let status = unsafe { encode(self.encoder.as_ptr(), &mut *params) };
+        self.check("nvEncEncodePicture", status)?;
+        self.unflushed.set(false);
+        Ok(())
+    }
+
+    /// Makes sure the driver holds no picture, flushing it if it might.
+    /// Returns whether that is now certain. Called before anything the
+    /// driver may be holding is released; on `false` the caller must leak
+    /// instead of releasing.
+    pub(crate) fn flush_before_release(&self) -> bool {
+        !self.unflushed.get() || self.end_of_stream().is_ok()
     }
 }
 
@@ -737,14 +794,19 @@ impl Drop for Session {
         let Some(destroy) = self.driver.functions().nvEncDestroyEncoder else {
             return;
         };
+        // The API wants an encoder flushed before it is closed. Nothing
+        // that borrows the session is left by now, so this only matters for
+        // the driver's own state; a failure changes nothing below.
+        self.flush_before_release();
         // If the context cannot be made current the destroy below fails
         // too; neither can be reported from `drop`.
         let _current = self.cuda.make_current();
         // SAFETY: `self.encoder` came from `nvEncOpenEncodeSessionEx` and is
         // destroyed only here. Nothing made from the session is left:
-        // surfaces and buffers borrow it, so they are gone before it drops.
-        // The driver and the context are still alive (fields drop after
-        // this body).
+        // surfaces and buffers borrow it, so they are gone before it drops,
+        // and none of them was released while the driver held it (module
+        // docs). The driver and the context are still alive (fields drop
+        // after this body).
         unsafe {
             destroy(self.encoder.as_ptr());
         }
@@ -860,6 +922,9 @@ impl Drop for InputSurface<'_> {
 /// An input surface mapped for encoding. Unmapped on drop, after which the
 /// surface it owns is released too; [`MappedInput::unmap`] gives the surface
 /// back instead.
+///
+/// A mapping on its own is never held by the driver: submitting it moves it
+/// into a [`BitstreamBuffer`], which decides when it may be released.
 pub(crate) struct MappedInput<'s> {
     mapped: NonNull<c_void>,
     format: NV_ENC_BUFFER_FORMAT,
@@ -875,6 +940,18 @@ impl<'s> MappedInput<'s> {
         let surface = self.surface.take()?;
         Self::release(&surface, self.mapped);
         Some(surface)
+    }
+
+    /// Gives up on the mapping without telling the driver: nothing is
+    /// unmapped, unregistered or freed. For the one case where the driver
+    /// may still be using the surface and could not be flushed.
+    fn leak(mut self) {
+        if let Some(surface) = self.surface.take() {
+            // Neither `Drop for InputSurface` nor `Drop for DeviceBuffer`
+            // runs: the registration and the device memory stay as the
+            // driver last saw them.
+            let _ = ManuallyDrop::new(surface);
+        }
     }
 
     fn release(surface: &InputSurface<'_>, mapped: NonNull<c_void>) {
@@ -902,17 +979,64 @@ impl Drop for MappedInput<'_> {
     }
 }
 
-/// An output buffer of a session. Destroyed on drop.
+/// An output buffer of a session, and the input of the picture being
+/// encoded into it, if any. Destroyed on drop, after a flush if the driver
+/// may still hold it.
 pub(crate) struct BitstreamBuffer<'s> {
     session: &'s Session,
     buffer: NonNull<c_void>,
+    /// The mapped input submitted with this buffer. The driver may hold it,
+    /// and the buffer, until the output has been read.
+    held: Option<MappedInput<'s>>,
+    /// Whether the output of the current submission has been locked. Until
+    /// then the driver may hold `held` and the buffer.
+    read: bool,
 }
 
 impl<'s> BitstreamBuffer<'s> {
+    /// Submits one mapped picture for encoding into this buffer. The
+    /// mapping moves in and stays until the output has been read
+    /// ([`BitstreamBuffer::take_input`]).
+    ///
+    /// Returns `true` when the driver has output ready: this buffer, and
+    /// every buffer submitted before it that was still waiting, may now be
+    /// locked, in submission order. Returns `false` when the driver needs
+    /// more input first (B-frames, lookahead).
+    ///
+    /// On failure the driver holds nothing and the mapping comes back.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn submit(
+        &mut self,
+        input: MappedInput<'s>,
+        picture: &Picture,
+    ) -> Result<bool, (Error, MappedInput<'s>)> {
+        if self.held.is_some() {
+            return Err((
+                Error::InvalidCall {
+                    reason: "an output buffer was submitted again before its picture was read",
+                },
+                input,
+            ));
+        }
+        match self.session.encode_raw(&input, self.buffer, picture) {
+            Ok(ready) => {
+                self.held = Some(input);
+                self.read = false;
+                Ok(ready)
+            }
+            Err(e) => Err((e, input)),
+        }
+    }
+
     /// Locks the buffer and waits for its picture to finish encoding. The
-    /// buffer must have been submitted with a picture, and the driver must
-    /// have reported output ready for it.
+    /// buffer must hold a submission, and the driver must have reported
+    /// output ready for it.
     pub(crate) fn lock(&mut self) -> Result<LockedBitstream<'_, 's>, Error> {
+        if self.held.is_none() {
+            return Err(Error::InvalidCall {
+                reason: "an output buffer was locked with no picture submitted to it",
+            });
+        }
         let lock = entry!(self.session, nvEncLockBitstream)?;
         let mut params = Box::new(NV_ENC_LOCK_BITSTREAM::ZERO);
         params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
@@ -923,9 +1047,11 @@ impl<'s> BitstreamBuffer<'s> {
         // zero (so `doNotWait` is 0: the call blocks until the picture is
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
-        self.session.check("nvEncLockBitstream", unsafe {
-            lock(self.session.encoder.as_ptr(), &mut *params)
-        })?;
+        let status = unsafe { lock(self.session.encoder.as_ptr(), &mut *params) };
+        self.session.check("nvEncLockBitstream", status)?;
+        // The picture is out: the driver is done with this buffer and with
+        // the input that came with it.
+        self.read = true;
         let guard = LockedBitstream {
             data: params.bitstreamBufferPtr.cast::<u8>(),
             len: params.bitstreamSizeInBytes as usize,
@@ -944,10 +1070,41 @@ impl<'s> BitstreamBuffer<'s> {
         }
         Ok(guard)
     }
+
+    /// Whether the buffer holds a submission whose output has not been
+    /// read, so that the driver may still be using it.
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.held.is_some() && !self.read
+    }
+
+    /// Takes back the input of a submission whose output has been read,
+    /// unmapped and ready for the next frame. `None` if there is none, or
+    /// if the output has not been read yet: the driver may still hold it.
+    pub(crate) fn take_input(&mut self) -> Option<InputSurface<'s>> {
+        if !self.read {
+            return None;
+        }
+        self.read = false;
+        self.held.take()?.unmap()
+    }
 }
 
 impl Drop for BitstreamBuffer<'_> {
     fn drop(&mut self) {
+        if self.is_in_flight() && !self.session.flush_before_release() {
+            // The driver may still hold this buffer and its input, and it
+            // could not be flushed. Releasing them now would be a
+            // use-after-free inside the driver, so they are leaked: the
+            // driver frees its side with the encoder, and the CUDA context
+            // frees the device memory.
+            if let Some(held) = self.held.take() {
+                held.leak();
+            }
+            return;
+        }
+        // Unmap, unregister and free the input first, then the buffer: the
+        // order the driver's own samples use.
+        drop(self.held.take());
         let Some(destroy) = self.session.driver.functions().nvEncDestroyBitstreamBuffer else {
             return;
         };
@@ -955,7 +1112,9 @@ impl Drop for BitstreamBuffer<'_> {
         // SAFETY: `self.buffer` came from `nvEncCreateBitstreamBuffer` on
         // this session, which is still open, is not locked (a lock borrows
         // the buffer, so this drop cannot run while one exists), and is
-        // destroyed only here.
+        // destroyed only here. The driver does not hold it: either no
+        // picture was submitted to it, or its output was read, or the
+        // session was flushed just above.
         unsafe {
             destroy(self.session.encoder.as_ptr(), self.buffer.as_ptr());
         }
@@ -1003,5 +1162,30 @@ impl Drop for LockedBitstream<'_, '_> {
         unsafe {
             unlock(session.encoder.as_ptr(), self.buffer.buffer.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_error_text;
+
+    /// The three kinds of last-error string this driver has been seen to
+    /// return, and what is kept of each.
+    #[test]
+    fn only_real_messages_are_kept() {
+        let real = "Gop Length should be greater than number of B frames + 1";
+        assert_eq!(usable_error_text(real), Some(real));
+        assert_eq!(usable_error_text("  trimmed text \n"), Some("trimmed text"));
+        // Left over from a call that set no message.
+        assert_eq!(usable_error_text("Success."), None);
+        assert_eq!(usable_error_text("success."), None);
+        // Bytes that are not text.
+        assert_eq!(usable_error_text("z\u{4}"), None);
+        assert_eq!(usable_error_text("bad\u{0}text"), None);
+        assert_eq!(usable_error_text(""), None);
+        assert_eq!(usable_error_text("   "), None);
+        // Too short to be a message; 4 characters is the first length kept.
+        assert_eq!(usable_error_text("abc"), None);
+        assert_eq!(usable_error_text("abcd"), Some("abcd"));
     }
 }

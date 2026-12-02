@@ -1,44 +1,54 @@
 # rusty_nvenc
 
-A pure-Rust front end to NVIDIA's NVENC hardware video encoder.
+A pure-Rust front end to NVIDIA's NVENC hardware video encoder: no C headers, no `bindgen`,
+no `-sys` crate, no C toolchain in the build.
 
-**Status: early.** On Linux it encodes H.264 at constant QP from NV12 frames, and reports
-what the GPU's encoder can do. HEVC, AV1, bitrate rate control and the `rff` wrapper are not
-built yet, nothing is tuned for speed, and it is not published. The plan is
-[`docs/plans/nvenc-enc.md`](../../docs/plans/nvenc-enc.md); this is bricks B0 to B5 of it.
+## What 0.1.0 is
+
+- **A Linux-only H.264 encode path, validated at constant QP.** NV12 frames in, an Annex B
+  stream out. Linux x86-64 only.
+- **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
+  **530.41.03 or newer on Linux**. Without them every entry point returns a typed error;
+  nothing falls back to software.
+- **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
+  closed driver library. This crate replaces the C layer above the driver, not the driver.
+- **HEVC and AV1 definitions are present but not gated yet.** Their structs, GUIDs and
+  capability queries are here and proven against the header; nothing has encoded with them.
+- **The Windows loader is a stub.** The crate builds on Windows and the ABI is proven for it,
+  but loading the driver returns `Error::Unsupported`.
+- **The API is unstable.** Expect breaking changes in 0.x.
+- Not here yet: bitrate rate control (VBR, CBR), 10-bit and 4:4:4 input, lossless,
+  reconfiguration, decode timestamps for B-frame streams. Nothing is tuned for speed and no
+  speed is claimed.
 
 ## What "pure Rust" means for a hardware encoder
-
-NVENC is silicon. It is reached through NVIDIA's own driver library
-(`libnvidia-encode.so.1` on Linux, `nvEncodeAPI64.dll` on Windows), and this crate does not
-replace that driver. It replaces the C layer above it:
 
 | | The usual way | Here |
 |---|---|---|
 | Interface definitions | `nvEncodeAPI.h`, `bindgen`, a `-sys` crate | `#[repr(C)]` types written in Rust (`src/abi/`) |
-| Loading the driver | C loader, link-time dependency | opened at run time (`src/loader.rs`) |
-| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` opened at run time (`src/device/cuda.rs`) |
+| Loading the driver | C loader, link-time dependency | `libnvidia-encode.so.1` opened at run time |
+| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` opened at run time |
 | Build requirements | C compiler, libclang | none: no build script, no dependencies |
 
 A machine without an NVIDIA GPU builds and runs it; loading reports a typed error.
 
 ## Encoding
 
-```rust
+```rust,no_run
 use rusty_nvenc::{Config, Encoder, Frame, RateControl};
 
-fn encode(nv12_frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_nvenc::Error> {
-    let mut config = Config::h264(width, height);   // preset P4, high-quality tuning
+fn encode(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_nvenc::Error> {
+    let mut config = Config::h264(width, height); // preset P4, high-quality tuning
     config.rate_control = RateControl::const_qp(23);
     config.gop_length = Some(60);
     config.b_frames = Some(0);
     let mut encoder = Encoder::new(&config)?;
 
     let mut stream = Vec::new();
-    for (i, data) in nv12_frames.iter().enumerate() {
-        let frame = Frame::from_nv12(data, width, height, i as u64)?;
+    for (i, nv12) in frames.iter().enumerate() {
+        let frame = Frame::from_nv12(nv12, width, height, i as u64)?;
         if let Some(packet) = encoder.encode(&frame)? {
-            stream.extend_from_slice(&packet.data);  // Annex B; packet.keyframe marks IDRs
+            stream.extend_from_slice(&packet.data); // Annex B; packet.keyframe marks IDRs
         }
     }
     encoder.finish()?;
@@ -52,23 +62,24 @@ fn encode(nv12_frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, r
 - `Encoder::new(&Config)` loads the driver, creates a CUDA context and opens a session.
   `Encoder::with_session(session, &config)` starts one on a session the caller opened, so
   several encoders can share one driver and one context.
-- `send_frame`, `receive_packet` and `finish` are the three calls underneath, in the shape of
-  `rff-codec`'s encoder trait. `encode` is `send_frame` then `receive_packet`.
-- A `Frame` borrows its two planes with their strides. It is uploaded during the call; nothing
-  is kept.
+- `send_frame`, `receive_packet` and `finish` are the three calls underneath; `encode` is
+  `send_frame` then `receive_packet`.
+- A `Frame` borrows its two planes with their strides. It is uploaded during the call;
+  nothing is kept.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
-  picture type and a keyframe flag. Packets come out in decode order, which differs from input
-  order only with B-frames.
+  picture type and a keyframe flag. Packets come out in decode order, which differs from
+  input order only with B-frames.
 - When every input surface is in use, `send_frame` returns `Error::QueueFull` and takes
   nothing: collect packets and send the frame again.
-- A frame is copied once (host planes to GPU memory, no staging buffer) and a packet once (the
-  driver's buffer to the `Vec`).
+- Dropping an encoder at any point is safe, including with frames still inside the driver.
 
 ## Capabilities
 
-```rust
+Linux only (`Session` and `CudaContext` do not exist on other targets):
+
+```rust,ignore
 use std::sync::Arc;
-use rusty_nvenc::{Codec, CudaContext, Driver, Session};
+use rusty_nvenc::{CudaContext, Driver, Session};
 
 fn main() -> Result<(), rusty_nvenc::Error> {
     let session = Session::open(Arc::new(Driver::load()?), Arc::new(CudaContext::create(0)?))?;
@@ -81,17 +92,14 @@ fn main() -> Result<(), rusty_nvenc::Error> {
 }
 ```
 
-`CodecCapabilities` lists the profiles, presets and input formats the driver offers and holds
-every capability value API 12.1 defines (`get`, `iter`), with named accessors for the common
-limits. `cargo run -p rusty_nvenc --example nvenc_probe -- --all` prints all of it.
-
+`cargo run --release --example nvenc_probe -- --all` prints everything the driver reports.
 On the development machine (RTX 4060 Laptop, driver 616.64, under WSL 2):
 
 | | H.264 | HEVC | AV1 |
 |---|---|---|---|
 | Profiles | baseline, main, high, high 4:4:4, stereo | main, main10, rext | main |
 | Presets | P1 to P7 | P1 to P7 | P1 to P7 |
-| Frame size | 145x49 to 4096x4096 | 129x33 to 8192x8192 | 192x128 to 8192x8192 |
+| Frame size, as reported | 145x49 to 4096x4096 | 129x33 to 8192x8192 | 192x128 to 8192x8192 |
 | B-frames, at most | 7 | 5 | 31 (7 without a hierarchical GOP) |
 | 10-bit | no | yes | yes |
 | 4:4:4 | yes | yes | no |
@@ -100,13 +108,59 @@ On the development machine (RTX 4060 Laptop, driver 616.64, under WSL 2):
 | Weighted prediction | yes | yes | no |
 | Interlaced | no | no | no |
 
-`tools/nvenc/caps_vs_ffmpeg.sh` checks these against what FFmpeg's NVENC encoders accept on
-the same GPU, limit by limit.
+These are what the driver reports, not what this crate encodes: 0.1.0 encodes H.264, 8-bit
+4:2:0.
+
+## Evidence
+
+All of it on one machine: RTX 4060 Laptop, driver 616.64 (NVENC API 13.1), WSL 2, with
+FFmpeg 8.0.1 from Ubuntu as the independent decoder and as the other NVENC client. Clips:
+two FFmpeg generators (`testsrc2`, `mandelbrot`, 60 frames, 1280x720), a screen recording
+(120 frames, 1280x720) and two short camera clips (CIF, 20 frames; 720p, 8 frames).
+Settings: QP 23, GOP 30, preset P4 and Main profile, then one variation at a time.
+
+| Check | Result |
+|---|---|
+| Our own decoder (`rusty_h264`) decodes every picture | 19 of 19 streams |
+| FFmpeg decodes each stream to the same frames, byte for byte | 19 of 19 |
+| PSNR against the source, per plane, above the floor (35 dB at QP 23) | 19 of 19; 39.5 to 53.5 dB luma |
+| One packet per frame, each frame once, keyframe flags match the slice types | 19 of 19 |
+| The same encode twice gives the same bytes | 19 of 19 |
+| **Byte-identical to `ffmpeg -c:v h264_nvenc` at matched settings** | **18 of 18** where FFmpeg has the setting |
+| Open, configure and close 1,000 times: process memory, GPU memory, file descriptors | flat in three modes (below) |
+| Drop the encoder at random points mid-stream | 400 random rounds and 500 runs of the worst case, no crash |
+| Wrong pitch or plane layout sent on purpose | typed error, or 5 to 10 dB and the PSNR check fails |
+
+The variations: High and Baseline profiles, CAVLC, 2, 3 and 4 B-frames, QP 10 and 35,
+intra-only, presets P1 and P7, a stride wider than the frame, packets collected late. One
+more stream (High profile with the 8x8 transform off) passes every check but has no FFmpeg
+equivalent to compare bytes with.
+
+Matching FFmpeg's bytes takes settings that `ffmpeg -h` does not show: its `-qp` is the
+P-frame QP only (I and B follow `i_qfactor` and `b_qfactor`), its default profile is Main,
+and it always asks for the picture timing SEI, one slice per picture and the VUI bitstream
+restriction, which changes the pictures and not only the header. `tools/nvenc/gate.sh` in
+the repository sets all of that on both sides.
+
+The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
+
+| Each iteration | Resident memory | GPU memory in use | File descriptors |
+|---|---|---|---|
+| opens a session on a shared driver and context, starts an encoder, drops it | 111,712 → 111,712 KiB | unchanged | 22 → 22 |
+| the same, and encodes 3 frames | 115,936 → 116,320 KiB, all of it in the first half | unchanged | 22 → 22 |
+| also loads the driver and creates the CUDA context each time | 124,996 → 124,292 KiB, no trend | unchanged | 22 → 22 |
+
+As a control, forgetting each encoder instead of dropping it moves every one of those
+numbers: about 2.2 MB of process memory and 37.6 MiB of GPU memory per encoder.
+
+What this evidence does not cover: other GPUs and drivers, native Linux (only WSL 2 was
+run), frame sizes other than 352x288, 640x360 and 1280x720, and anything in the "not here
+yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
+on your own machine before relying on it.
 
 ## Errors
 
-Every failure is a variant of `Error`; nothing panics on a driver or platform problem, and
-nothing falls back to software.
+Every failure is a variant of `Error`; nothing panics on a driver or platform problem.
 
 | Variant | Meaning |
 |---|---|
@@ -129,9 +183,8 @@ nothing falls back to software.
 | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 | `Encoder` | yes | no | it owns a session and everything made from it |
 
-No CUDA context is ever left current on a thread. Every driver call pushes the context and
-pops it again through a guard (also on unwind), so it does not matter which thread creates,
-uses or drops any of these. An `Encoder` can be built on one thread, fed on another and
+No CUDA context is ever left current on a thread: every driver call pushes the context and
+pops it again through a guard. An `Encoder` can be built on one thread, fed on another and
 dropped on a third; several encoders on several threads can share one `Driver` and one
 `CudaContext`. Both are tested on hardware.
 
@@ -140,64 +193,39 @@ dropped on a third; several encoders on several threads can share one `Driver` a
 | Target | ABI layout proof | What runs |
 |---|---|---|
 | Linux x86-64 | yes | everything above |
-| Windows x86-64 | yes | `Error::Unsupported` for now; the Windows loader is the next platform step |
+| Windows x86-64 | yes | nothing yet: `Error::Unsupported` |
 | anything else, wasm32 included | constants only | `Error::Unsupported` |
 
 The crate builds everywhere. `Encoder`, `Config`, `Frame`, `Packet` and the capability types
-exist on every target, so code that uses them compiles everywhere; `Session` and `CudaContext`
-exist only where they can work.
-
-Minimum NVIDIA driver for API 12.1: **530.41.03 on Linux, 531.61 on Windows.**
+exist on every target, so code that uses them compiles everywhere; `Session` and
+`CudaContext` exist only on Linux x86-64.
 
 ## How the ABI is kept correct
 
 A wrong struct layout does not fail loudly: the driver reads garbage and may still return
 success. So the definitions are not trusted, they are checked.
 
-A small C program (`tools/nvenc/layout_dump.c`, a developer tool that cargo never runs)
-includes the real headers and prints what the C compiler sees: every struct's size and
-alignment, every field's offset and size, every bitfield's position, every version constant,
-enum value and GUID. Its output for Linux (clang) and Windows (MSVC) is committed in
-`src/abi/layout/`, in the form of Rust macro calls, and `src/abi/layout.rs` turns each line
-into a `const` assertion. A wrong field type, a missing field or a mistyped GUID byte is a
-compile error. The one CUDA struct the crate passes to `libcuda` is covered the same way.
-
-The struct version constants the driver checks are not copied from the header either: each is
-computed from the one API version constant by the header's formula.
+A small C program (a developer tool in the repository; cargo never runs it) includes the
+real header and prints what the C compiler sees: every struct's size and alignment, every
+field's offset and size, every bitfield's position, every version constant, enum value and
+GUID. Its output for Linux (clang) and Windows (MSVC) ships in `src/abi/layout/`, in the form
+of Rust macro calls, and `src/abi/layout.rs` turns each line into a `const` assertion. A wrong
+field type, a missing field or a mistyped GUID byte is a compile error.
 
 This proof is the only layout check there is. The driver's own version check is not one: on
 the development machine it accepts a struct revision one higher or lower than the right one
-and encodes normally (see the negative controls below).
+and encodes normally.
 
-Details and the full list: [`docs/plans/nvenc-abi-census.md`](../../docs/plans/nvenc-abi-census.md).
-
-## How the streams are checked
-
-There is no reference encoder to match, so each stream goes through gates
-(`tools/nvenc/gate.sh`, on a machine with a GPU):
-
-1. our own H.264 decoder (`rusty_h264`) decodes every picture;
-2. FFmpeg decodes the same stream to byte-identical frames;
-3. PSNR against the source, per plane, computed in our code, is above a floor;
-4. one packet per frame, every frame exactly once, timestamps intact, keyframe flags equal
-   to the slice types in the bitstream;
-5. the same encode again gives the same bytes, and so does `ffmpeg -c:v h264_nvenc` with
-   matching settings.
-
-On the development machine the hardware is deterministic, and with the settings matched our
-streams are **byte-identical to FFmpeg's** across profiles, entropy coders, B-frame counts,
-QPs and presets. That makes gate 5 an exact check of the configuration we send.
-
-Negative controls (`--features fault-injection`, hardware tests): a wrong struct version is a
-typed error (`NV_ENC_ERR_INVALID_VERSION`); a wrong pitch or plane layout at registration is a
-typed error or a picture at 5 to 10 dB, which gate 3 fails. Two mistakes the driver does not
-catch are recorded as tests: a struct revision off by one is accepted, and the per-picture
-pitch is ignored for registered surfaces.
+The full list is in
+[`nvenc-abi-census.md`](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/docs/plans/nvenc-abi-census.md),
+the plan and its findings in
+[`nvenc-enc.md`](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/docs/plans/nvenc-enc.md).
 
 ## `unsafe`
 
-The crate root is `#![deny(unsafe_code)]`. Four private modules allow it, each behind a safe
-public API and each block with a `// SAFETY:` comment:
+Talking to a driver is FFI, so this crate has `unsafe`. The crate root is
+`#![deny(unsafe_code)]`; four private modules allow it, each behind a safe public API and
+each block with a `// SAFETY:` comment:
 
 | Module | Why |
 |---|---|
@@ -206,30 +234,29 @@ public API and each block with a `// SAFETY:` comment:
 | `session` | calls through the driver's function table, reading a locked bitstream, `Send` for `Session` |
 | `encoder` | the encoder's borrow of its own session, and `Send` for `Encoder` |
 
-Inside, lifetimes tie every driver object to what it depends on: surfaces and output buffers
-borrow their session, a mapping owns its surface, a bitstream lock borrows its buffer, and
-each releases itself on drop in the order the driver needs.
+Inside, ownership ties every driver object to what it depends on: surfaces and output buffers
+borrow their session, a mapping owns its surface, a submitted input lives in its output
+buffer until the picture has been read, and a buffer the driver may still hold is released
+only after the driver has been flushed. `abi` is data only and has no `unsafe`.
 
-`abi` is data only and has none. One public function is `unsafe`: `Driver::load_from`, which
-loads a library the caller names and so asks the caller to vouch for it. `Driver::load` is the
-safe form.
+One public function is `unsafe`: `Driver::load_from`, which loads a library the caller names
+and so asks the caller to vouch for it. `Driver::load` is the safe form.
 
-The library never sets a global allocator. The examples run under `rusty_alloc`, as every
-binary in this workspace does.
+The library never sets a global allocator.
 
 ## Tests
 
 ```sh
-cargo test -p rusty_nvenc                 # no GPU needed
+cargo test                       # no GPU needed
 
-# With an NVIDIA GPU (Linux):
-cargo test -p rusty_nvenc --release --features fault-injection -- --ignored --test-threads 1
-cargo run -p rusty_nvenc --release --example nvenc_probe -- --all
-cargo run -p rusty_nvenc --release --example nvenc_leak -- 1000
-bash tools/nvenc/gate.sh clip.nv12 1280 720 clip
+# With an NVIDIA GPU, on Linux:
+cargo test --release --features fault-injection -- --ignored --test-threads 1
+cargo run --release --example nvenc_probe -- --all
+cargo run --release --example nvenc_leak -- 1000
 ```
 
 ## Licence
 
 Apache-2.0. The interface definitions are derived from NVIDIA's MIT-licensed
-`nvEncodeAPI.h`; see [`NOTICE.md`](NOTICE.md).
+`nvEncodeAPI.h`; see [`NOTICE.md`](NOTICE.md). NVIDIA, NVENC and CUDA are trademarks of
+NVIDIA Corporation; this project is not affiliated with or endorsed by NVIDIA.

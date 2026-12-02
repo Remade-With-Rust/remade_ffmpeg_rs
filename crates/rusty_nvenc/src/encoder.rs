@@ -20,26 +20,20 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::config::{Config, Frame, Packet, PictureType};
-use crate::session::{BitstreamBuffer, InputSurface, MappedInput, Picture, Session};
+use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::{CudaContext, Driver, Error};
 
 /// Input surfaces kept beyond what the driver can hold at once, so that a
 /// caller who collects packets a little late does not stall.
 const SPARE_SLOTS: usize = 3;
 
-/// The input side of a slot.
-enum Input<'s> {
-    /// Free to take the next frame.
-    Idle(InputSurface<'s>),
-    /// Holding a frame the driver has not finished with.
-    Mapped(MappedInput<'s>),
-    /// Lost to a driver failure; the slot is never used again.
-    Lost,
-}
-
 /// One input surface and the output buffer its frames are encoded into.
 struct Slot<'s> {
-    input: Input<'s>,
+    /// The surface, while it is free for the next frame. While a frame is
+    /// being encoded the surface lives inside `output`, mapped, until the
+    /// picture has been read. `None` with nothing in `output` means a driver
+    /// failure lost the surface; the slot is then never used again.
+    idle: Option<InputSurface<'s>>,
     output: BitstreamBuffer<'s>,
 }
 
@@ -192,9 +186,11 @@ impl Encoder {
         for index in 0..slot_count {
             let surface = session.create_input_surface()?;
             encoder.input_pitch = surface.pitch();
-            let input = Input::Idle(surface);
             let output = session.create_bitstream_buffer()?;
-            encoder.slots.push(Slot { input, output });
+            encoder.slots.push(Slot {
+                idle: Some(surface),
+                output,
+            });
             encoder.free.push(index);
         }
         Ok(encoder)
@@ -321,7 +317,7 @@ impl Encoder {
                 Ok(())
             }
             Err(e) => {
-                if matches!(self.slots[index].input, Input::Idle(_)) {
+                if self.slots[index].idle.is_some() {
                     self.free.push(index);
                 }
                 Err(e)
@@ -337,35 +333,28 @@ impl Encoder {
         frame: &Frame<'_>,
         picture: &Picture,
     ) -> Result<bool, Error> {
-        let session = self.session;
         let slot = &mut self.slots[index];
-        let Input::Idle(mut surface) = core::mem::replace(&mut slot.input, Input::Lost) else {
+        let Some(mut surface) = slot.idle.take() else {
             return Err(Error::InvalidCall {
                 reason: "an input surface on the free list was not idle",
             });
         };
         if let Err(e) = surface.upload(frame) {
-            slot.input = Input::Idle(surface);
+            slot.idle = Some(surface);
             return Err(e);
         }
         let mapped = match surface.map() {
             Ok(mapped) => mapped,
             Err((e, surface)) => {
-                slot.input = Input::Idle(surface);
+                slot.idle = Some(surface);
                 return Err(e);
             }
         };
-        // SAFETY: as in `Encoder::session`; spelled out here because `slot`
-        // holds a mutable borrow of `self.slots`.
-        let session: &Session = unsafe { session.as_ref() };
-        match session.encode_picture(&mapped, &slot.output, picture) {
-            Ok(output_ready) => {
-                slot.input = Input::Mapped(mapped);
-                Ok(output_ready)
-            }
-            Err(e) => {
+        match slot.output.submit(mapped, picture) {
+            Ok(output_ready) => Ok(output_ready),
+            Err((e, mapped)) => {
                 // The driver refused the picture, so it holds nothing.
-                slot.input = mapped.unmap().map_or(Input::Lost, Input::Idle);
+                slot.idle = mapped.unmap();
                 Err(e)
             }
         }
@@ -410,13 +399,12 @@ impl Encoder {
                 average_qp: locked.average_qp,
             })
         });
-        // The picture is out (or lost): either way the driver is done with
-        // this slot's input.
-        slot.input = match core::mem::replace(&mut slot.input, Input::Lost) {
-            Input::Mapped(mapped) => mapped.unmap().map_or(Input::Lost, Input::Idle),
-            other => other,
-        };
-        if matches!(slot.input, Input::Idle(_)) {
+        // With the picture read, the surface comes back for the next frame.
+        // If the lock failed the driver may still hold it: it stays where
+        // it is, the slot stays out of use, and dropping the encoder
+        // flushes before releasing it.
+        slot.idle = slot.output.take_input();
+        if slot.idle.is_some() {
             self.free.push(index);
         }
         let packet = packet?;
@@ -478,8 +466,13 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // Order matters: mappings, registrations and buffers first (each
-        // calls into the session), then the session itself.
+        // Order matters. First tell the driver the stream is over, so that
+        // it lets go of every frame it holds: releasing a buffer the driver
+        // still holds crashes inside the driver. (The buffers check this
+        // themselves; doing it here keeps the whole teardown in the order
+        // the API documents.) Then mappings, registrations and buffers, each
+        // of which calls into the session; then the session itself.
+        self.session().flush_before_release();
         self.slots.clear();
         // SAFETY: the pointer came from `Box::leak` in `with_session` and
         // is turned back into a `Box` only here; every borrow of the

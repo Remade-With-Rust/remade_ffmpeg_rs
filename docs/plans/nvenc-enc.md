@@ -107,9 +107,9 @@ Each brick ends with a check that can fail. Do not start a brick before the prev
 | B1 | **ABI.** Write the `#[repr(C)]` definitions. | Size and field-offset assertions compile, checked against values dumped once from the real header (section 5.1). |
 | B2 | **Loader.** Load the driver, read the maximum supported API version, fetch the function table. | On the dev machine it reports the driver's version; with no driver it returns `NoDriver` without panicking (`Unsupported` is kept for targets where NVENC cannot work at all). |
 | B3 | **Device.** Create a CUDA context and device memory for frame upload (D3D11 comes with the Windows release). | A session opens and closes 1,000 times with no leak (handle and memory counts flat). |
-| B4 | **Capabilities.** Query supported codecs, presets, profiles, input formats and per-codec limits. | Output matches what `ffmpeg -h encoder=h264_nvenc` and `nvidia-smi` report for this GPU. |
+| B4 | **Capabilities.** Query supported codecs, presets, profiles, input formats and per-codec limits. | Output agrees with what FFmpeg's NVENC encoders accept on this GPU: each limit is tried at the limit and one step past it (`tools/nvenc/caps_vs_ffmpeg.sh`). `ffmpeg -h` lists what FFmpeg compiled in and is the same on every GPU. |
 | B5 | **First frame.** Configure H.264 at constant QP, upload one NV12 frame, encode, read the bitstream. | The bitstream decodes in our own `rusty_h264` and in FFmpeg, and both decodes are identical. |
-| B6 | **Streaming.** Many frames, correct timestamps, end-of-stream drain, forced keyframes, reconfigure. | Frame count in equals frame count out; timestamps are monotonic; section 5.2's gates pass on a 600-frame clip. |
+| B6 | **Streaming.** Many frames, correct timestamps, decode timestamps for B-frame streams (a packet has its frame's presentation timestamp and its place in decode order, not yet a decode timestamp), end-of-stream drain, forced keyframes, reconfigure. | Frame count in equals frame count out; presentation timestamps are the frames' own and decode timestamps are monotonic and never after presentation; section 5.2's gates pass on a 600-frame clip. |
 | B7 | **HEVC and AV1.** Same path, different codec GUIDs and config structs. | Section 5.2's gates pass for each codec. |
 | B8 | **Rate control and presets.** VBR, CBR, constant quality, P1 to P7, tuning modes, 10-bit. | Measured bitrate within the tolerance FFmpeg's NVENC hits on the same clip and settings. |
 | B9 | **`rff` wrapper and CLI.** `rff-codec-nvenc`, option parsing, muxing into MP4/MKV. | `rff -i in.mp4 -c:v hevc_nvenc out.mp4` plays in FFmpeg and in a browser. |
@@ -155,12 +155,15 @@ Run after every brick from B5 on, for each codec:
    wrong input format or stride shows up as a number, not as a visual check.
 4. **Frame accounting.** Frames in equals frames out, in order, with the right timestamps
    and keyframe flags.
-5. **Same settings as FFmpeg.** Encode the same clip with `ffmpeg -c:v h264_nvenc` using
-   identical settings and compare. If the hardware is deterministic, the two bitstreams
-   should be byte-identical, which would prove our configuration matches FFmpeg's field for
-   field. Whether NVENC is deterministic across runs is the first thing to measure; if it
-   is not, fall back to comparing size and PSNR within the run-to-run spread. (Measured in
-   B5: it is deterministic, and the streams are byte-identical. See section 11.)
+5. **Byte-identical to FFmpeg at the same settings.** Encode the same clip with
+   `ffmpeg -c:v h264_nvenc` (or `hevc_nvenc`, `av1_nvenc`) using identical settings. The two
+   bitstreams must be byte-identical, which proves our configuration matches FFmpeg's field
+   for field. This is a hard gate since B5 measured that the hardware is deterministic and
+   that the bytes do match (section 11.1, which also lists the settings FFmpeg applies
+   without saying so). When the streams differ, `tools/nvenc/nalcmp.py` tells whether the
+   pictures or only the headers do. A setting FFmpeg cannot express is exempt and is listed
+   as such. Rate-controlled modes are held to this too unless B8 measures that they cannot
+   be.
 
 ### 5.3 The safe API is safe
 
@@ -168,6 +171,10 @@ Run after every brick from B5 on, for each codec:
 - Buffers the driver writes into are owned by the session and cannot outlive it (lifetimes,
   not convention).
 - Lock/unlock of bitstream and input buffers is paired by a guard type.
+- Nothing the driver still holds is released before the driver has been flushed. A frame
+  the driver keeps back (B-frames, lookahead) keeps using its input and output buffer;
+  releasing them first crashes inside the driver (section 11.4). The types enforce the
+  order; no sequence of safe calls and drops may crash.
 - Errors from the driver map to a typed `Error`; no status code is ignored.
 - Miri cannot run driver calls, so the pure-data parts (`abi`, config building, bitstream
   parsing) are split so Miri and the fuzzers can cover them without a GPU.
@@ -282,3 +289,292 @@ Corrections to this plan as first written, from building the first three bricks.
 10. **`Driver` is not `Send` or `Sync` yet.** The threading contract (which thread may call
     into a session, whether the CUDA context must be current) is B3's to settle; the session
     probe pushes the context around the call and pops it afterwards, as FFmpeg does.
+
+## 11. What B3 to B5 found (2026-12-02)
+
+Device memory, capabilities and the first H.264 frames, on the dev machine (RTX 4060 Laptop,
+driver 616.64, WSL 2, FFmpeg 8.0.1 from Ubuntu for every comparison). What turned out
+different from the plan, and what the later bricks should take from it.
+
+### 11.1 The hardware is deterministic, and FFmpeg's stream can be matched byte for byte
+
+Section 5.2 item 5 asked whether NVENC is deterministic. It is: the same input and settings
+gave the same bytes on every run, on every clip and setting tried.
+
+With the settings matched, our stream is **byte-identical to `ffmpeg -c:v h264_nvenc`**. So
+from B6 on, gate 5 is an exact comparison: a stream that differs from FFmpeg's at matched
+settings means a configuration field differs, and `tools/nvenc/nalcmp.py` says whether the
+pictures or only the headers differ.
+
+Matching took four findings, none of them visible in `ffmpeg -h`:
+
+1. **FFmpeg's `-qp N` is the P-frame QP only.** I and B QPs come from `i_qfactor` and
+   `b_qfactor`, whose library defaults (0.8 and 1.25) give QP 18 for I frames at `-qp 23`.
+   The gate passes `-i_qfactor 1 -b_qfactor 1` and zero offsets.
+2. **FFmpeg's default profile is Main**, the driver preset's is High.
+3. **The VUI bitstream restriction changes the pictures, not only the header.** FFmpeg sets
+   `bitstreamRestrictionFlag`. With it off, the two streams had identical IDR pictures and
+   identical first 15 P pictures, then diverged in the middle of a slice: the flag makes
+   the driver signal, and obey, a motion vector range. This was the only setting that changed
+   slice data. (Refuted on the way: FFmpeg's default 2 Mbit/s bitrate and VBV. They change
+   the HRD fields of the SPS and nothing else at constant QP.)
+4. **FFmpeg always asks for the picture timing SEI and one slice per picture**, and passes
+   its default bitrate, which the driver writes into the SPS; `-b:v 0` leaves it out.
+
+`H264Options` has the three switches this needs (`picture_timing_sei`,
+`bitstream_restriction`, `slices`); `tools/nvenc/gate.sh` sets them on both sides.
+
+Also: FFmpeg's `-g 1` does not give intra-only with NVENC (it leaves the preset's B-frames
+in place and the driver refuses: "Gop Length should be greater than number of B frames +
+1"). Its intra-only is `-g 0`. Ours is `gop_length = Some(1)`, which sets the P distance to
+0 as the header requires, and matches `-g 0` byte for byte.
+
+FFmpeg here is built against a newer header (API 13) than the 12.1 we speak. The streams
+are identical all the same.
+
+### 11.2 The stream gates (section 5.2), as run
+
+`tools/nvenc/gate_matrix.sh`, QP 23, GOP 30, preset P4, Main profile unless the cell says
+otherwise. Five clips: `testsrc2` and `mandelbrot` (FFmpeg generators, 60 frames, 1280x720),
+a screen recording (real, 120 frames, 1280x720), and two camera clips (`foreman` CIF, 20
+frames; `shields` 720p, 8 frames; both as long as the files on this machine are). Run on the
+final code.
+
+| Clip and setting | Our decoder, PSNR, accounting | FFmpeg decode identical | Same bytes on a rerun | Bytes vs `ffmpeg h264_nvenc` | Size | PSNR Y/U/V, dB |
+|---|---|---|---|---|---:|---|
+| `foreman` CIF | pass | yes | yes | identical | 87,574 | 40.46 / 43.63 / 46.51 |
+| ... High profile | pass | yes | yes | identical | 84,846 | 40.44 / 43.63 / 46.49 |
+| ... High, 8x8 transform off | pass | yes | yes | no FFmpeg equivalent | 87,576 | 40.46 / 43.63 / 46.51 |
+| ... Baseline | pass | yes | yes | identical | 96,144 | 40.46 / 43.63 / 46.51 |
+| ... CAVLC | pass | yes | yes | identical | 96,144 | 40.46 / 43.63 / 46.51 |
+| ... 2 B-frames | pass | yes | yes | identical | 89,791 | 40.49 / 43.69 / 46.57 |
+| ... 3 B-frames, High | pass | yes | yes | identical | 87,276 | 40.50 / 43.72 / 46.63 |
+| ... 4 B-frames, High | pass | yes | yes | identical | 88,676 | 40.49 / 43.72 / 46.67 |
+| ... QP 10 | pass | yes | yes | identical | 502,463 | 49.39 / 50.41 / 51.10 |
+| ... QP 35 (floor 30 dB) | pass | yes | yes | identical | 18,333 | 33.77 / 39.33 / 41.30 |
+| ... intra-only (FFmpeg `-g 0`) | pass | yes | yes | identical | 286,621 | 41.04 / 43.99 / 46.68 |
+| ... preset P1 | pass | yes | yes | identical | 93,297 | 40.35 / 43.58 / 46.44 |
+| ... preset P7 | pass | yes | yes | identical | 86,952 | 40.49 / 43.64 / 46.48 |
+| ... 2 B-frames, packets collected late | pass | yes | yes | identical | 89,791 | 40.49 / 43.69 / 46.57 |
+| ... stride 40 bytes wider than the frame | pass | yes | yes | identical | 87,574 | 40.46 / 43.63 / 46.51 |
+| `mandelbrot` 720p | pass | yes | yes | identical | 1,815,438 | 47.15 / 45.58 / 45.11 |
+| screen recording 720p | pass | yes | yes | identical | 606,316 | 53.47 / 80.12 / 70.25 |
+| `shields` 720p | pass | yes | yes | identical | 551,456 | 39.47 / 41.16 / 43.69 |
+| `testsrc2` 720p | pass | yes | yes | identical | 1,273,846 | 51.33 / 48.89 / 49.35 |
+
+19 of 19 cells pass gates 1 to 4. 18 of the 18 cells FFmpeg can express are byte-identical
+to its stream.
+
+- **Gate 1, our decoder.** `rusty_h264` 0.17.4 decoded every stream and refused nothing
+  NVENC emitted: CABAC and CAVLC, Baseline, Main and High, the 8x8 transform, B-frames (2,
+  3 and 4, with reordering), multiple reference frames, picture timing and buffering period
+  SEI, VUI with HRD. No configuration had to be constrained for it.
+- **Gate 2, FFmpeg.** Byte-identical frames to `rusty_h264`'s in every cell. FFmpeg's own
+  NVENC streams decode identically in both decoders too.
+- **Gate 3, PSNR**, per plane, in our code. At QP 23: 39.5 to 40.5 dB luma on camera
+  content, 47 to 51 dB on the generators. The floor is 35 dB (30 dB at QP 35). A wrong
+  pitch measures 7 to 10 dB.
+- **Gate 4, accounting.** One packet per frame, every frame once, keyframe flag equal to
+  "the packet holds an IDR slice", an IDR exactly every GOP.
+- **Gate 5.** Above.
+
+The preset decides more than speed. P4 with high-quality tuning defaults to a GOP of 250
+and 3 B-frames; the low-latency tunings default to an infinite GOP and no B-frames.
+
+### 11.3 Negative controls: what the driver catches and what it does not
+
+Each control puts one mistake into what is sent (`--features fault-injection`).
+
+| Mistake | Result |
+|---|---|
+| Struct version 0, wrong API version, marker bits or bit 31 missing, far revision | typed error, `NV_ENC_ERR_INVALID_VERSION` |
+| **Struct revision one too high or one too low** | **accepted; encodes normally** |
+| Surface registered with the frame width as pitch (real pitch 1536 at 1280 wide) | stream at 9 dB; gate 3 fails |
+| Surface registered with a pitch larger than the real one | typed error, `NV_ENC_ERR_RESOURCE_REGISTER_FAILED` |
+| NV12 surface registered as planar IYUV | luma 51 dB, chroma 5 dB; gate 3 fails on chroma only |
+| A caller's stride smaller than the real one (still at least the width) | stream at 10 dB; gate 3 fails |
+| A caller's plane too short for its stride | typed error, `InvalidFrame`, before anything is sent |
+| **Wrong `inputPitch` in the per-picture parameters** | **no effect at all** |
+
+Three consequences:
+
+1. **The driver's version check is not a layout check.** This driver (API 13.1) accepts
+   revisions 5, 6 and 7 of `NV_ENC_INITIALIZE_PARAMS` and `NV_ENC_PIC_PARAMS` where 12.1
+   says 6, and 7 to 9 of `NV_ENC_CONFIG` where 12.1 says 8. A struct laid out for a
+   neighbouring revision would be read without complaint. The compile-time layout proof of
+   section 5.1 is the only guard; "the driver would have refused it" is not an argument.
+2. **The pitch that matters is the one given at registration.** `inputPitch` of
+   `NV_ENC_PIC_PARAMS` is ignored for a registered CUDA surface, so it cannot be relied on
+   as a cross-check. CUDA picks the pitch (1536 for 1280 wide, 1024 for 640, 512 for 352):
+   it is never the width, and assuming so is the classic mistake.
+3. **PSNR has to be per plane.** The plane-layout mistake leaves luma perfect.
+
+### 11.4 A crash, and the rule it taught
+
+The first full run of the hardware tests ended in SIGSEGV inside `nvEncDestroyEncoder`
+(in `libnvcuvid`, called from the encode library), in the test that drops an encoder
+mid-stream. It had passed twice before.
+
+Cause, isolated with one scenario per process:
+
+| Teardown, with a frame held back by the driver (B-frames, no end of stream) | Result |
+|---|---|
+| unmap and destroy the buffers, then destroy the encoder (what we did) | SIGSEGV, 6 of 6 |
+| unmap and destroy the buffers, then end of stream, then destroy | SIGSEGV, 6 of 6 |
+| destroy the encoder only, releasing no buffer | survives, 6 of 6 |
+| end of stream first, then the buffers, then destroy (FFmpeg's order) | survives, 6 of 6 |
+
+So it is a use-after-free inside the driver: a frame the driver holds keeps using its mapped
+input and its output buffer, and the driver writes held frames out when it is flushed or
+destroyed. Releasing those buffers first leaves it writing into freed objects. Without
+B-frames nothing is held and nothing crashed, in any order. One held-frame scenario survived
+the bad order by luck, which is why the test had passed.
+
+The rule (FFmpeg's `nvenc.c` states it: "the encoder has to be flushed before it can be
+closed") is now enforced by the types in `session.rs`, not by the encoder's good manners:
+
+- a submitted input moves into its output buffer and can be taken back only after the
+  output has been locked;
+- dropping an output buffer whose picture has not been read first sends end of stream, then
+  unmaps, unregisters and destroys;
+- if that flush fails, the buffer and its surface are leaked instead of released;
+- `Encoder::drop` flushes first as well, so the normal teardown is in the documented order.
+
+Proof: the crashing scenario (5 encoders with 1 to 4 B-frames, each dropped while the
+driver holds a frame) run 500 times in 500 fresh processes, 500 passes; the original test
+30 of 30; a randomised test (random B-frames, GOP, frame count, forced keyframes, packets
+collected or not, finished or not, drained or not, then drop) 400 rounds in one process, 250
+of them dropped with frames outstanding, and an encoder made afterwards still gives the
+reference bytes. With the flush removed, both new tests die with SIGSEGV.
+
+Two additions came out of the stress test: `Config::validate` refuses a GOP that cannot
+hold its B-frames (the driver's rule: GOP greater than B-frames plus 1; intra-only excepted),
+and `Tuning::Lossless` is refused until it is built.
+
+### 11.5 Threads
+
+Decided in B3 (section 10 item 10 left it open):
+
+| Type | `Send` | `Sync` | Reason |
+|---|---|---|---|
+| `Driver` | yes | yes | a library handle and a function table that never changes |
+| `CudaContext` | yes | yes | contexts are made current per thread; the CUDA driver API is thread-safe |
+| `Session` | yes | no | one call at a time per session, from any thread |
+| `Encoder` | yes | no | owns its session and everything made from it |
+
+No context is left current on any thread: every driver call pushes it and pops it through a
+guard. Tested on hardware: an encoder built on one thread, fed on a second and dropped on a
+third; and three threads encoding at once through one shared `Driver` and `CudaContext`,
+each with its own session. All gave the reference bytes.
+
+Inside the crate, every driver object borrows what it depends on (surface and output buffer
+borrow the session, a mapping owns its surface, a bitstream lock borrows its buffer). The
+`Encoder` owns the session and the objects that borrow it in one struct, which the borrow
+checker cannot express; that is one `unsafe` block and one `unsafe impl Send`, both in
+`encoder.rs`, and the reason `encoder` joins the modules that allow `unsafe`.
+
+### 11.6 Leak gate (B3)
+
+`nvenc_leak`, 1,000 iterations each, 1280x720 H.264, after a 20-iteration warm-up. Process
+numbers from `/proc/self`; GPU memory from `cuMemGetInfo`.
+
+| Each iteration | Resident memory, KiB | GPU memory in use, KiB | File descriptors | Mappings |
+|---|---|---|---|---|
+| opens a session on a shared driver and context, starts an encoder (7 surfaces and buffers), drops it | 111,712 → 111,712 | 1,117,696 → 1,117,696 | 22 → 22 | 166 → 166 |
+| the same, and encodes 3 frames | 115,936 → 116,320 (+384 in the first half, 0 in the second) | 1,117,696 → 1,117,696 | 22 → 22 | 165 → 165 |
+| also loads the driver and creates the CUDA context each time | 124,996 → 124,292 (no trend) | 1,117,696 → 1,117,696 | 22 → 22 | 168 → 168 |
+| control: forgets the encoder instead of dropping it, per iteration | +2,300 | +38,496 (37.6 MiB) | 0 | +3 |
+
+Flat. The control shows the instruments can see a leak: one forgotten encoder moves
+resident memory, GPU memory and the mapping count. `nvidia-smi` was read as well; it swung
+between 0.4 and 4.8 GiB during these runs because another process was using the GPU, while
+`cuMemGetInfo` (which under WSL follows this process) did not move, so it is the usable
+number. No session limit was met: 12 sessions were open at once in the control.
+
+### 11.7 Capabilities (B4)
+
+`ffmpeg -h encoder=h264_nvenc` cannot be the reference the plan named: it lists what FFmpeg
+compiled in (options, 17 pixel formats), the same on every GPU. What a GPU supports only
+shows when FFmpeg is asked to encode. So `tools/nvenc/caps_vs_ffmpeg.sh` predicts from each
+capability value whether a two-frame FFmpeg encode will be accepted, at the limit and one
+step past it, and runs it.
+
+53 of 57 rows agree. All of H.264 (19 rows) and HEVC (19 rows) agree: 10-bit, 4:4:4,
+lossless, interlaced, lookahead, temporal AQ, weighted prediction, B-frames at the limit and
+one past it, B-frames as reference, and the largest and smallest frame sizes with one step
+past each. The four that disagree are all AV1, and none is a wrong answer from our query:
+
+| AV1 row | Capability says | FFmpeg / driver | Why |
+|---|---|---|---|
+| 31 B-frames | allowed (`NUM_MAX_BFRAMES` 31) | refused | the driver: "For non-Hierarchical-GOP, number of B-frames must be <= 7" |
+| B-frames as reference, "each" | value 7, non-zero | refused by FFmpeg | FFmpeg accepts only the values 1 and 3; 7 is not in the 12.1 header |
+| a block under the minimum width (176x128) | refused (`WIDTH_MIN` 192) | encoded | open, below |
+| a block under the minimum height (192x112) | refused (`HEIGHT_MIN` 128) | encoded | open, below |
+
+| | H.264 | HEVC | AV1 |
+|---|---|---|---|
+| Profiles | baseline, main, high, high 4:4:4, stereo | main, main10, rext | main |
+| Presets | P1 to P7 | P1 to P7 | P1 to P7 |
+| Input formats | NV12 YV12 IYUV YUV444 ARGB ABGR AYUV ARGB10 ABGR10 | those plus YUV420_10BIT YUV444_10BIT | NV12 YV12 IYUV YUV420_10BIT ARGB ABGR AYUV ARGB10 ABGR10 |
+| Frame size, as reported | 145x49 to 4096x4096 | 129x33 to 8192x8192 | 192x128 to 8192x8192 |
+| B-frames, at most | 7 | 5 | 31 |
+| 10-bit | no | yes | yes |
+| 4:4:4 | yes | yes | no |
+| Lossless | yes | yes | no |
+| Lookahead, temporal AQ | yes | yes | yes |
+| Weighted prediction | yes | yes | no |
+| Interlaced | no | no | no |
+| Encoder engines | 1 | 1 | 1 |
+
+Three things about what the capability values mean:
+
+1. **AV1 `NUM_MAX_BFRAMES` is 31, but only with a hierarchical GOP.** A flat GOP stops at
+   7; the driver says so in its error text. B7 has to cap B-frames by GOP structure, not by
+   this value alone.
+2. **`SUPPORT_BFRAME_REF_MODE` is 7 for AV1.** The 12.1 header documents 0 to 3. FFmpeg
+   tests the value for equality with 1 or 3 and so refuses "each" for AV1 on this GPU;
+   whether the driver would take it is for B7 to find out by encoding.
+3. **OPEN: AV1's reported minimum size is not the driver's real one.** The capability says
+   192x128. Through FFmpeg the driver encodes 144x128, 160x96 and 192x80,
+   and refuses 128x128 and 192x64: its real minimum is somewhere in 129..144 by 65..80. It is not explained. For H.264 and
+   HEVC the reported minimum and the driver's behaviour agree at every size tried (146x50
+   and 130x34 accepted, one block less refused). This does not touch H.264; B7 has to
+   settle it before AV1 sizes are validated from the capability.
+
+### 11.8 Smaller things
+
+1. **`frameIdx` of the locked bitstream is not the input frame's index** once B-frames
+   reorder; it counts in encode order. The one value the driver carries from a frame to its
+   picture is the timestamp. The encoder passes the frame index as `inputTimeStamp` and
+   keeps the caller's timestamp and duration on its own side. (Gate 4 caught this on the
+   first B-frame run.)
+2. **None of the 19 deferred structs was needed.** One CUDA struct (`CUDA_MEMCPY2D`) was
+   added to the layout proof, from `dynlink_cuda.h` of the same pinned checkout.
+3. **Driver errors carry the driver's own text** (`nvEncGetLastErrorString`) in
+   `Error::Driver { detail }`, when it has one. For a refused configuration it is the only
+   useful part ("Gop Length should be greater than number of B frames + 1"). It is not
+   always there: after a refused struct version the driver still says "Success.", and after
+   a failed registration its buffer held bytes that are not text. Both read as empty.
+4. **`rusty_h264` is a dev-dependency** of `rusty_nvenc` (hardware tests and the gate
+   example). The crate still has no normal and no build dependencies.
+5. **Output is collected lazily.** `send_frame` never blocks on the encode; the lock in
+   `receive_packet` does. A caller that sends several frames before collecting lets the
+   driver work ahead, up to the pool size. No timing has been taken; that is B6 and
+   section 7.
+
+### 11.9 Changes made to the plan from this
+
+- **Section 5.2 item 5** is now a hard gate, for B6 to B8 and for HEVC and AV1: bytes equal
+  to FFmpeg's at matched settings, with `nalcmp.py` as the first tool when they are not.
+  Rate-controlled modes may not be reproducible this way if FFmpeg's bitrate bookkeeping
+  differs from ours; that is to be measured in B8, not assumed.
+- **B4's "done when"** now reads "agrees with what FFmpeg's NVENC encoders accept on this
+  GPU", not `ffmpeg -h`.
+- **B6** now names decode timestamps for B-frame streams (the packet has `pts` and its
+  position in decode order, not a `dts`).
+- **Section 5.3** gains the flush-before-release rule of 11.4.
+- **B7** inherits the three capability notes of 11.7.
+- **Section 6, driver matrix:** "a driver newer than the header" already holds (API 13.1
+  driver, 12.1 client).
+- **Windows:** unchanged. The session, encoder and gates carry over; the loader and the
+  CUDA library name are what is missing.
