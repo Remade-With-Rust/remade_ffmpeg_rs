@@ -41,6 +41,30 @@ fn load_is_unsupported_on_this_target() {
     assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
 }
 
+/// The encoder type exists on every target. Where NVENC cannot work, a
+/// valid configuration is refused as unsupported and an invalid one as
+/// invalid: the configuration is checked first, as on a real machine.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn encoder_is_unsupported_on_this_target() {
+    use rusty_nvenc::{Config, Encoder};
+    let err = Encoder::new(&Config::h264(1280, 720)).expect_err("no encoder on this target");
+    assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
+    let err = Encoder::new(&Config::h264(1281, 720)).expect_err("odd width");
+    assert!(matches!(err, Error::InvalidConfig { .. }), "{err:?}");
+}
+
+/// An invalid configuration is refused before any driver or GPU is touched,
+/// so this runs everywhere.
+#[test]
+fn an_invalid_config_is_refused_without_a_gpu() {
+    use rusty_nvenc::{Config, Encoder, RateControl};
+    let mut config = Config::h264(1280, 720);
+    config.rate_control = RateControl::const_qp(52);
+    let err = Encoder::new(&config).expect_err("QP 52 does not exist");
+    assert!(matches!(err, Error::InvalidConfig { .. }), "{err:?}");
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hardware {
     use rusty_nvenc::{probe_session, ApiVersion, CudaContext, Driver};

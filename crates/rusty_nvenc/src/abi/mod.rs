@@ -34,12 +34,14 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 #![allow(clippy::identity_op)]
 
+mod cuda;
 mod enums;
 mod functions;
 mod guids;
 mod layout;
 mod structs;
 
+pub use cuda::*;
 pub use enums::*;
 pub use functions::*;
 pub use guids::*;
@@ -110,7 +112,7 @@ pub trait Zeroed: Sized {
 macro_rules! zeroed_int {
     ($($t:ty),*) => { $(impl Zeroed for $t { const ZERO: Self = 0; })* };
 }
-zeroed_int!(u8, u16, u32, u64, i8, i16, i32, i64);
+zeroed_int!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
 
 impl<T> Zeroed for *mut T {
     const ZERO: Self = core::ptr::null_mut();
@@ -470,7 +472,7 @@ mod tests {
     fn dump_covers_the_census() {
         let dump = include_str!("layout/linux_x86_64.in");
         let count = |prefix: &str| dump.lines().filter(|l| l.starts_with(prefix)).count();
-        assert_eq!(count("s!("), 36, "structs and unions");
+        assert_eq!(count("s!("), 37, "structs and unions (36 NVENC, 1 CUDA)");
         assert_eq!(count("v!("), 17, "struct version constants");
         assert_eq!(count("g!("), 22, "GUIDs");
         assert_eq!(count("e!("), 330, "enum constants");

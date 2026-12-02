@@ -61,5 +61,9 @@ run "implicit enum value (NV_ENC_ERR_GENERIC)" $A/enums.rs \
     's/NV_ENC_ERR_GENERIC = 20,/NV_ENC_ERR_GENERIC = 21,/'
 run "dump line itself (linux dump: NV_ENC_QP size 12->16)" $A/layout/linux_x86_64.in \
     's/^s!(NV_ENC_QP, 12, 4);/s!(NV_ENC_QP, 16, 4);/'
+run "CUDA struct field usize->u32 (CUDA_MEMCPY2D.srcPitch)" $A/cuda.rs \
+    's/^        pub srcPitch: usize,/        pub srcPitch: u32,/'
+run "CUDA constant (CU_MEMORYTYPE_DEVICE)" $A/cuda.rs \
+    's/^pub const CU_MEMORYTYPE_DEVICE: u32 = 2;/pub const CU_MEMORYTYPE_DEVICE: u32 = 3;/'
 echo "--- restored; clean build:"
 cargo check -p rusty_nvenc "${EXTRA[@]}" --message-format short 2>&1 | tail -1

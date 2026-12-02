@@ -47,12 +47,22 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## CUDA driver API subset (`dynlink_cuda.h`)
+
+One CUDA struct, `CUDA_MEMCPY2D`, the type `CUdeviceptr` and the three `CU_MEMORYTYPE_*`
+values in `src/abi/cuda.rs` were written in Rust from `include/ffnvcodec/dynlink_cuda.h` of
+the same `nv-codec-headers` checkout (SHA-256
+`d8cfab3f51c765ef93772d37fe50c2c71d39d88c9ff878daf1a15a82f650adf1`), and the layout files
+above record that struct's sizes and offsets too. The header is not included here. It
+carries the same permission notice as the one reproduced above, under the line
+`Copyright (c) 2016`.
+
 ## What is not here
 
-- **The NVIDIA driver.** `rusty_nvenc` loads the driver library the user has installed
-  (`libnvidia-encode.so.1`, `nvEncodeAPI64.dll`) at run time. It contains no NVIDIA code and
-  redistributes none. Use of the driver is under NVIDIA's own licence.
-- **The CUDA headers.** The handful of CUDA driver API functions called in
+- **The NVIDIA driver.** `rusty_nvenc` loads the driver libraries the user has installed
+  (`libnvidia-encode.so.1`, `libcuda.so.1`, `nvEncodeAPI64.dll`) at run time. It contains no
+  NVIDIA code and redistributes none. Use of the driver is under NVIDIA's own licence.
+- **NVIDIA's CUDA toolkit headers.** The CUDA driver API functions called in
   `src/device/cuda.rs` are declared by hand from their documented signatures.
 
 NVIDIA, NVENC and CUDA are trademarks of NVIDIA Corporation. This project is not affiliated

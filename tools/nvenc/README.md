@@ -19,6 +19,13 @@ The plan is `docs/plans/nvenc-enc.md` (section 5.1); the result is
 | `dump.ps1` | Windows: build with MSVC `cl`, write the Windows dump. |
 | `census.py` | Prints the tables of `docs/plans/nvenc-abi-census.md` from the two dumps. |
 | `poison.sh` | Breaks one thing at a time in the Rust definitions and confirms the build fails each time. |
+| `gate.sh` | Hardware: the stream gates of the plan's section 5.2 for one clip (our decoder, FFmpeg's decoder, PSNR, frame accounting, determinism, and the same encode through `ffmpeg -c:v h264_nvenc`). |
+| `gate_matrix.sh` | Hardware: runs `gate.sh` over a directory of clips and a set of settings, one line per cell. |
+| `nalcmp.py` | Compares two H.264 streams NAL unit by NAL unit: are the pictures different, or only the headers around them? |
+| `caps_vs_ffmpeg.sh` | Hardware: checks each capability `rusty_nvenc` reports against what FFmpeg's NVENC encoders accept on the same GPU. |
+
+`layout_dump.c` also includes `dynlink_cuda.h` from the same checkout, for the one CUDA struct
+the crate passes to `libcuda` (`CUDA_MEMCPY2D`).
 
 The output is two files, committed inside the crate:
 
@@ -75,7 +82,7 @@ C11, so any other compiler for that ABI should do; only `cl` has been run.
 
 A proof that cannot fail proves nothing, so each kind of assertion is poisoned once when it
 changes: edit one thing in the Rust definitions, confirm the build fails with that
-assertion's message, restore. `poison.sh` does this for fourteen cases:
+assertion's message, restore. `poison.sh` does this for sixteen cases:
 
 ```sh
 bash tools/nvenc/poison.sh                                    # the host target

@@ -1,28 +1,89 @@
-//! Opening an encode session.
+//! An encode session and the driver-side objects that belong to it.
 //!
-//! For now this module holds one probe: open a session on a CUDA context and
-//! destroy it again. It answers whether NVENC is usable on this machine at
-//! all (GPU present, driver willing, session limit not hit). The real
-//! `Session` type, with capability queries and encoding, is bricks B3 on.
+//! [`Session`] is the public part: open a session on a GPU and ask what the
+//! encoder can do. The rest is crate-private and is what [`crate::Encoder`]
+//! is built from:
+//!
+//! | Type | Owns | Released on drop by |
+//! |---|---|---|
+//! | [`Session`] | the encoder handle | `nvEncDestroyEncoder` |
+//! | [`InputSurface`] | CUDA memory and its registration | `nvEncUnregisterResource`, `cuMemFree` |
+//! | [`MappedInput`] | a mapping of an input surface | `nvEncUnmapInputResource` |
+//! | [`BitstreamBuffer`] | an output buffer | `nvEncDestroyBitstreamBuffer` |
+//! | [`LockedBitstream`] | a lock on an output buffer | `nvEncUnlockBitstream` |
+//!
+//! Lifetimes do the tying. Every object below `Session` borrows the session
+//! it was made from, so it cannot outlive the encoder handle; a
+//! `MappedInput` owns its `InputSurface`, so a surface cannot be unregistered
+//! or freed while mapped; a `LockedBitstream` borrows its buffer mutably, so
+//! the buffer cannot be locked twice or destroyed while locked.
+//!
+//! # Threads
+//!
+//! The NVENC API allows one call at a time per session and does not care
+//! which thread makes it, provided the session's CUDA context is current.
+//! Every call here makes it current for the duration of the call. So:
+//!
+//! - `Session` is `Send`: it may move to another thread.
+//! - `Session` is not `Sync`: two threads may not call into it at once.
+//! - Everything that borrows a session is therefore neither `Send` nor
+//!   `Sync` (a `&Session` cannot cross threads), which keeps all the
+//!   objects of one session on the thread that currently has the session.
+//!
+//! # `unsafe`
+//!
+//! All `unsafe` here is calls through the driver's function table, plus two
+//! reads: a union member the driver filled in, and the bytes of a locked
+//! bitstream.
 
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void, CStr};
+use core::ptr::NonNull;
+use std::sync::Arc;
 
-use crate::abi::{self, Zeroed, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS};
+use crate::abi::{
+    self, Zeroed, GUID, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS_PARAM,
+    NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_INITIALIZE_PARAMS, NV_ENC_LOCK_BITSTREAM,
+    NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_PIC_PARAMS,
+    NV_ENC_PRESET_CONFIG, NV_ENC_REGISTER_RESOURCE, NV_ENC_SEQUENCE_PARAM_PAYLOAD,
+};
+use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
+use crate::config::{Config, Frame, PictureType};
+use crate::device::cuda::DeviceBuffer;
 use crate::{CudaContext, Driver, Error, Status};
 
-/// Opens an NVENC encode session on `cuda` and closes it again.
-///
-/// # Errors
-///
-/// - [`Error::Driver`] with call `nvEncOpenEncodeSessionEx`: the driver
-///   refused the session. The status says why, for example
-///   `NV_ENC_ERR_NO_ENCODE_DEVICE`, `NV_ENC_ERR_UNSUPPORTED_DEVICE`,
-///   `NV_ENC_ERR_INVALID_VERSION` or `NV_ENC_ERR_OUT_OF_MEMORY` (session
-///   limit).
-/// - [`Error::Driver`] with call `nvEncDestroyEncoder`: it opened but did not
-///   close cleanly.
-/// - [`Error::Cuda`]: the context could not be made current.
-pub fn probe_session(driver: &Driver, cuda: &CudaContext) -> Result<(), Error> {
+/// Fetches one entry of the driver's function table, or reports it missing.
+/// `Driver::load` already refused a table without the entries used here, so
+/// the error path is unreachable in practice; it exists so that no call
+/// site needs an `unwrap`.
+macro_rules! entry {
+    ($session:expr, $f:ident) => {
+        $session
+            .driver
+            .functions()
+            .$f
+            .ok_or(Error::IncompleteFunctionTable {
+                function: stringify!($f),
+            })
+    };
+}
+
+/// Turns an `NVENCSTATUS` into a `Result`, where there is no session to ask
+/// for more detail.
+fn check(call: &'static str, status: NVENCSTATUS) -> Result<(), Error> {
+    let status = Status(status);
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(Error::Driver {
+            call,
+            status,
+            detail: String::new(),
+        })
+    }
+}
+
+/// Opens an encode session on `cuda` and returns the raw encoder handle.
+fn open_raw(driver: &Driver, cuda: &CudaContext) -> Result<NonNull<c_void>, Error> {
     let table = driver.functions();
     let (Some(open), Some(destroy)) = (table.nvEncOpenEncodeSessionEx, table.nvEncDestroyEncoder)
     else {
@@ -38,38 +99,909 @@ pub fn probe_session(driver: &Driver, cuda: &CudaContext) -> Result<(), Error> {
     params.device = cuda.as_ptr();
     params.apiVersion = abi::NVENCAPI_VERSION;
 
-    cuda.with_current(|| {
-        let mut encoder: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `open` is the driver's `NvEncOpenEncodeSessionEx`, from a
-        // table the driver filled in and that `driver` keeps alive. `params`
-        // is a live struct with the layout the driver expects (proven in
-        // `abi::layout`), its version set, its device a live CUDA context
-        // that is current on this thread, and its reserved fields zero.
-        // `encoder` is a live local the driver writes one pointer to.
-        let opened = Status(unsafe { open(&mut params, &mut encoder) });
-
-        // The API requires `NvEncDestroyEncoder` on whatever handle came
-        // back, even when opening failed.
-        let destroyed = if encoder.is_null() {
-            Status(abi::NV_ENC_SUCCESS)
-        } else {
-            // SAFETY: `encoder` is the handle `open` just wrote, not yet
-            // destroyed and not used again after this call.
-            Status(unsafe { destroy(encoder) })
-        };
-
-        if !opened.is_success() {
-            return Err(Error::Driver {
+    let _current = cuda.make_current()?;
+    let mut encoder: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `open` is the driver's `NvEncOpenEncodeSessionEx`, from a table
+    // the driver filled in and that `driver` keeps alive. `params` is a live
+    // struct with the layout the driver expects (proven in `abi::layout`),
+    // its version set, its device a live CUDA context that is current on
+    // this thread, and its reserved fields zero. `encoder` is a live local
+    // the driver writes one pointer to.
+    let opened = Status(unsafe { open(&mut params, &mut encoder) });
+    match (opened.is_success(), NonNull::new(encoder)) {
+        (true, Some(encoder)) => Ok(encoder),
+        (_, handle) => {
+            // The API requires `NvEncDestroyEncoder` on whatever handle came
+            // back, even when opening failed.
+            if let Some(handle) = handle {
+                // SAFETY: `handle` is what `open` just wrote, not yet
+                // destroyed and not used again after this call.
+                unsafe {
+                    destroy(handle.as_ptr());
+                }
+            }
+            Err(Error::Driver {
                 call: "nvEncOpenEncodeSessionEx",
-                status: opened,
+                // Success with a null handle is still a failure to open.
+                status: if opened.is_success() {
+                    Status(abi::NV_ENC_ERR_GENERIC)
+                } else {
+                    opened
+                },
+                detail: String::new(),
+            })
+        }
+    }
+}
+
+/// Opens an NVENC encode session on `cuda` and closes it again.
+///
+/// It answers whether NVENC is usable on this machine at all (GPU present,
+/// driver willing, session limit not hit).
+///
+/// # Errors
+///
+/// - [`Error::Driver`] with call `nvEncOpenEncodeSessionEx`: the driver
+///   refused the session. The status says why, for example
+///   `NV_ENC_ERR_NO_ENCODE_DEVICE`, `NV_ENC_ERR_UNSUPPORTED_DEVICE`,
+///   `NV_ENC_ERR_INVALID_VERSION` or `NV_ENC_ERR_OUT_OF_MEMORY` (session
+///   limit).
+/// - [`Error::Driver`] with call `nvEncDestroyEncoder`: it opened but did not
+///   close cleanly.
+/// - [`Error::Cuda`]: the context could not be made current.
+pub fn probe_session(driver: &Driver, cuda: &CudaContext) -> Result<(), Error> {
+    let encoder = open_raw(driver, cuda)?;
+    let destroy = driver
+        .functions()
+        .nvEncDestroyEncoder
+        .ok_or(Error::IncompleteFunctionTable {
+            function: "nvEncDestroyEncoder",
+        })?;
+    let _current = cuda.make_current()?;
+    // SAFETY: `encoder` is the handle `open_raw` just returned, not yet
+    // destroyed and not used again; its context is current.
+    check("nvEncDestroyEncoder", unsafe { destroy(encoder.as_ptr()) })
+}
+
+/// What `Session::initialize` settled: the picture size and the parts of the
+/// driver's final configuration that later calls depend on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Initialized {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Distance between keyframes the encoder was started with.
+    pub(crate) gop_length: u32,
+    /// Consecutive B-frames the encoder was started with.
+    pub(crate) b_frames: u32,
+    /// Frames the encoder may hold for lookahead.
+    pub(crate) lookahead: u32,
+    #[cfg(feature = "fault-injection")]
+    fault: Option<crate::config::Fault>,
+}
+
+/// An open NVENC encode session on one GPU. Closed on drop.
+///
+/// A session answers capability queries as soon as it is open. To encode,
+/// hand it to [`crate::Encoder::with_session`].
+///
+/// It keeps the driver and the CUDA context it was opened with alive. It is
+/// `Send` but not `Sync`: the driver allows one call at a time per session,
+/// from any thread.
+pub struct Session {
+    encoder: NonNull<c_void>,
+    initialized: Option<Initialized>,
+    cuda: Arc<CudaContext>,
+    driver: Arc<Driver>,
+}
+
+// SAFETY: the encoder handle is not tied to the thread that opened it. NVENC
+// requires only that calls on one session do not overlap and that the
+// session's CUDA context is current on the calling thread; every method
+// makes the context current around its driver call, and overlap is ruled out
+// because `Session` is not `Sync` (it holds a raw pointer and no `Sync` impl
+// is given), so moving it moves the only way to call into the session. The
+// other fields are `Arc`s of `Send + Sync` types.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// Opens an encode session on the GPU `cuda` belongs to.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Driver`] with call `nvEncOpenEncodeSessionEx`: the driver
+    ///   refused the session (no encoder on this GPU, session limit reached,
+    ///   and so on; the status says which).
+    /// - [`Error::Cuda`]: the context could not be made current.
+    pub fn open(driver: Arc<Driver>, cuda: Arc<CudaContext>) -> Result<Self, Error> {
+        let encoder = open_raw(&driver, &cuda)?;
+        Ok(Self {
+            encoder,
+            initialized: None,
+            cuda,
+            driver,
+        })
+    }
+
+    /// The driver this session runs on.
+    #[must_use]
+    pub fn driver(&self) -> &Arc<Driver> {
+        &self.driver
+    }
+
+    /// The CUDA context this session runs on.
+    #[must_use]
+    pub fn cuda(&self) -> &Arc<CudaContext> {
+        &self.cuda
+    }
+
+    /// The driver's description of the last error on this session, if it has
+    /// one. Useful next to an [`Error::Driver`].
+    #[must_use]
+    pub fn last_error_string(&self) -> Option<String> {
+        let get = self.driver.functions().nvEncGetLastErrorString?;
+        let _current = self.cuda.make_current().ok()?;
+        // SAFETY: `self.encoder` is a live session handle with its context
+        // current; the function takes nothing else.
+        let text = unsafe { get(self.encoder.as_ptr()) };
+        if text.is_null() {
+            return None;
+        }
+        // SAFETY: non-null, and the API documents a NUL-terminated string
+        // owned by the driver that stays valid until the next call on the
+        // session; it is copied out before this method returns, and the
+        // session cannot be called meanwhile (`&self`, not `Sync`).
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Turns an `NVENCSTATUS` into a `Result`, attaching the driver's own
+    /// description of the failure when it gives one.
+    fn check(&self, call: &'static str, status: NVENCSTATUS) -> Result<(), Error> {
+        let status = Status(status);
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(Error::Driver {
+                call,
+                status,
+                detail: self.last_error_string().unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Runs one of the driver's "count, then fill an array" query pairs.
+    fn list<T: Copy>(
+        &self,
+        zero: T,
+        count: impl FnOnce(&mut u32) -> Result<(), Error>,
+        fill: impl FnOnce(*mut T, u32, &mut u32) -> Result<(), Error>,
+    ) -> Result<Vec<T>, Error> {
+        let mut n = 0u32;
+        count(&mut n)?;
+        let mut items = vec![zero; n as usize];
+        let mut written = 0u32;
+        if n > 0 {
+            fill(items.as_mut_ptr(), n, &mut written)?;
+        }
+        // The driver says how many it wrote; never trust it past the array.
+        items.truncate(written.min(n) as usize);
+        Ok(items)
+    }
+
+    /// The codecs this GPU can encode.
+    ///
+    /// A codec GUID this API version does not name is skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] or [`Error::Cuda`] if a query fails.
+    pub fn codecs(&self) -> Result<Vec<Codec>, Error> {
+        let get_count = entry!(self, nvEncGetEncodeGUIDCount)?;
+        let get = entry!(self, nvEncGetEncodeGUIDs)?;
+        let enc = self.encoder.as_ptr();
+        let _current = self.cuda.make_current()?;
+        let guids = self.list(
+            GUID::ZERO,
+            |n| {
+                // SAFETY: live session handle, context current; the driver
+                // writes one `uint32_t` through a pointer to a live `u32`.
+                let status = unsafe { get_count(enc, n) };
+                self.check("nvEncGetEncodeGUIDCount", status)
+            },
+            |items, n, written| {
+                // SAFETY: live session handle, context current; `items`
+                // points at `n` writable `GUID`s (the vector `list` allocated),
+                // the driver writes at most `n` of them and the number it
+                // wrote through `written`, a pointer to a live `u32`.
+                let status = unsafe { get(enc, items, n, written) };
+                self.check("nvEncGetEncodeGUIDs", status)
+            },
+        )?;
+        Ok(guids.iter().filter_map(Codec::from_guid).collect())
+    }
+
+    /// One capability value for a codec, by its header constant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] if the driver refuses the query (for example, a
+    /// codec this GPU does not have); [`Error::Cuda`] if the context cannot
+    /// be made current.
+    pub fn capability(&self, codec: Codec, cap: abi::NV_ENC_CAPS) -> Result<i32, Error> {
+        let get = entry!(self, nvEncGetEncodeCaps)?;
+        let mut param = NV_ENC_CAPS_PARAM::ZERO;
+        param.version = abi::NV_ENC_CAPS_PARAM_VER;
+        param.capsToQuery = cap;
+        let mut value: c_int = 0;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live session handle, context current. `param` is a live
+        // struct with the driver's layout (proven in `abi::layout`), version
+        // set, reserved fields zero. `value` is a live `int` the driver
+        // writes once. The GUID is passed by value.
+        let status = unsafe { get(self.encoder.as_ptr(), codec.guid(), &mut param, &mut value) };
+        self.check("nvEncGetEncodeCaps", status)?;
+        Ok(value)
+    }
+
+    /// Everything the GPU's encoder supports for one codec: profiles,
+    /// presets, input formats and every capability value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] if the codec is not available on this GPU or a list
+    /// query fails; [`Error::Cuda`] if the context cannot be made current.
+    /// A single capability the driver refuses to answer is not an error: it
+    /// reads as `None`.
+    pub fn capabilities(&self, codec: Codec) -> Result<CodecCapabilities, Error> {
+        let enc = self.encoder.as_ptr();
+        let guid = codec.guid();
+        let _current = self.cuda.make_current()?;
+
+        let profile_count = entry!(self, nvEncGetEncodeProfileGUIDCount)?;
+        let profile_get = entry!(self, nvEncGetEncodeProfileGUIDs)?;
+        let profile_guids = self.list(
+            GUID::ZERO,
+            |n| {
+                // SAFETY: live session handle, context current; the driver
+                // writes one `uint32_t` through a pointer to a live `u32`.
+                let status = unsafe { profile_count(enc, guid, n) };
+                self.check("nvEncGetEncodeProfileGUIDCount", status)
+            },
+            |items, n, written| {
+                // SAFETY: live session handle, context current; `items`
+                // points at `n` writable `GUID`s (the vector `list` allocated),
+                // the driver writes at most `n` of them and the number it
+                // wrote through `written`, a pointer to a live `u32`.
+                let status = unsafe { profile_get(enc, guid, items, n, written) };
+                self.check("nvEncGetEncodeProfileGUIDs", status)
+            },
+        )?;
+
+        let preset_count = entry!(self, nvEncGetEncodePresetCount)?;
+        let preset_get = entry!(self, nvEncGetEncodePresetGUIDs)?;
+        let preset_guids = self.list(
+            GUID::ZERO,
+            |n| {
+                // SAFETY: live session handle, context current; the driver
+                // writes one `uint32_t` through a pointer to a live `u32`.
+                let status = unsafe { preset_count(enc, guid, n) };
+                self.check("nvEncGetEncodePresetCount", status)
+            },
+            |items, n, written| {
+                // SAFETY: live session handle, context current; `items`
+                // points at `n` writable `GUID`s (the vector `list` allocated),
+                // the driver writes at most `n` of them and the number it
+                // wrote through `written`, a pointer to a live `u32`.
+                let status = unsafe { preset_get(enc, guid, items, n, written) };
+                self.check("nvEncGetEncodePresetGUIDs", status)
+            },
+        )?;
+
+        let format_count = entry!(self, nvEncGetInputFormatCount)?;
+        let format_get = entry!(self, nvEncGetInputFormats)?;
+        let formats = self.list(
+            NV_ENC_BUFFER_FORMAT::ZERO,
+            |n| {
+                // SAFETY: live session handle, context current; the driver
+                // writes one `uint32_t` through a pointer to a live `u32`.
+                let status = unsafe { format_count(enc, guid, n) };
+                self.check("nvEncGetInputFormatCount", status)
+            },
+            |items, n, written| {
+                // SAFETY: live session handle, context current; `items`
+                // points at `n` writable `NV_ENC_BUFFER_FORMAT`s (a transparent `u32`, valid for any value) (the vector `list` allocated),
+                // the driver writes at most `n` of them and the number it
+                // wrote through `written`, a pointer to a live `u32`.
+                let status = unsafe { format_get(enc, guid, items, n, written) };
+                self.check("nvEncGetInputFormats", status)
+            },
+        )?;
+
+        let mut unknown_guids = Vec::new();
+        let mut profiles = Vec::new();
+        for g in &profile_guids {
+            match Profile::from_guid(g) {
+                Some(p) => profiles.push(p),
+                None => unknown_guids.push(*g),
+            }
+        }
+        let mut presets = Vec::new();
+        for g in &preset_guids {
+            match Preset::from_guid(g) {
+                Some(p) => presets.push(p),
+                None => unknown_guids.push(*g),
+            }
+        }
+        let values = CAP_NAMES
+            .iter()
+            .map(|(cap, _)| self.capability(codec, *cap).ok())
+            .collect();
+        Ok(CodecCapabilities {
+            codec,
+            profiles,
+            presets,
+            input_formats: formats.into_iter().map(BufferFormat).collect(),
+            unknown_guids,
+            values,
+        })
+    }
+
+    /// What `initialize` settled, or an error if it has not run.
+    pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
+        self.initialized.as_ref().ok_or(Error::InvalidCall {
+            reason: "the session has no encoder initialised yet",
+        })
+    }
+
+    /// Starts the encoder: asks the driver for the preset's configuration,
+    /// writes `config` over it and initialises the session with the result.
+    ///
+    /// It takes `&mut self`, so nothing borrowing the session (no surface,
+    /// no bitstream buffer) can exist yet.
+    pub(crate) fn initialize(&mut self, config: &Config) -> Result<(), Error> {
+        config.validate()?;
+        if self.initialized.is_some() {
+            return Err(Error::InvalidCall {
+                reason: "the session already has an encoder initialised",
             });
         }
-        if !destroyed.is_success() {
-            return Err(Error::Driver {
-                call: "nvEncDestroyEncoder",
-                status: destroyed,
-            });
+        let get_preset = entry!(self, nvEncGetEncodePresetConfigEx)?;
+        let init = entry!(self, nvEncInitializeEncoder)?;
+        let codec = config.codec.guid();
+        let preset = config.preset.guid();
+        let tuning = config.tuning.to_abi();
+        let enc = self.encoder.as_ptr();
+        let _current = self.cuda.make_current()?;
+
+        let mut preset_config = Box::new(NV_ENC_PRESET_CONFIG::ZERO);
+        preset_config.version = abi::NV_ENC_PRESET_CONFIG_VER;
+        preset_config.presetCfg.version = abi::NV_ENC_CONFIG_VER;
+        // SAFETY: live session handle, context current. `preset_config` is a
+        // live, writable struct with the driver's layout (proven in
+        // `abi::layout`), both version fields set, everything else zero. The
+        // GUIDs and the tuning are passed by value.
+        self.check("nvEncGetEncodePresetConfigEx", unsafe {
+            get_preset(enc, codec, preset, tuning, &mut *preset_config)
+        })?;
+
+        let mut encode_config = Box::new(preset_config.presetCfg);
+        // SAFETY: the union was fully initialised (`ZERO` writes a member
+        // that spans it) before the driver wrote the H.264 member for the
+        // H.264 codec GUID (`validate` admits no other codec). Every field
+        // of `NV_ENC_CONFIG_H264` is an integer, a transparent `u32` or a
+        // raw pointer, so any bytes are a valid value.
+        let mut h264 = unsafe { encode_config.encodeCodecConfig.h264Config };
+        config.apply(&mut encode_config, &mut h264);
+        encode_config.encodeCodecConfig.h264Config = h264;
+
+        let mut params = Box::new(NV_ENC_INITIALIZE_PARAMS::ZERO);
+        params.version = abi::NV_ENC_INITIALIZE_PARAMS_VER;
+        params.encodeGUID = codec;
+        params.presetGUID = preset;
+        params.tuningInfo = tuning;
+        params.encodeWidth = config.width;
+        params.encodeHeight = config.height;
+        params.darWidth = config.width;
+        params.darHeight = config.height;
+        params.maxEncodeWidth = config.width;
+        params.maxEncodeHeight = config.height;
+        params.frameRateNum = config.frame_rate.0;
+        params.frameRateDen = config.frame_rate.1;
+        // The driver decides picture types and reorders for B-frames.
+        params.enablePTD = 1;
+        params.encodeConfig = &mut *encode_config;
+
+        #[cfg(feature = "fault-injection")]
+        match config.fault {
+            Some(crate::config::Fault::InitializeParamsVersion(v)) => params.version = v,
+            Some(crate::config::Fault::ConfigVersion(v)) => encode_config.version = v,
+            _ => {}
         }
+
+        // SAFETY: live session handle, context current. `params` is a live
+        // struct with the driver's layout, version set, reserved fields
+        // zero; its `encodeConfig` points at `encode_config`, a live
+        // `NV_ENC_CONFIG` that outlives the call; `privData` is null with
+        // size 0. The driver copies what it needs before returning.
+        self.check("nvEncInitializeEncoder", unsafe { init(enc, &mut *params) })?;
+
+        let interval = u32::try_from(encode_config.frameIntervalP).unwrap_or(0);
+        let rc = &encode_config.rcParams;
+        let lookahead = if abi::NV_ENC_RC_PARAMS::enableLookahead.extract(rc.bitfields) != 0 {
+            u32::from(rc.lookaheadDepth)
+        } else {
+            0
+        };
+        self.initialized = Some(Initialized {
+            width: config.width,
+            height: config.height,
+            gop_length: encode_config.gopLength,
+            b_frames: interval.saturating_sub(1),
+            lookahead,
+            #[cfg(feature = "fault-injection")]
+            fault: config.fault,
+        });
         Ok(())
-    })?
+    }
+
+    /// The stream's parameter sets (SPS and PPS for H.264), in Annex B form.
+    pub(crate) fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
+        self.initialized()?;
+        let get = entry!(self, nvEncGetSequenceParams)?;
+        let mut buffer = vec![0u8; abi::NV_MAX_SEQ_HDR_LEN as usize];
+        let mut written = 0u32;
+        let mut payload = NV_ENC_SEQUENCE_PARAM_PAYLOAD::ZERO;
+        payload.version = abi::NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+        payload.inBufferSize = abi::NV_MAX_SEQ_HDR_LEN;
+        payload.spsppsBuffer = buffer.as_mut_ptr().cast();
+        payload.outSPSPPSPayloadSize = &mut written;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `payload` is a live struct with the driver's layout, version set;
+        // `spsppsBuffer` points at `inBufferSize` writable bytes and
+        // `outSPSPPSPayloadSize` at a live `u32`, both outliving the call.
+        self.check("nvEncGetSequenceParams", unsafe {
+            get(self.encoder.as_ptr(), &mut payload)
+        })?;
+        buffer.truncate((written as usize).min(buffer.len()));
+        Ok(buffer)
+    }
+
+    /// Allocates CUDA memory for one NV12 picture of the session's size and
+    /// registers it as an encoder input.
+    pub(crate) fn create_input_surface(&self) -> Result<InputSurface<'_>, Error> {
+        let init = *self.initialized()?;
+        let register = entry!(self, nvEncRegisterResource)?;
+        let (width, height) = (init.width as usize, init.height as usize);
+        // NV12: `height` luma rows, then `height / 2` rows of chroma pairs.
+        let buffer = self.cuda.alloc_pitched(width, height + height / 2)?;
+        let pitch = u32::try_from(buffer.pitch()).map_err(|_| Error::Cuda {
+            call: "cuMemAllocPitch_v2",
+            // CUDA_ERROR_UNKNOWN: no real pitch is this large.
+            code: 999,
+        })?;
+
+        let mut params = NV_ENC_REGISTER_RESOURCE::ZERO;
+        params.version = abi::NV_ENC_REGISTER_RESOURCE_VER;
+        params.resourceType = abi::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        params.width = init.width;
+        params.height = init.height;
+        params.pitch = pitch;
+        // A `CUdeviceptr` travels in the pointer-typed field by value.
+        params.resourceToRegister = buffer.device_ptr() as *mut c_void;
+        params.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_NV12;
+        params.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
+
+        #[cfg(feature = "fault-injection")]
+        match init.fault {
+            Some(crate::config::Fault::RegisterPitch(p)) => params.pitch = p,
+            Some(crate::config::Fault::RegisterAsIyuv) => {
+                params.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_IYUV;
+            }
+            _ => {}
+        }
+
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `params` is a live struct with the driver's layout, version set,
+        // reserved fields zero. `resourceToRegister` is device memory of the
+        // session's own CUDA context holding `height * 3 / 2` rows of
+        // `pitch` bytes, which is what an NV12 picture of this size and
+        // pitch occupies; `buffer` keeps it allocated for as long as the
+        // registration exists (it moves into the surface below).
+        self.check("nvEncRegisterResource", unsafe {
+            register(self.encoder.as_ptr(), &mut params)
+        })?;
+        let registered = NonNull::new(params.registeredResource).ok_or(Error::Driver {
+            call: "nvEncRegisterResource",
+            status: Status(abi::NV_ENC_ERR_RESOURCE_REGISTER_FAILED),
+            detail: String::new(),
+        })?;
+        Ok(InputSurface {
+            session: self,
+            registered,
+            buffer,
+            width: init.width,
+            height: init.height,
+            pitch,
+        })
+    }
+
+    /// Creates one output buffer.
+    pub(crate) fn create_bitstream_buffer(&self) -> Result<BitstreamBuffer<'_>, Error> {
+        self.initialized()?;
+        let create = entry!(self, nvEncCreateBitstreamBuffer)?;
+        let mut params = NV_ENC_CREATE_BITSTREAM_BUFFER::ZERO;
+        params.version = abi::NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `params` is a live struct with the driver's layout, version set,
+        // everything else zero (size and heap are chosen by the driver).
+        self.check("nvEncCreateBitstreamBuffer", unsafe {
+            create(self.encoder.as_ptr(), &mut params)
+        })?;
+        let buffer = NonNull::new(params.bitstreamBuffer).ok_or(Error::Driver {
+            call: "nvEncCreateBitstreamBuffer",
+            status: Status(abi::NV_ENC_ERR_OUT_OF_MEMORY),
+            detail: String::new(),
+        })?;
+        Ok(BitstreamBuffer {
+            session: self,
+            buffer,
+        })
+    }
+
+    /// Submits one mapped picture for encoding into `output`.
+    ///
+    /// Returns `true` when the driver has output ready: `output`, and every
+    /// buffer submitted before it that was still waiting, may now be locked,
+    /// in submission order. Returns `false` when the driver needs more
+    /// input first (B-frames, lookahead); the picture and the buffer are
+    /// then held by the driver.
+    ///
+    /// The caller keeps `input` mapped and `output` alive and unlocked until
+    /// the output for this submission has been locked.
+    pub(crate) fn encode_picture(
+        &self,
+        input: &MappedInput<'_>,
+        output: &BitstreamBuffer<'_>,
+        picture: &Picture,
+    ) -> Result<bool, Error> {
+        let init = self.initialized()?;
+        let encode = entry!(self, nvEncEncodePicture)?;
+        let mut params = Box::new(NV_ENC_PIC_PARAMS::ZERO);
+        params.version = abi::NV_ENC_PIC_PARAMS_VER;
+        params.inputWidth = init.width;
+        params.inputHeight = init.height;
+        params.inputPitch = input.pitch;
+        params.encodePicFlags = if picture.force_keyframe {
+            abi::NV_ENC_PIC_FLAG_FORCEIDR.0 | abi::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS.0
+        } else {
+            0
+        };
+        params.frameIdx = picture.frame_index;
+        // The timestamp is the one field the driver carries from a frame to
+        // the picture encoded from it, through any reordering. It is given
+        // the frame index; the caller's own timestamp stays on our side.
+        params.inputTimeStamp = u64::from(picture.frame_index);
+        params.inputBuffer = input.mapped.as_ptr();
+        params.outputBitstream = output.buffer.as_ptr();
+        params.bufferFmt = input.format;
+        params.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
+
+        #[cfg(feature = "fault-injection")]
+        match init.fault {
+            Some(crate::config::Fault::PicParamsVersion(v)) => params.version = v,
+            Some(crate::config::Fault::PicParamsPitch(p)) => params.inputPitch = p,
+            _ => {}
+        }
+
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `params` is a live struct with the driver's layout, version set,
+        // reserved fields zero and every optional pointer null. `inputBuffer`
+        // is a mapping of this session that `input` keeps mapped;
+        // `outputBitstream` is a bitstream buffer of this session that
+        // `output` keeps alive; the caller holds both until the output is
+        // read (see above).
+        let status = unsafe { encode(self.encoder.as_ptr(), &mut *params) };
+        if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
+            return Ok(false);
+        }
+        self.check("nvEncEncodePicture", status)?;
+        Ok(true)
+    }
+
+    /// Tells the driver the stream has ended. Every submission still waiting
+    /// for output may be locked afterwards, in submission order.
+    pub(crate) fn end_of_stream(&self) -> Result<(), Error> {
+        self.initialized()?;
+        let encode = entry!(self, nvEncEncodePicture)?;
+        let mut params = Box::new(NV_ENC_PIC_PARAMS::ZERO);
+        params.version = abi::NV_ENC_PIC_PARAMS_VER;
+        params.encodePicFlags = abi::NV_ENC_PIC_FLAG_EOS.0;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `params` is a live struct with the driver's layout, version set
+        // and only the end-of-stream flag besides: the API takes no input
+        // and no output buffer for this call.
+        self.check("nvEncEncodePicture", unsafe {
+            encode(self.encoder.as_ptr(), &mut *params)
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let Some(destroy) = self.driver.functions().nvEncDestroyEncoder else {
+            return;
+        };
+        // If the context cannot be made current the destroy below fails
+        // too; neither can be reported from `drop`.
+        let _current = self.cuda.make_current();
+        // SAFETY: `self.encoder` came from `nvEncOpenEncodeSessionEx` and is
+        // destroyed only here. Nothing made from the session is left:
+        // surfaces and buffers borrow it, so they are gone before it drops.
+        // The driver and the context are still alive (fields drop after
+        // this body).
+        unsafe {
+            destroy(self.encoder.as_ptr());
+        }
+    }
+}
+
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("initialized", &self.initialized)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What accompanies one picture into the encoder.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Picture {
+    /// The frame's position in input order; it travels through the driver
+    /// as the picture's timestamp.
+    pub(crate) frame_index: u32,
+    pub(crate) force_keyframe: bool,
+}
+
+/// CUDA memory for one NV12 picture, registered with a session as an encoder
+/// input. Unregistered, then freed, on drop.
+pub(crate) struct InputSurface<'s> {
+    session: &'s Session,
+    registered: NonNull<c_void>,
+    /// Declared after `registered` is released in `drop`: the memory is
+    /// freed only once the driver no longer knows it.
+    buffer: DeviceBuffer<'s>,
+    width: u32,
+    height: u32,
+    pitch: u32,
+}
+
+impl<'s> InputSurface<'s> {
+    /// The row pitch of the device memory, in bytes.
+    pub(crate) fn pitch(&self) -> u32 {
+        self.pitch
+    }
+
+    /// Copies a frame's two planes into the device memory: two driver
+    /// calls, each straight from the caller's slice.
+    pub(crate) fn upload(&mut self, frame: &Frame<'_>) -> Result<(), Error> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        self.buffer
+            .copy_rows_from_host(frame.y, frame.y_stride, 0, width, height)?;
+        self.buffer
+            .copy_rows_from_host(frame.uv, frame.uv_stride, height, width, height / 2)
+    }
+
+    /// Maps the surface for encoding. The mapping owns the surface until it
+    /// is unmapped. On failure the surface comes back with the error.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn map(self) -> Result<MappedInput<'s>, (Error, Self)> {
+        let map = match entry!(self.session, nvEncMapInputResource) {
+            Ok(map) => map,
+            Err(e) => return Err((e, self)),
+        };
+        let mut params = NV_ENC_MAP_INPUT_RESOURCE::ZERO;
+        params.version = abi::NV_ENC_MAP_INPUT_RESOURCE_VER;
+        params.registeredResource = self.registered.as_ptr();
+        let current = match self.session.cuda.make_current() {
+            Ok(current) => current,
+            Err(e) => return Err((e, self)),
+        };
+        // SAFETY: live session handle, context current. `params` is a live
+        // struct with the driver's layout, version set, reserved fields
+        // zero; `registeredResource` is a registration of this session that
+        // `self` keeps registered.
+        let status = unsafe { map(self.session.encoder.as_ptr(), &mut params) };
+        drop(current);
+        if let Err(e) = self.session.check("nvEncMapInputResource", status) {
+            return Err((e, self));
+        }
+        match NonNull::new(params.mappedResource) {
+            Some(mapped) => Ok(MappedInput {
+                mapped,
+                format: params.mappedBufferFmt,
+                pitch: self.pitch,
+                surface: Some(self),
+            }),
+            None => Err((
+                Error::Driver {
+                    call: "nvEncMapInputResource",
+                    status: Status(abi::NV_ENC_ERR_MAP_FAILED),
+                    detail: String::new(),
+                },
+                self,
+            )),
+        }
+    }
+}
+
+impl Drop for InputSurface<'_> {
+    fn drop(&mut self) {
+        let Some(unregister) = self.session.driver.functions().nvEncUnregisterResource else {
+            return;
+        };
+        let _current = self.session.cuda.make_current();
+        // SAFETY: `self.registered` came from `nvEncRegisterResource` on
+        // this session, which is still open (`self.session` is a live
+        // borrow), is not mapped (a mapping owns the surface, so this drop
+        // cannot run while one exists), and is unregistered only here. The
+        // device memory is freed after this, when `self.buffer` drops.
+        unsafe {
+            unregister(self.session.encoder.as_ptr(), self.registered.as_ptr());
+        }
+    }
+}
+
+/// An input surface mapped for encoding. Unmapped on drop, after which the
+/// surface it owns is released too; [`MappedInput::unmap`] gives the surface
+/// back instead.
+pub(crate) struct MappedInput<'s> {
+    mapped: NonNull<c_void>,
+    format: NV_ENC_BUFFER_FORMAT,
+    pitch: u32,
+    /// `Some` until `unmap` takes it.
+    surface: Option<InputSurface<'s>>,
+}
+
+impl<'s> MappedInput<'s> {
+    /// Unmaps the surface and returns it for the next frame. `None` only if
+    /// the mapping was already taken apart, which no caller can observe.
+    pub(crate) fn unmap(mut self) -> Option<InputSurface<'s>> {
+        let surface = self.surface.take()?;
+        Self::release(&surface, self.mapped);
+        Some(surface)
+    }
+
+    fn release(surface: &InputSurface<'_>, mapped: NonNull<c_void>) {
+        let Some(unmap) = surface.session.driver.functions().nvEncUnmapInputResource else {
+            return;
+        };
+        let _current = surface.session.cuda.make_current();
+        // SAFETY: `mapped` came from `nvEncMapInputResource` on this
+        // session, which is still open, and is unmapped exactly once: the
+        // two callers (`unmap` and `drop`) are told apart by `surface`
+        // being taken. A failure cannot be acted on: the surface is
+        // unregistered or reused either way.
+        unsafe {
+            unmap(surface.session.encoder.as_ptr(), mapped.as_ptr());
+        }
+    }
+}
+
+impl Drop for MappedInput<'_> {
+    fn drop(&mut self) {
+        if let Some(surface) = &self.surface {
+            Self::release(surface, self.mapped);
+        }
+        // `self.surface` drops next: unregister, then free.
+    }
+}
+
+/// An output buffer of a session. Destroyed on drop.
+pub(crate) struct BitstreamBuffer<'s> {
+    session: &'s Session,
+    buffer: NonNull<c_void>,
+}
+
+impl<'s> BitstreamBuffer<'s> {
+    /// Locks the buffer and waits for its picture to finish encoding. The
+    /// buffer must have been submitted with a picture, and the driver must
+    /// have reported output ready for it.
+    pub(crate) fn lock(&mut self) -> Result<LockedBitstream<'_, 's>, Error> {
+        let lock = entry!(self.session, nvEncLockBitstream)?;
+        let mut params = Box::new(NV_ENC_LOCK_BITSTREAM::ZERO);
+        params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
+        params.outputBitstream = self.buffer.as_ptr();
+        let _current = self.session.cuda.make_current()?;
+        // SAFETY: live session handle, context current. `params` is a live
+        // struct with the driver's layout, version set, reserved fields
+        // zero (so `doNotWait` is 0: the call blocks until the picture is
+        // done). `outputBitstream` is a buffer of this session, alive and
+        // not locked (`&mut self`, and a lock borrows the buffer mutably).
+        self.session.check("nvEncLockBitstream", unsafe {
+            lock(self.session.encoder.as_ptr(), &mut *params)
+        })?;
+        let guard = LockedBitstream {
+            data: params.bitstreamBufferPtr.cast::<u8>(),
+            len: params.bitstreamSizeInBytes as usize,
+            timestamp: params.outputTimeStamp,
+            picture_type: PictureType::from_abi(params.pictureType),
+            average_qp: params.frameAvgQP,
+            buffer: self,
+        };
+        if guard.data.is_null() && guard.len != 0 {
+            // Dropping `guard` unlocks.
+            return Err(Error::Driver {
+                call: "nvEncLockBitstream",
+                status: Status(abi::NV_ENC_ERR_INVALID_PTR),
+                detail: String::new(),
+            });
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for BitstreamBuffer<'_> {
+    fn drop(&mut self) {
+        let Some(destroy) = self.session.driver.functions().nvEncDestroyBitstreamBuffer else {
+            return;
+        };
+        let _current = self.session.cuda.make_current();
+        // SAFETY: `self.buffer` came from `nvEncCreateBitstreamBuffer` on
+        // this session, which is still open, is not locked (a lock borrows
+        // the buffer, so this drop cannot run while one exists), and is
+        // destroyed only here.
+        unsafe {
+            destroy(self.session.encoder.as_ptr(), self.buffer.as_ptr());
+        }
+    }
+}
+
+/// A locked output buffer: the encoded picture's bytes and what the driver
+/// says about it. Unlocked on drop.
+pub(crate) struct LockedBitstream<'a, 's> {
+    buffer: &'a mut BitstreamBuffer<'s>,
+    data: *const u8,
+    len: usize,
+    /// The `inputTimeStamp` of the frame this picture was encoded from.
+    pub(crate) timestamp: u64,
+    pub(crate) picture_type: PictureType,
+    pub(crate) average_qp: u32,
+}
+
+impl LockedBitstream<'_, '_> {
+    /// The encoded bytes, readable until the lock is dropped.
+    pub(crate) fn data(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `data` is non-null (checked in `lock` when `len != 0`) and
+        // the driver guarantees `len` readable bytes there until
+        // `nvEncUnlockBitstream`, which runs only when `self` drops; the
+        // returned borrow cannot outlive `self`. Nothing writes the bytes
+        // meanwhile: the session cannot be called from another thread and
+        // the buffer cannot be resubmitted while it is mutably borrowed.
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for LockedBitstream<'_, '_> {
+    fn drop(&mut self) {
+        let session = self.buffer.session;
+        let Some(unlock) = session.driver.functions().nvEncUnlockBitstream else {
+            return;
+        };
+        let _current = session.cuda.make_current();
+        // SAFETY: the buffer was locked by the `nvEncLockBitstream` call
+        // that made this guard, on this session, which is still open; it is
+        // unlocked only here.
+        unsafe {
+            unlock(session.encoder.as_ptr(), self.buffer.buffer.as_ptr());
+        }
+    }
 }

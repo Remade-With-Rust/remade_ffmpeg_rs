@@ -17,6 +17,10 @@ if (-not (Test-Path $api)) { throw "header not found: $api (run dump.sh first, o
 $want = 'ffd219487aba9f2318989eb62657aae2f7ee984dfea6d245f81ae4f29d21c153'
 $got = (Get-FileHash -Algorithm SHA256 $api).Hash.ToLower()
 if ($got -ne $want) { throw "nvEncodeAPI.h sha256 is $got, want $want" }
+$cuda = Join-Path $Header 'include\ffnvcodec\dynlink_cuda.h'
+$wantCuda = 'd8cfab3f51c765ef93772d37fe50c2c71d39d88c9ff878daf1a15a82f650adf1'
+$gotCuda = (Get-FileHash -Algorithm SHA256 $cuda).Hash.ToLower()
+if ($gotCuda -ne $wantCuda) { throw "dynlink_cuda.h sha256 is $gotCuda, want $wantCuda" }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products '*' -property installationPath

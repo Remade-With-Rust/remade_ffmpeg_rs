@@ -1,0 +1,503 @@
+//! The encoder: frames in, packets out.
+//!
+//! [`Encoder`] owns a [`Session`] and a small pool of input surfaces and
+//! output buffers made from it. The pool's objects borrow the session, and
+//! the session lives in the same struct, so the borrow is one the compiler
+//! cannot express. This module holds the one `unsafe` step that states it
+//! (see [`Encoder::with_session`]) and the `Send` implementation that
+//! follows from owning the whole session. Everything else here is safe code
+//! over the guard types of `session`.
+//!
+//! # Copies
+//!
+//! A frame is copied once: from the caller's two planes into GPU memory,
+//! two driver calls, no staging buffer on the host. A packet is copied
+//! once: out of the driver's locked buffer into the `Vec` the caller
+//! receives.
+
+use std::collections::VecDeque;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use crate::config::{Config, Frame, Packet, PictureType};
+use crate::session::{BitstreamBuffer, InputSurface, MappedInput, Picture, Session};
+use crate::{CudaContext, Driver, Error};
+
+/// Input surfaces kept beyond what the driver can hold at once, so that a
+/// caller who collects packets a little late does not stall.
+const SPARE_SLOTS: usize = 3;
+
+/// The input side of a slot.
+enum Input<'s> {
+    /// Free to take the next frame.
+    Idle(InputSurface<'s>),
+    /// Holding a frame the driver has not finished with.
+    Mapped(MappedInput<'s>),
+    /// Lost to a driver failure; the slot is never used again.
+    Lost,
+}
+
+/// One input surface and the output buffer its frames are encoded into.
+struct Slot<'s> {
+    input: Input<'s>,
+    output: BitstreamBuffer<'s>,
+}
+
+/// A hardware H.264 encoder.
+///
+/// ```no_run
+/// use rusty_nvenc::{Config, Encoder, Frame};
+///
+/// # fn main() -> Result<(), rusty_nvenc::Error> {
+/// let (width, height) = (1280, 720);
+/// let mut encoder = Encoder::new(&Config::h264(width, height))?;
+/// let nv12 = vec![128u8; (width * height * 3 / 2) as usize];
+/// let mut stream = Vec::new();
+/// for i in 0..60 {
+///     let frame = Frame::from_nv12(&nv12, width, height, i)?;
+///     if let Some(packet) = encoder.encode(&frame)? {
+///         stream.extend_from_slice(&packet.data);
+///     }
+/// }
+/// encoder.finish()?;
+/// while let Some(packet) = encoder.receive_packet()? {
+///     stream.extend_from_slice(&packet.data);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The shape is the one `rff-codec`'s encoder trait has:
+/// [`send_frame`](Encoder::send_frame),
+/// [`receive_packet`](Encoder::receive_packet) and
+/// [`finish`](Encoder::finish) (its `flush`). [`encode`](Encoder::encode) is
+/// the two halves in one call.
+///
+/// # Threads
+///
+/// `Encoder` is `Send`: it may be built on one thread and used on another.
+/// It is not `Sync`, and its methods take `&mut self`: one call at a time.
+/// Dropping it releases the pool, then closes the session.
+pub struct Encoder {
+    /// Slots whose output the driver has announced, oldest first.
+    ready: VecDeque<usize>,
+    /// Slots submitted and still held by the driver, oldest first.
+    pending: VecDeque<usize>,
+    /// Slots free for the next frame.
+    free: Vec<usize>,
+    /// What the caller said about each frame the driver still holds: (frame
+    /// index, timestamp, duration). The driver is given the frame index as
+    /// its timestamp and hands it back with the encoded picture, which is
+    /// how a packet finds its frame again after B-frame reordering.
+    in_flight: Vec<(u32, u64, u64)>,
+    /// The pool. The `'static` is not real: every slot borrows `*session`.
+    /// Declared before `session` and emptied first in `drop`.
+    slots: Vec<Slot<'static>>,
+    /// The session, on the heap at a fixed address, owned by this struct
+    /// (`Box::into_raw` in `with_session`, `Box::from_raw` in `drop`).
+    session: NonNull<Session>,
+    width: u32,
+    height: u32,
+    gop_length: u32,
+    b_frames: u32,
+    input_pitch: u32,
+    frames_sent: u32,
+    packets_out: u32,
+    finished: bool,
+}
+
+// SAFETY: an `Encoder` is a `Session` (which is `Send`) plus objects that
+// borrow that session. Those objects are not `Send` on their own because a
+// `&Session` must not be used from two threads at once; here every one of
+// them lives inside this struct next to the session itself, none is ever
+// handed out, and all methods take `&mut self`. Moving the `Encoder`
+// therefore moves the session together with everything that can call into
+// it, which is exactly what `Session: Send` allows.
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    /// Loads the driver, creates a CUDA context on GPU `config.device`,
+    /// opens a session and starts the encoder.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Error`]: no driver or GPU ([`Error::NoDriver`],
+    /// [`Error::NoCuda`], [`Error::Unsupported`]), a configuration that is
+    /// invalid ([`Error::InvalidConfig`]) or that this GPU cannot encode
+    /// ([`Error::UnsupportedConfig`]), or a driver refusal
+    /// ([`Error::Driver`], [`Error::Cuda`]).
+    pub fn new(config: &Config) -> Result<Self, Error> {
+        config.validate()?;
+        let driver = Arc::new(Driver::load()?);
+        let cuda = Arc::new(CudaContext::create(config.device)?);
+        Self::with_session(Session::open(driver, cuda)?, config)
+    }
+
+    /// Starts the encoder on a session the caller opened, for example to
+    /// share one driver and one CUDA context between several encoders.
+    /// `config.device` is not used.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::new`], minus the loading errors.
+    pub fn with_session(mut session: Session, config: &Config) -> Result<Self, Error> {
+        config.validate()?;
+        let caps = session.capabilities(config.codec)?;
+        if !caps.supports_size(config.width, config.height) {
+            return Err(Error::UnsupportedConfig {
+                reason: "the frame size is outside what this GPU encodes for the codec",
+            });
+        }
+        if config.b_frames.is_some_and(|b| b > caps.max_b_frames()) {
+            return Err(Error::UnsupportedConfig {
+                reason: "more B-frames than this GPU supports for the codec",
+            });
+        }
+        session.initialize(config)?;
+        let init = *session.initialized()?;
+
+        // The driver can hold one frame per B-frame and per lookahead frame
+        // before it must emit; plus the frame being submitted, plus spares.
+        let slot_count = init.b_frames as usize + init.lookahead as usize + 1 + SPARE_SLOTS;
+
+        let session = NonNull::from(Box::leak(Box::new(session)));
+        let mut encoder = Self {
+            ready: VecDeque::with_capacity(slot_count),
+            pending: VecDeque::with_capacity(slot_count),
+            free: Vec::with_capacity(slot_count),
+            in_flight: Vec::with_capacity(slot_count),
+            slots: Vec::with_capacity(slot_count),
+            session,
+            width: init.width,
+            height: init.height,
+            gop_length: init.gop_length,
+            b_frames: init.b_frames,
+            input_pitch: 0,
+            frames_sent: 0,
+            packets_out: 0,
+            finished: false,
+        };
+        // From here on, `encoder` owns the session: if a slot fails to
+        // build, dropping `encoder` releases the slots made so far and then
+        // the session.
+        //
+        // SAFETY: `session` points at a `Session` in its own heap
+        // allocation, which nothing moves or frees before `Encoder::drop`
+        // does, and `drop` first drops every slot (and so every borrow made
+        // from this reference). The `'static` lifetime never leaves this
+        // struct: the slots are private, and no method returns anything
+        // that borrows from them for longer than `&self`. Only shared
+        // references to the session are made after this point.
+        let session: &'static Session = unsafe { session.as_ref() };
+        for index in 0..slot_count {
+            let surface = session.create_input_surface()?;
+            encoder.input_pitch = surface.pitch();
+            let input = Input::Idle(surface);
+            let output = session.create_bitstream_buffer()?;
+            encoder.slots.push(Slot { input, output });
+            encoder.free.push(index);
+        }
+        Ok(encoder)
+    }
+
+    /// Frame width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The distance between keyframes the encoder runs with: the
+    /// configuration's, or the preset's where the configuration left it open.
+    #[must_use]
+    pub fn gop_length(&self) -> u32 {
+        self.gop_length
+    }
+
+    /// The number of consecutive B-frames the encoder runs with.
+    #[must_use]
+    pub fn b_frames(&self) -> u32 {
+        self.b_frames
+    }
+
+    /// Bytes between rows of the GPU surfaces frames are uploaded to. The
+    /// driver chooses it; it is at least the width.
+    #[must_use]
+    pub fn input_pitch(&self) -> u32 {
+        self.input_pitch
+    }
+
+    /// How many frames [`send_frame`](Encoder::send_frame) can take before
+    /// [`receive_packet`](Encoder::receive_packet) must make room.
+    #[must_use]
+    pub fn free_slots(&self) -> usize {
+        self.free.len()
+    }
+
+    fn session(&self) -> &Session {
+        // SAFETY: the pointer is valid and the session unmoved from
+        // `with_session` until `drop` (see there); only shared references
+        // are ever made from it.
+        unsafe { self.session.as_ref() }
+    }
+
+    /// The stream's parameter sets (for H.264: SPS and PPS, in Annex B
+    /// form), as a container's codec configuration needs them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] or [`Error::Cuda`] if the driver call fails.
+    pub fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
+        self.session().parameter_sets()
+    }
+
+    /// Checks a frame against the encoder's size before anything is sent to
+    /// the GPU.
+    fn check_frame(&self, frame: &Frame<'_>) -> Result<(), Error> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        if frame.y_stride < width || frame.uv_stride < width {
+            return Err(Error::InvalidFrame {
+                reason: "a stride is smaller than the frame width",
+            });
+        }
+        let needed = |stride: usize, rows: usize| {
+            (rows - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(width))
+        };
+        match (
+            needed(frame.y_stride, height),
+            needed(frame.uv_stride, height / 2),
+        ) {
+            (Some(y), Some(uv)) if frame.y.len() >= y && frame.uv.len() >= uv => Ok(()),
+            _ => Err(Error::InvalidFrame {
+                reason: "a plane is shorter than its stride, width and height need",
+            }),
+        }
+    }
+
+    /// Hands one frame to the encoder. The frame's planes are uploaded
+    /// before this returns; nothing borrows them afterwards.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidFrame`]: a plane is too small for the encoder's
+    ///   frame size. Nothing was sent.
+    /// - [`Error::QueueFull`]: every surface is in use. Call
+    ///   [`receive_packet`](Encoder::receive_packet) and send the frame
+    ///   again.
+    /// - [`Error::InvalidCall`]: [`finish`](Encoder::finish) was already
+    ///   called.
+    /// - [`Error::Driver`] or [`Error::Cuda`]: the upload or the encode
+    ///   failed.
+    pub fn send_frame(&mut self, frame: &Frame<'_>) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder was finished; it takes no more frames",
+            });
+        }
+        self.check_frame(frame)?;
+        let Some(index) = self.free.pop() else {
+            return Err(Error::QueueFull);
+        };
+        let picture = Picture {
+            frame_index: self.frames_sent,
+            force_keyframe: frame.force_keyframe,
+        };
+        match self.submit(index, frame, &picture) {
+            Ok(output_ready) => {
+                self.in_flight
+                    .push((self.frames_sent, frame.pts, frame.duration));
+                self.frames_sent = self.frames_sent.wrapping_add(1);
+                self.pending.push_back(index);
+                if output_ready {
+                    self.ready.append(&mut self.pending);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(self.slots[index].input, Input::Idle(_)) {
+                    self.free.push(index);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Uploads, maps and submits one frame through slot `index`. On failure
+    /// the slot's surface is back to idle unless the driver lost it.
+    fn submit(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        picture: &Picture,
+    ) -> Result<bool, Error> {
+        let session = self.session;
+        let slot = &mut self.slots[index];
+        let Input::Idle(mut surface) = core::mem::replace(&mut slot.input, Input::Lost) else {
+            return Err(Error::InvalidCall {
+                reason: "an input surface on the free list was not idle",
+            });
+        };
+        if let Err(e) = surface.upload(frame) {
+            slot.input = Input::Idle(surface);
+            return Err(e);
+        }
+        let mapped = match surface.map() {
+            Ok(mapped) => mapped,
+            Err((e, surface)) => {
+                slot.input = Input::Idle(surface);
+                return Err(e);
+            }
+        };
+        // SAFETY: as in `Encoder::session`; spelled out here because `slot`
+        // holds a mutable borrow of `self.slots`.
+        let session: &Session = unsafe { session.as_ref() };
+        match session.encode_picture(&mapped, &slot.output, picture) {
+            Ok(output_ready) => {
+                slot.input = Input::Mapped(mapped);
+                Ok(output_ready)
+            }
+            Err(e) => {
+                // The driver refused the picture, so it holds nothing.
+                slot.input = mapped.unmap().map_or(Input::Lost, Input::Idle);
+                Err(e)
+            }
+        }
+    }
+
+    /// Takes the next encoded picture, if the driver has one ready. Blocks
+    /// only for as long as that picture still needs to finish encoding.
+    ///
+    /// Packets come in decode order. `Ok(None)` means nothing is ready yet:
+    /// send more frames, or call [`finish`](Encoder::finish) to drain.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] or [`Error::Cuda`] if reading the output fails.
+    pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
+        let Some(index) = self.ready.pop_front() else {
+            return Ok(None);
+        };
+        let slot = &mut self.slots[index];
+        let in_flight = &mut self.in_flight;
+        let packet = slot.output.lock().and_then(|locked| {
+            // The driver echoes the frame index it was given as a timestamp.
+            let position = in_flight
+                .iter()
+                .position(|&(index, _, _)| u64::from(index) == locked.timestamp);
+            let Some(position) = position else {
+                return Err(Error::Driver {
+                    call: "nvEncLockBitstream",
+                    // The picture belongs to no frame that was sent.
+                    status: crate::Status(crate::abi::NV_ENC_ERR_GENERIC),
+                    detail: String::from("the picture's timestamp matches no frame that was sent"),
+                });
+            };
+            let (frame_index, pts, duration) = in_flight.swap_remove(position);
+            Ok(Packet {
+                data: locked.data().to_vec(),
+                pts,
+                duration,
+                keyframe: locked.picture_type == PictureType::Idr,
+                picture_type: locked.picture_type,
+                frame_index,
+                average_qp: locked.average_qp,
+            })
+        });
+        // The picture is out (or lost): either way the driver is done with
+        // this slot's input.
+        slot.input = match core::mem::replace(&mut slot.input, Input::Lost) {
+            Input::Mapped(mapped) => mapped.unmap().map_or(Input::Lost, Input::Idle),
+            other => other,
+        };
+        if matches!(slot.input, Input::Idle(_)) {
+            self.free.push(index);
+        }
+        let packet = packet?;
+        self.packets_out = self.packets_out.wrapping_add(1);
+        Ok(Some(packet))
+    }
+
+    /// Sends one frame and takes one packet if one is ready:
+    /// [`send_frame`](Encoder::send_frame) then
+    /// [`receive_packet`](Encoder::receive_packet).
+    ///
+    /// Without B-frames or lookahead this returns the packet of the frame
+    /// just sent. With them, the first calls return `None` and later calls
+    /// return earlier frames' packets.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the two calls it makes.
+    pub fn encode(&mut self, frame: &Frame<'_>) -> Result<Option<Packet>, Error> {
+        self.send_frame(frame)?;
+        self.receive_packet()
+    }
+
+    /// Ends the stream. Afterwards, call
+    /// [`receive_packet`](Encoder::receive_packet) until it returns `None`
+    /// to collect the frames the driver was still holding. Calling `finish`
+    /// again does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] or [`Error::Cuda`] if the driver refuses the
+    /// end-of-stream notice.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if self.finished {
+            return Ok(());
+        }
+        // With nothing sent there is nothing to flush.
+        if self.frames_sent != 0 {
+            self.session().end_of_stream()?;
+        }
+        self.finished = true;
+        self.ready.append(&mut self.pending);
+        Ok(())
+    }
+
+    /// Frames taken by [`send_frame`](Encoder::send_frame) so far.
+    #[must_use]
+    pub fn frames_sent(&self) -> u32 {
+        self.frames_sent
+    }
+
+    /// Packets handed out by [`receive_packet`](Encoder::receive_packet) so
+    /// far.
+    #[must_use]
+    pub fn packets_received(&self) -> u32 {
+        self.packets_out
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // Order matters: mappings, registrations and buffers first (each
+        // calls into the session), then the session itself.
+        self.slots.clear();
+        // SAFETY: the pointer came from `Box::leak` in `with_session` and
+        // is turned back into a `Box` only here; every borrow of the
+        // session was held by a slot, and the slots are gone.
+        drop(unsafe { Box::from_raw(self.session.as_ptr()) });
+    }
+}
+
+impl core::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Encoder")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("gop_length", &self.gop_length)
+            .field("b_frames", &self.b_frames)
+            .field("frames_sent", &self.frames_sent)
+            .field("packets_received", &self.packets_out)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}

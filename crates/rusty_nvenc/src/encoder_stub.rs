@@ -1,0 +1,128 @@
+//! [`Encoder`] on a target where NVENC cannot run.
+//!
+//! The type and its methods exist so that code using the encoder compiles
+//! everywhere; [`Encoder::new`] always fails with [`Error::Unsupported`], so
+//! no value of the type can exist and the other methods cannot be reached.
+
+use core::convert::Infallible;
+
+use crate::config::{Config, Frame, Packet};
+use crate::{Driver, Error};
+
+/// A hardware H.264 encoder. Not available on this target:
+/// [`Encoder::new`] returns [`Error::Unsupported`].
+#[derive(Debug)]
+pub struct Encoder {
+    never: Infallible,
+}
+
+impl Encoder {
+    /// Always fails on this target.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] for a configuration that is wrong anywhere,
+    /// otherwise [`Error::Unsupported`].
+    pub fn new(config: &Config) -> Result<Self, Error> {
+        config.validate()?;
+        Err(match Driver::load() {
+            Err(e) => e,
+            Ok(_) => Error::Unsupported {
+                reason: "encoding is only built for Linux x86-64 so far",
+            },
+        })
+    }
+
+    /// Frame width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// Frame height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// The distance between keyframes the encoder runs with.
+    #[must_use]
+    pub fn gop_length(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// The number of consecutive B-frames the encoder runs with.
+    #[must_use]
+    pub fn b_frames(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// Bytes between rows of the GPU surfaces frames are uploaded to.
+    #[must_use]
+    pub fn input_pitch(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// How many frames can be sent before packets must be received.
+    #[must_use]
+    pub fn free_slots(&self) -> usize {
+        match self.never {}
+    }
+
+    /// The stream's parameter sets.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
+        match self.never {}
+    }
+
+    /// Hands one frame to the encoder.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn send_frame(&mut self, _frame: &Frame<'_>) -> Result<(), Error> {
+        match self.never {}
+    }
+
+    /// Takes the next encoded picture.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
+    /// Sends one frame and takes one packet if one is ready.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn encode(&mut self, _frame: &Frame<'_>) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
+    /// Ends the stream.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        match self.never {}
+    }
+
+    /// Frames sent so far.
+    #[must_use]
+    pub fn frames_sent(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// Packets received so far.
+    #[must_use]
+    pub fn packets_received(&self) -> u32 {
+        match self.never {}
+    }
+}

@@ -131,6 +131,9 @@ pub enum Error {
         call: &'static str,
         /// What it returned.
         status: Status,
+        /// The driver's own description of the failure
+        /// (`nvEncGetLastErrorString`), or empty if it gave none.
+        detail: String,
     },
     /// The CUDA driver library could not be opened.
     NoCuda {
@@ -146,6 +149,30 @@ pub enum Error {
         /// The `CUresult` it returned.
         code: i32,
     },
+    /// The configuration is wrong in itself: no GPU would take it.
+    InvalidConfig {
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// The configuration is valid but this GPU's encoder cannot do it.
+    UnsupportedConfig {
+        /// What is not supported.
+        reason: &'static str,
+    },
+    /// A frame does not fit the encoder it was given to. Nothing was sent
+    /// to the GPU.
+    InvalidFrame {
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// A call that is not allowed in the encoder's current state.
+    InvalidCall {
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// Every input surface is in use: collect packets before sending
+    /// another frame.
+    QueueFull,
 }
 
 impl fmt::Display for Error {
@@ -169,11 +196,30 @@ impl fmt::Display for Error {
             Self::IncompleteFunctionTable { function } => {
                 write!(f, "the NVENC driver did not provide {function}")
             }
-            Self::Driver { call, status } => write!(f, "{call} failed: {status}"),
+            Self::Driver {
+                call,
+                status,
+                detail,
+            } => {
+                write!(f, "{call} failed: {status}")?;
+                if !detail.is_empty() {
+                    write!(f, ": {detail}")?;
+                }
+                Ok(())
+            }
             Self::NoCuda { library, detail } => {
                 write!(f, "no CUDA driver: cannot open {library}: {detail}")
             }
             Self::Cuda { call, code } => write!(f, "{call} failed: CUresult {code}"),
+            Self::InvalidConfig { reason } => write!(f, "invalid encoder configuration: {reason}"),
+            Self::UnsupportedConfig { reason } => {
+                write!(f, "this GPU cannot encode that configuration: {reason}")
+            }
+            Self::InvalidFrame { reason } => write!(f, "invalid frame: {reason}"),
+            Self::InvalidCall { reason } => write!(f, "invalid call: {reason}"),
+            Self::QueueFull => f.write_str(
+                "every input surface is in use: receive packets before sending another frame",
+            ),
         }
     }
 }
@@ -274,6 +320,25 @@ mod tests {
             Status(abi::NV_ENC_ERR_GENERIC).to_string(),
             "NV_ENC_ERR_GENERIC (20)"
         );
+    }
+
+    #[test]
+    fn driver_errors_carry_the_drivers_own_words() {
+        let mut e = Error::Driver {
+            call: "nvEncInitializeEncoder",
+            status: Status(abi::NV_ENC_ERR_INVALID_PARAM),
+            detail: String::new(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "nvEncInitializeEncoder failed: NV_ENC_ERR_INVALID_PARAM (8)"
+        );
+        if let Error::Driver { detail, .. } = &mut e {
+            *detail = String::from("Gop Length should be greater than number of B frames + 1");
+        }
+        assert!(e
+            .to_string()
+            .ends_with("(8): Gop Length should be greater than number of B frames + 1"));
     }
 
     #[test]

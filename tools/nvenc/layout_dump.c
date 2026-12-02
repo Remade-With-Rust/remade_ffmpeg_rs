@@ -31,6 +31,9 @@
 #include <string.h>
 
 #include <ffnvcodec/nvEncodeAPI.h>
+/* The CUDA driver API subset from the same pinned checkout: the one CUDA
+ * struct rusty_nvenc passes to libcuda (the 2D copy descriptor). */
+#include <ffnvcodec/dynlink_cuda.h>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -161,6 +164,10 @@ static void constants(void)
     K(MAX_NUM_CLOCK_TS);
     K(NV_MAX_TILE_COLS_AV1);
     K(NV_MAX_TILE_ROWS_AV1);
+    K(CUDA_SUCCESS);
+    K(CU_MEMORYTYPE_HOST);
+    K(CU_MEMORYTYPE_DEVICE);
+    K(CU_MEMORYTYPE_ARRAY);
 
     V(NV_ENC_CAPS_PARAM_VER);
     V(NV_ENC_CREATE_INPUT_BUFFER_VER);
@@ -882,6 +889,28 @@ static void structs(void)
     F(NV_ENCODE_API_FUNCTION_LIST, nvEncRestoreEncoderState);
     F(NV_ENCODE_API_FUNCTION_LIST, nvEncLookaheadPicture);
     F(NV_ENCODE_API_FUNCTION_LIST, reserved2);
+    END();
+
+    /* dynlink_cuda.h: the width of a device pointer, then the 2D copy
+     * descriptor. */
+    printf("k!(CUDEVICEPTR_SIZE, %lu);\n", (unsigned long)sizeof(CUdeviceptr));
+    S(CUDA_MEMCPY2D);
+    F(CUDA_MEMCPY2D, srcXInBytes);
+    F(CUDA_MEMCPY2D, srcY);
+    F(CUDA_MEMCPY2D, srcMemoryType);
+    F(CUDA_MEMCPY2D, srcHost);
+    F(CUDA_MEMCPY2D, srcDevice);
+    F(CUDA_MEMCPY2D, srcArray);
+    F(CUDA_MEMCPY2D, srcPitch);
+    F(CUDA_MEMCPY2D, dstXInBytes);
+    F(CUDA_MEMCPY2D, dstY);
+    F(CUDA_MEMCPY2D, dstMemoryType);
+    F(CUDA_MEMCPY2D, dstHost);
+    F(CUDA_MEMCPY2D, dstDevice);
+    F(CUDA_MEMCPY2D, dstArray);
+    F(CUDA_MEMCPY2D, dstPitch);
+    F(CUDA_MEMCPY2D, WidthInBytes);
+    F(CUDA_MEMCPY2D, Height);
     END();
 
     /* In the header, not yet defined in Rust: not needed by the first

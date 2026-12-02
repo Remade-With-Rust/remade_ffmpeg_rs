@@ -1,6 +1,6 @@
 # NVENC ABI census (brick B0 of `nvenc-enc.md`)
 
-Status: done, 2026-12-02. This is the list of everything `crates/rusty_nvenc/src/abi/`
+Status: done, 2026-12-02; one CUDA struct added for brick B3 the same day. This is the list of everything `crates/rusty_nvenc/src/abi/`
 defines by hand, with the numbers the C compiler reports for each.
 
 The tables in sections 3 and 4 are the output of `tools/nvenc/census.py`, which reads the two
@@ -95,9 +95,17 @@ missing from the Rust definition changes the size, which is asserted).
 | `NV_ENC_SEQUENCE_PARAM_PAYLOAD` | struct | 1544 | 8 | 8 | 0 | 0 | `0x7101000c` (rev 1) |
 | `NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS` | struct | 1552 | 8 | 7 | 0 | 0 | `0x7101000c` (rev 1) |
 | `NV_ENCODE_API_FUNCTION_LIST` | struct | 2552 | 8 | 46 | 0 | 0 | `0x7102000c` (rev 2) |
+| `CUDA_MEMCPY2D` | struct | 128 | 8 | 16 | 0 | 8 | none |
 
-Totals: **36** types (33 structs, 3 unions), 427 fields, 143 bitfields, 17 struct version
-constants.
+Totals: **37** types (34 structs, 3 unions), 443 fields, 143 bitfields, 17 struct version
+constants. 36 of the types are NVENC's; the last row is CUDA's.
+
+`CUDA_MEMCPY2D` is not in `nvEncodeAPI.h`. It is the one struct `rusty_nvenc` passes to the
+CUDA driver library (`cuMemcpy2D`, the frame upload of brick B3), and it comes from
+`dynlink_cuda.h` of the same pinned `nv-codec-headers` checkout (SHA-256
+`d8cfab3f51c765ef93772d37fe50c2c71d39d88c9ff878daf1a15a82f650adf1`, checked by both dump
+scripts). The dump also records the width of `CUdeviceptr` (8 bytes) and the three
+`CU_MEMORYTYPE_*` values. Every other CUDA call passes scalars and pointers to scalars.
 
 What each group is for:
 
@@ -110,6 +118,7 @@ What each group is for:
   `NV_ENC_CONFIG_H264_VUI_PARAMETERS` (shared with HEVC), `NV_ENC_FILM_GRAIN_PARAMS_AV1`.
 - **Initialize and reconfigure:** `NV_ENC_INITIALIZE_PARAMS`, `NV_ENC_RECONFIGURE_PARAMS`,
   `NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE` (embedded by value).
+- **Frame upload (CUDA):** `CUDA_MEMCPY2D`.
 - **Buffers and resources:** `NV_ENC_CREATE_BITSTREAM_BUFFER`, `NV_ENC_REGISTER_RESOURCE`,
   `NV_ENC_MAP_INPUT_RESOURCE`, and the system-memory input path `NV_ENC_CREATE_INPUT_BUFFER`,
   `NV_ENC_LOCK_INPUT_BUFFER`.
@@ -122,7 +131,9 @@ What each group is for:
 
 ## 4. Structs left for later bricks
 
-In the header, not needed by the first release, and not defined in Rust yet. The function
+In the header, not needed by the first release, and not defined in Rust yet. Bricks B3 to B5
+(device memory, capabilities, first H.264 frames) needed none of them: every struct those
+bricks pass to the encode driver was already in section 3. The function
 table and two parameter structs refer to some of them through pointers; those pointers are
 untyped (`*mut c_void`) until the struct is defined. Their sizes are recorded so the census
 covers the whole header.

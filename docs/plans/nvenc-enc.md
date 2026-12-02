@@ -1,8 +1,9 @@
 # NVENC encoder in pure Rust (`rusty_nvenc`)
 
-Status: B0 to B2 built, 2026-12-02 (`crates/rusty_nvenc`: ABI and driver loader, Linux).
-B3 onward is not started. Section 10 lists what B0 to B2 found that differs from this plan
-as first written; the census is `nvenc-abi-census.md`.
+Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
+memory, capability queries, H.264 at constant QP; Linux). B6 onward is not started. Section
+10 lists what B0 to B2 found that differs from this plan as first written, section 11 what
+B3 to B5 found; the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -80,13 +81,17 @@ crates/rusty_nvenc/            standalone, publishable
   src/loader.rs                load the driver library, fetch the function table     (unsafe)
   src/device/d3d11.rs          Windows device + texture upload                       (unsafe)
   src/device/cuda.rs           CUDA context + device memory, loaded at run time      (unsafe)
-  src/session.rs               open, query capabilities, configure, encode, drain    (unsafe inside, safe API)
-  src/lib.rs                   safe public API: Encoder, Config, Caps, Packet
+  src/session.rs               open, query capabilities, configure; surfaces,        (unsafe inside, safe API)
+                               mappings, output buffers and locks as guard types
+  src/encoder.rs               Encoder: frames in, packets out                       (one self-borrow, Send)
+  src/caps.rs, src/config.rs   Codec, Preset, CodecCapabilities, Config, Frame,      (unsafe-free data)
+                               Packet
+  src/lib.rs                   the public API
 crates/rff-codec-nvenc/        implements rff-codec's `Encoder` trait (send_frame / receive_packet)
 ```
 
 - `rusty_nvenc` is `deny(unsafe_code)` at the crate root, with `allow` only on `loader`,
-  `device` and `session`.
+  `device`, `session` and `encoder`.
 - `rff-cli` gets a `nvenc` feature. Off by default until section 7's ship gates pass.
 - Licence note: NVIDIA's `nvEncodeAPI.h` is MIT-licensed, so writing Rust definitions from it
   is allowed. Record this in `NOTICE.md`, and confirm the licence text of the SDK version we
@@ -154,7 +159,8 @@ Run after every brick from B5 on, for each codec:
    identical settings and compare. If the hardware is deterministic, the two bitstreams
    should be byte-identical, which would prove our configuration matches FFmpeg's field for
    field. Whether NVENC is deterministic across runs is the first thing to measure; if it
-   is not, fall back to comparing size and PSNR within the run-to-run spread.
+   is not, fall back to comparing size and PSNR within the run-to-run spread. (Measured in
+   B5: it is deterministic, and the streams are byte-identical. See section 11.)
 
 ### 5.3 The safe API is safe
 

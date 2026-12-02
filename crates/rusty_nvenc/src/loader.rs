@@ -136,8 +136,9 @@ impl Library {
 /// opens the driver's user-mode library, checks that the driver is new enough
 /// and fetches the table of functions every later call goes through.
 ///
-/// `Driver` is neither `Send` nor `Sync` yet; the threading contract is
-/// settled together with sessions.
+/// `Driver` is `Send` and `Sync`: it is the library handle and a table of
+/// function pointers that never changes after loading. One `Driver` can serve
+/// sessions on several threads; what must not be shared is a session.
 pub struct Driver {
     library_name: String,
     max_supported: ApiVersion,
@@ -146,6 +147,19 @@ pub struct Driver {
     /// points into it.
     _library: Library,
 }
+
+// SAFETY: a `Driver` is strings, a version, a boxed function table and the
+// library handle. The table is filled in once by `NvEncodeAPICreateInstance`
+// and only read afterwards; its raw-pointer fields are reserved words the
+// driver set and nobody dereferences. Nothing in it belongs to the loading
+// thread: the driver's entry points may be called from any thread, and
+// `dlclose` (on drop) is thread-safe.
+unsafe impl Send for Driver {}
+// SAFETY: every `&self` method only reads the fields above. Calling the
+// driver through the shared table from several threads at once is the
+// driver's documented use: sessions are independent, and the per-session
+// rule (one call at a time) is enforced by `Session` not being `Sync`.
+unsafe impl Sync for Driver {}
 
 impl Driver {
     /// The driver library's name on Linux.
@@ -241,6 +255,7 @@ impl Driver {
             return Err(Error::Driver {
                 call: "NvEncodeAPIGetMaxSupportedVersion",
                 status,
+                detail: String::new(),
             });
         }
         let max_supported = ApiVersion::from_driver(raw_version);
@@ -258,6 +273,7 @@ impl Driver {
             return Err(Error::Driver {
                 call: "NvEncodeAPICreateInstance",
                 status,
+                detail: String::new(),
             });
         }
         check_function_table(&functions)?;

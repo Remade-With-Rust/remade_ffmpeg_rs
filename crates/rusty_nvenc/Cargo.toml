@@ -9,21 +9,33 @@ license = "Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>"]
-description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder: hand-written ABI (API 12.1) proven against the C header's layout, and a run-time driver loader. No bindgen, no -sys crate, no C toolchain in the build."
+description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder: hand-written ABI (API 12.1) proven against the C header's layout, a run-time driver loader, capability queries and H.264 encoding on Linux. No bindgen, no -sys crate, no C toolchain in the build."
 readme = "README.md"
 keywords = ["nvenc", "nvidia", "encoder", "h264", "hevc"]
 categories = ["multimedia::video", "multimedia::encoding", "external-ffi-bindings"]
 include = ["/LICENSE", "/NOTICE.md", "/README.md", "/src/"]
-# Not published yet: bricks B0 to B2 of docs/plans/nvenc-enc.md only (ABI and
-# loader). It cannot encode a frame.
+# Not published yet: bricks B0 to B5 of docs/plans/nvenc-enc.md (ABI, loader,
+# device, capabilities, first H.264 frames on Linux).
 publish = false
 
-# No dependencies. The driver library is opened at run time with hand-written
-# dlopen/dlsym declarations (src/loader.rs); there is no build script.
+# No dependencies. The driver libraries are opened at run time with
+# hand-written dlopen/dlsym declarations (src/loader.rs); there is no build
+# script.
 [dependencies]
+
+[features]
+# Test-only: lets a `Config` carry one deliberate mistake (a wrong struct
+# version, a wrong pitch) so the negative controls can check that it ends in
+# a typed error or a failed quality gate. Nothing but the hardware tests
+# turns it on.
+fault-injection = []
 
 [dev-dependencies]
 # Example roots only (project convention, see CLAUDE.md): every binary that
 # will carry an encoder declares rusty_alloc as its global allocator. The
 # library itself never does.
 rusty_alloc-api.workspace = true
+# The hardware gate decodes what the GPU encoded with our own H.264 decoder.
+# `default-features = false`: rusty_h264's default installs a global
+# allocator from a library, which would collide with the example's own.
+rusty_h264 = { version = "0.17.4", default-features = false, features = ["std"] }
