@@ -27,6 +27,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use crate::abi::{self, CUdeviceptr, Zeroed, CUDA_MEMCPY2D};
+use crate::config::Sample;
 use crate::loader::{Library, OpenError};
 use crate::probe::{time, Stage};
 use crate::Error;
@@ -423,21 +424,29 @@ impl DeviceBuffer<'_> {
 
     /// Copies `rows` rows of `width_bytes` bytes from host memory into the
     /// buffer, starting at buffer row `dst_row`. Source rows are `src_pitch`
-    /// bytes apart. One driver call; no intermediate host copy.
+    /// bytes apart (not samples: a 16-bit row of `w` samples is `2 * w`
+    /// bytes). One driver call; no intermediate host copy.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidFrame`] if the source slice is too short for the rows
     /// asked for or the rows do not fit the buffer; [`Error::Cuda`] if the
     /// copy fails.
-    pub(crate) fn copy_rows_from_host(
+    pub(crate) fn copy_rows_from_host<T: Sample>(
         &mut self,
-        src: &[u8],
+        src: &[T],
         src_pitch: usize,
         dst_row: usize,
         width_bytes: usize,
         rows: usize,
     ) -> Result<(), Error> {
+        // SAFETY: a `Sample` is `u8` or `u16` (the trait is sealed): plain
+        // integers with no padding and no invalid bit patterns, so their
+        // memory read as bytes is `size_of_val(src)` initialised bytes. The
+        // view borrows `src` and lives no longer than this call.
+        let src: &[u8] = unsafe {
+            core::slice::from_raw_parts(src.as_ptr().cast(), core::mem::size_of_val(src))
+        };
         let fits = width_bytes <= self.width_bytes
             && dst_row
                 .checked_add(rows)

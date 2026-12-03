@@ -6,10 +6,10 @@
 
 use core::convert::Infallible;
 
-use crate::config::{Config, Frame, Packet};
+use crate::config::{Config, Frame, Packet, PixelFormat, Sample};
 use crate::{Driver, Error};
 
-/// A hardware H.264 encoder. Not available on this target:
+/// A hardware H.264 or HEVC encoder. Not available on this target:
 /// [`Encoder::new`] returns [`Error::Unsupported`].
 #[derive(Debug)]
 pub struct Encoder {
@@ -69,6 +69,12 @@ impl Encoder {
         match self.never {}
     }
 
+    /// The layout of the frames the encoder takes.
+    #[must_use]
+    pub fn pixel_format(&self) -> PixelFormat {
+        match self.never {}
+    }
+
     /// The number of pictures kept back while the GPU works on them.
     #[must_use]
     pub fn output_delay(&self) -> usize {
@@ -89,7 +95,7 @@ impl Encoder {
     /// # Errors
     ///
     /// None on this target: the method cannot be reached.
-    pub fn send_frame(&mut self, _frame: &Frame<'_>) -> Result<(), Error> {
+    pub fn send_frame<S: Sample>(&mut self, _frame: &Frame<'_, S>) -> Result<(), Error> {
         match self.never {}
     }
 
@@ -107,7 +113,7 @@ impl Encoder {
     /// # Errors
     ///
     /// None on this target: the method cannot be reached.
-    pub fn encode(&mut self, _frame: &Frame<'_>) -> Result<Option<Packet>, Error> {
+    pub fn encode<S: Sample>(&mut self, _frame: &Frame<'_, S>) -> Result<Option<Packet>, Error> {
         match self.never {}
     }
 

@@ -74,7 +74,7 @@ use crate::abi::{
     NV_ENC_PRESET_CONFIG, NV_ENC_REGISTER_RESOURCE, NV_ENC_SEQUENCE_PARAM_PAYLOAD,
 };
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
-use crate::config::{Config, Frame, PictureType};
+use crate::config::{Config, Frame, PictureType, PixelFormat, Sample};
 use crate::device::cuda::DeviceBuffer;
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
@@ -213,6 +213,8 @@ pub(crate) struct Initialized {
     pub(crate) b_frames: u32,
     /// Frames the encoder may hold for lookahead.
     pub(crate) lookahead: u32,
+    /// The layout of the input frames.
+    pub(crate) pixel_format: PixelFormat,
     #[cfg(feature = "fault-injection")]
     fault: Option<crate::config::Fault>,
 }
@@ -531,14 +533,27 @@ impl Session {
         })?;
 
         let mut encode_config = Box::new(preset_config.presetCfg);
-        // SAFETY: the union was fully initialised (`ZERO` writes a member
-        // that spans it) before the driver wrote the H.264 member for the
-        // H.264 codec GUID (`validate` admits no other codec). Every field
-        // of `NV_ENC_CONFIG_H264` is an integer, a transparent `u32` or a
-        // raw pointer, so any bytes are a valid value.
-        let mut h264 = unsafe { encode_config.encodeCodecConfig.h264Config };
-        config.apply(&mut encode_config, &mut h264);
-        encode_config.encodeCodecConfig.h264Config = h264;
+        match config.codec {
+            Codec::Hevc => {
+                // SAFETY: the union was fully initialised (`ZERO` writes a
+                // member that spans it) before the driver wrote the HEVC
+                // member for the HEVC codec GUID. Every field of
+                // `NV_ENC_CONFIG_HEVC` is an integer, a transparent `u32` or
+                // a raw pointer, so any bytes are a valid value.
+                let mut hevc = unsafe { encode_config.encodeCodecConfig.hevcConfig };
+                config.apply_hevc(&mut encode_config, &mut hevc);
+                encode_config.encodeCodecConfig.hevcConfig = hevc;
+            }
+            _ => {
+                // SAFETY: as above, for the H.264 member and the H.264 codec
+                // GUID (`validate` admits no codec but these two). Every
+                // field of `NV_ENC_CONFIG_H264` is an integer, a transparent
+                // `u32` or a raw pointer, so any bytes are a valid value.
+                let mut h264 = unsafe { encode_config.encodeCodecConfig.h264Config };
+                config.apply(&mut encode_config, &mut h264);
+                encode_config.encodeCodecConfig.h264Config = h264;
+            }
+        }
 
         let mut params = Box::new(NV_ENC_INITIALIZE_PARAMS::ZERO);
         params.version = abi::NV_ENC_INITIALIZE_PARAMS_VER;
@@ -584,13 +599,15 @@ impl Session {
             gop_length: encode_config.gopLength,
             b_frames: interval.saturating_sub(1),
             lookahead,
+            pixel_format: config.pixel_format,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
         });
         Ok(())
     }
 
-    /// The stream's parameter sets (SPS and PPS for H.264), in Annex B form.
+    /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
+    /// for HEVC), in Annex B form.
     pub(crate) fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
         self.initialized()?;
         let get = entry!(self, nvEncGetSequenceParams)?;
@@ -613,14 +630,17 @@ impl Session {
         Ok(buffer)
     }
 
-    /// Allocates CUDA memory for one NV12 picture of the session's size and
-    /// registers it as an encoder input.
+    /// Allocates CUDA memory for one NV12 or P010 picture of the session's
+    /// size and registers it as an encoder input.
     pub(crate) fn create_input_surface(&self) -> Result<InputSurface<'_>, Error> {
         let init = *self.initialized()?;
         let register = entry!(self, nvEncRegisterResource)?;
         let (width, height) = (init.width as usize, init.height as usize);
-        // NV12: `height` luma rows, then `height / 2` rows of chroma pairs.
-        let buffer = self.cuda.alloc_pitched(width, height + height / 2)?;
+        // A row is `width` samples of one or two bytes.
+        let row_bytes = width * init.pixel_format.bytes_per_sample();
+        // NV12 and P010: `height` luma rows, then `height / 2` rows of
+        // chroma pairs.
+        let buffer = self.cuda.alloc_pitched(row_bytes, height + height / 2)?;
         let pitch = u32::try_from(buffer.pitch()).map_err(|_| Error::Cuda {
             call: "cuMemAllocPitch_v2",
             // CUDA_ERROR_UNKNOWN: no real pitch is this large.
@@ -635,7 +655,7 @@ impl Session {
         params.pitch = pitch;
         // A `CUdeviceptr` travels in the pointer-typed field by value.
         params.resourceToRegister = buffer.device_ptr() as *mut c_void;
-        params.bufferFormat = abi::NV_ENC_BUFFER_FORMAT_NV12;
+        params.bufferFormat = init.pixel_format.to_abi();
         params.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
 
         #[cfg(feature = "fault-injection")]
@@ -652,9 +672,11 @@ impl Session {
         // `params` is a live struct with the driver's layout, version set,
         // reserved fields zero. `resourceToRegister` is device memory of the
         // session's own CUDA context holding `height * 3 / 2` rows of
-        // `pitch` bytes, which is what an NV12 picture of this size and
-        // pitch occupies; `buffer` keeps it allocated for as long as the
-        // registration exists (it moves into the surface below).
+        // `pitch` bytes, which is what an NV12 (or P010, at two bytes a
+        // sample) picture of this size and pitch occupies, the pitch at
+        // least one row of samples; `buffer` keeps it allocated for as
+        // long as the registration exists (it moves into the surface
+        // below).
         self.check("nvEncRegisterResource", unsafe {
             register(self.encoder.as_ptr(), &mut params)
         })?;
@@ -670,6 +692,7 @@ impl Session {
             width: init.width,
             height: init.height,
             pitch,
+            pixel_format: init.pixel_format,
         })
     }
 
@@ -833,8 +856,8 @@ pub(crate) struct Picture {
     pub(crate) force_keyframe: bool,
 }
 
-/// CUDA memory for one NV12 picture, registered with a session as an encoder
-/// input. Unregistered, then freed, on drop.
+/// CUDA memory for one NV12 or P010 picture, registered with a session as an
+/// encoder input. Unregistered, then freed, on drop.
 pub(crate) struct InputSurface<'s> {
     session: &'s Session,
     registered: NonNull<c_void>,
@@ -844,6 +867,7 @@ pub(crate) struct InputSurface<'s> {
     width: u32,
     height: u32,
     pitch: u32,
+    pixel_format: PixelFormat,
 }
 
 impl<'s> InputSurface<'s> {
@@ -854,12 +878,32 @@ impl<'s> InputSurface<'s> {
 
     /// Copies a frame's two planes into the device memory: two driver
     /// calls, each straight from the caller's slice.
-    pub(crate) fn upload(&mut self, frame: &Frame<'_>) -> Result<(), Error> {
+    pub(crate) fn upload<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
+        if S::FORMAT != self.pixel_format {
+            return Err(Error::InvalidFrame {
+                reason: "the frame's sample type is not the encoder's pixel format",
+            });
+        }
         let (width, height) = (self.width as usize, self.height as usize);
+        // The copies count bytes: rows and strides of two-byte samples are
+        // twice as many bytes as samples.
+        let bytes = self.pixel_format.bytes_per_sample();
+        let (y_pitch, uv_pitch) = match (
+            frame.y_stride.checked_mul(bytes),
+            frame.uv_stride.checked_mul(bytes),
+        ) {
+            (Some(y), Some(uv)) => (y, uv),
+            _ => {
+                return Err(Error::InvalidFrame {
+                    reason: "a stride is too large",
+                })
+            }
+        };
+        let row = width * bytes;
         self.buffer
-            .copy_rows_from_host(frame.y, frame.y_stride, 0, width, height)?;
+            .copy_rows_from_host(frame.y, y_pitch, 0, row, height)?;
         self.buffer
-            .copy_rows_from_host(frame.uv, frame.uv_stride, height, width, height / 2)
+            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2)
     }
 
     /// Maps the surface for encoding. The mapping owns the surface until it
