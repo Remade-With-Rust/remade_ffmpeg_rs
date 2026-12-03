@@ -581,8 +581,31 @@ impl Session {
         params.encodeHeight = config.height;
         params.darWidth = config.width;
         params.darHeight = config.height;
-        params.maxEncodeWidth = config.width;
-        params.maxEncodeHeight = config.height;
+        // H.264 output buffers are sized from the maximum encode size, at
+        // about one raw frame, and a picture can code larger than that. For
+        // H.264 the maximum is twice each side (within what the GPU takes),
+        // which leaves room for such pictures and changes no byte of the
+        // stream. HEVC and AV1 keep the encode size: the maximum enters
+        // their encoding (AV1 writes it into the sequence header); HEVC's
+        // output already holds pictures over one raw frame, and AV1 reports
+        // a picture too large for its buffer as an error.
+        let (mut max_width, mut max_height) = (config.width, config.height);
+        if config.codec == Codec::H264 {
+            if let Ok(caps) = self.capabilities(config.codec) {
+                max_width = config
+                    .width
+                    .saturating_mul(2)
+                    .min(caps.max_width())
+                    .max(config.width);
+                max_height = config
+                    .height
+                    .saturating_mul(2)
+                    .min(caps.max_height())
+                    .max(config.height);
+            }
+        }
+        params.maxEncodeWidth = max_width;
+        params.maxEncodeHeight = max_height;
         params.frameRateNum = config.frame_rate.0;
         params.frameRateDen = config.frame_rate.1;
         // The driver decides picture types and reorders for B-frames.
