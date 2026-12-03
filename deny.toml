@@ -72,6 +72,13 @@ yanked = "deny"
 #     opt-in experimental HTTPS input only, ephemeral keys, no long-term secret
 #     handled; never in the default build or the published binaries' default
 #     features. TRACK with the provider replacement.
+#   * RUSTSEC-2026-0620 -- curve25519-dalek 4.1.3 (via ed25519-dalek /
+#     x25519-dalek from rustls-rustcrypto): wrong results from the AVX-512
+#     backend on attacker-chosen points. On 4.0.0-4.1.3 that backend is only
+#     compiled on a NIGHTLY toolchain; this repo pins stable
+#     (rust-toolchain.toml), so the affected code is not in our builds. The
+#     serial and AVX2 backends we do compile are unaffected. Revisit if we
+#     ever build on nightly, or clear it with the provider replacement.
 # Accepted ONLY for the experimental HTTPS feature. TRACK: update/replace
 # `rustls-rustcrypto` (or swap the crypto provider) to clear these.
 ignore = [
@@ -83,6 +90,7 @@ ignore = [
     "RUSTSEC-2026-0104",
     "RUSTSEC-2026-0382",
     "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
 ]
 
 [sources]
