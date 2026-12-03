@@ -51,7 +51,11 @@ pub enum EntropyCoding {
 }
 
 /// H.264-specific settings. `None` leaves the preset's choice in place.
+///
+/// Set fields on the `h264` field of a [`Config`]; new settings are added
+/// without a breaking release.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub struct H264Options {
     /// Entropy coding mode.
     pub entropy_coding: Option<EntropyCoding>,
@@ -416,7 +420,11 @@ impl PictureType {
 ///
 /// Packets come out in decode order, which differs from the order frames
 /// went in only when B-frames are on.
+///
+/// Only the encoder makes packets; new fields are added without a breaking
+/// release.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Packet {
     /// The bitstream.
     pub data: Vec<u8>,
