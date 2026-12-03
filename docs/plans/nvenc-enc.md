@@ -946,17 +946,20 @@ What was added:
   PSNR, the matching index was about 102 (`small` 322x242), 113 (`life` 640x360) and 80
   (`cell` 854x480).
 - `Av1Options` (`#[non_exhaustive]`, every field an `Option` that leaves the preset's choice):
-  `tile_columns`, `tile_rows` (FFmpeg's `-tile-columns`/`-tile-rows`), `timing_info`
-  (`-timing-info`), `high_bit_depth` (`-highbitdepth`: a 10-bit stream from NV12), and
-  `color: Option<Av1Color>` (primaries, transfer, matrix, full range, the H.273 numbers).
-  HEVC's picture timing SEI, slices and access unit delimiters have no AV1 meaning; tiles
-  are the nearest thing to slices. `Config::stream_bit_depth()` gives 8 or 10.
+  `timing_info` (`-timing-info`), `high_bit_depth` (`-highbitdepth`: a 10-bit stream from
+  NV12), and `color: Option<Av1Color>` (primaries, transfer, matrix, full range, the H.273
+  numbers). HEVC's picture timing SEI, slices and access unit delimiters have no AV1 meaning.
+  Tiles (`-tile-columns`/`-tile-rows`, the nearest thing to slices) were built and then
+  withdrawn: with more than one tile the stream is not FFmpeg's (15.2a).
+  `Config::stream_bit_depth()` gives 8 or 10.
 - `Config::apply_av1`: IDR period = GOP, `repeatSeqHdr = 1`, `disableSeqHdr = 0`,
   `outputAnnexBFormat = 0`, `chromaFormatIDC = 1`, `inputPixelBitDepthMinus8` from the input
   and `pixelBitDepthMinus8` from the stream depth (API 12.1 has both for AV1, unlike HEVC),
   then the options. `Profile::Auto` becomes `Profile::Av1Main` (FFmpeg sets it the same way).
-- Each picture's `NV_ENC_PIC_PARAMS_AV1` repeats the configuration's tile columns and rows, as
-  FFmpeg's `nvenc_codec_specific_pic_params` does (0 and 0 unless tiles are set).
+- Each picture's `NV_ENC_PIC_PARAMS_AV1` repeats the configuration's tile columns and rows
+  (read after `nvEncInitializeEncoder`, which may write into the configuration), as FFmpeg's
+  `nvenc_codec_specific_pic_params` does; 0 and 0 with the preset, and the driver ignores them
+  without `tileConfigUpdate` (15.2a).
 - `Encoder::with_session` checks that the GPU lists the codec at all: AV1 is RTX 40 series and
   later, and an older GPU gets `UnsupportedConfig` ("this GPU does not encode AV1 (NVENC AV1
   needs an RTX 40 series GPU or later)") before any capability query. The check is a pure
@@ -1019,6 +1022,43 @@ for H.264 and HEVC. FFmpeg does not: `nvenc_set_timestamp` gives `dts = pts` for
 AV1 `Packet::dts` is `pts` (the encoder builds its `DecodeTimestamps` with a shift of 0), and the
 gate example and the hardware tests check exactly that, and input order.
 
+### 15.2a Open: more than one tile is not byte-identical
+
+With `numTileColumns`/`numTileRows` set (FFmpeg `-tile-columns C -tile-rows R`), the two streams
+differ whenever there is more than one tile, and match at 1x1 and at the preset's automatic 0x0.
+854x480, QP 100, P4, 2 B-frames, 75 frames, `obucmp.py`:
+
+| Tiles | Ours, bytes | FFmpeg, bytes |
+|---|---:|---:|
+| 1x1, 0x0 | identical | identical |
+| 2x1 (and 4x1, which the driver makes the same stream) | 512,035 | 511,848 |
+| 1x2 | 514,001 | 513,813 |
+| 2x2 (8-bit) | 515,852 | 515,665 |
+| 2x2 (10-bit) | 450,126 | 449,978 |
+| 2x2, 832x448 (64-aligned crop) | 470,690 | 470,501 |
+
+At the OBU level: the sequence headers are identical, every frame header is identical (so the
+tile layout signalled is the same), the temporal delimiters are identical, and the first
+difference is byte 3 of the first key frame's tile group OBU (248,427 bytes against 248,426);
+ours is 187 to 189 bytes larger over the 75 frames in every case. Both sides are deterministic
+(three runs each, identical).
+
+Refuted, one probe each: (1) the per-picture tile fields: forcing ours to 0x0, 1x1, 2x1, 4x1,
+2x2 or 8x8 changes no byte, so the driver ignores them without `tileConfigUpdate`; (2) the
+driver writing its own tile counts back into the configuration on initialisation: it leaves 2x1
+as 2x1 (we now read them after initialisation anyway, as FFmpeg does); (3) the input buffer:
+FFmpeg fed CUDA frames (`-init_hw_device cuda -vf hwupload`, a registered CUDA surface like
+ours) gives the same bytes as FFmpeg fed system memory; (4) frame padding: a 64-aligned 832x448
+crop differs the same way; (5) the client API version: our structs sent as API 13.0 (FFmpeg
+8.0.1's) give our 12.1 bytes. FFmpeg's `nvenc_setup_av1_config` and `nvenc_setup_encoder` set
+nothing else tile-specific. Not yet tried: a field-by-field dump of FFmpeg's final
+`NV_ENC_CONFIG` and `NV_ENC_INITIALIZE_PARAMS` (an `LD_PRELOAD` shim on
+`nvEncInitializeEncoder`) against ours, which is the next step.
+
+So `Av1Options` has no tile fields in this release; the streams it can make are all
+byte-identical to FFmpeg's. The two tile cells were in the first matrix run (both differ, as
+above) and were replaced.
+
 ### 15.3 Gates
 
 GATE_TABLE
@@ -1035,7 +1075,7 @@ frames of `testsrc2` each, NV12 and P010 alike:
 The refusals are the HEVC/H.264 message, "Frame dimensions are less than the minimum supported
 value". Corners: 130x66 and 131x67 encoded; 129x66, 130x65, 129x65 refused; 8192x66 and 130x8192
 encoded, 8194 refused. At 130x66 every configuration tried encodes and decodes in libaom: P7 with
-3 B-frames, P1 low latency, P4 ultra low latency, 2x2 tiles, `-highbitdepth` with 7 B-frames,
+3 B-frames, P1 low latency, P4 ultra low latency, 2x2 tiles (FFmpeg only), `-highbitdepth` with 7 B-frames,
 P010 at P6 with 2 B-frames.
 
 So the driver's real AV1 minimum is 130x66: 129x65 exclusive, the same shape as HEVC's 129x33
@@ -1064,7 +1104,7 @@ The other two AV1 capability notes of 11.7:
 
 | Mistake | Result |
 |---|---|
-| An HEVC profile on an AV1 config, HEVC or H.264 options on AV1, AV1 options on HEVC, 65 tile rows | `InvalidConfig`, before any driver call |
+| An HEVC profile on an AV1 config, HEVC or H.264 options on AV1, AV1 options on HEVC | `InvalidConfig`, before any driver call |
 | Sizes under 130x66, 8 B-frames | `UnsupportedConfig` (15.4) |
 | Initialise-params version 0, config version without bit 31, picture-params revision bit flipped, AV1 8- and 10-bit | `NV_ENC_ERR_INVALID_VERSION` from the named call |
 NEG_ROWS
@@ -1098,7 +1138,7 @@ SPEED_ROWS
   B-frame limit is 7 and is applied, and the B-frame reference mode 7 is a mask the driver
   takes more of than FFmpeg does.
 - **B8**: 10-bit is in for HEVC and AV1; rate control remains. AV1's QP range is 0 to 255.
-- **B9**: the `rff` wrapper maps `-c:v av1_nvenc` to `Config::av1`, `-tile-columns`,
-  `-tile-rows`, `-timing-info` and `-highbitdepth` to `Av1Options`, and writes AV1 packets to
+- **B9**: the `rff` wrapper maps `-c:v av1_nvenc` to `Config::av1`, `-timing-info` and
+  `-highbitdepth` to `Av1Options` (`-tile-columns`/`-tile-rows` wait for 15.2a), and writes AV1 packets to
   MP4/Matroska as they are (one temporal unit each, the sequence header in `av1C` from
   `parameter_sets()`).

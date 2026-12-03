@@ -84,7 +84,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: nvenc_gate <in.nv12|in.p010> <width> <height> <out-prefix> [--codec h264|hevc|av1] \
          [--p010] [--qp N] [--preset p1..p7] \
-         [--tiles COLSxROWS] [--timing-info on|off] [--highbitdepth on|off] \
+         [--timing-info on|off] [--highbitdepth on|off] \
          [--color unspecified|P,T,M,FULL] \
          [--tune hq|ll|ull] [--gop N] [--bf N] [--profile baseline|main|high|main10|auto] \
          [--aud on|off] \
@@ -201,12 +201,6 @@ fn parse_args() -> Args {
             "--slices" if args.hevc => args.config.hevc.slices = Some(number()),
             "--slices" => args.config.h264.slices = Some(number()),
             "--fps" => args.config.frame_rate = (number(), 1),
-            "--tiles" => {
-                let (c, r) = value.split_once('x').unwrap_or_else(|| usage());
-                let n = |t: &str| t.parse::<u32>().unwrap_or_else(|_| usage());
-                args.config.av1.tile_columns = Some(n(c));
-                args.config.av1.tile_rows = Some(n(r));
-            }
             "--timing-info" => args.config.av1.timing_info = Some(value == "on"),
             "--highbitdepth" => args.config.av1.high_bit_depth = Some(value == "on"),
             "--color" => {

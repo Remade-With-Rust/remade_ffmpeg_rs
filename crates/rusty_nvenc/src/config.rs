@@ -151,12 +151,6 @@ pub struct HevcOptions {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub struct Av1Options {
-    /// The number of tile columns per frame (FFmpeg's `-tile-columns`); 0
-    /// lets the driver choose. At most 64.
-    pub tile_columns: Option<u32>,
-    /// The number of tile rows per frame (FFmpeg's `-tile-rows`); 0 lets
-    /// the driver choose. At most 64.
-    pub tile_rows: Option<u32>,
     /// Whether the sequence header carries timing information (FFmpeg's
     /// `-timing-info`).
     pub timing_info: Option<bool>,
@@ -456,12 +450,6 @@ impl Config {
         if self.codec != Codec::Av1 && self.av1 != Av1Options::default() {
             return invalid("AV1 options are set on a configuration for another codec");
         }
-        let max_tiles = abi::NV_MAX_TILE_COLS_AV1.min(abi::NV_MAX_TILE_ROWS_AV1);
-        if self.av1.tile_columns.is_some_and(|n| n > max_tiles)
-            || self.av1.tile_rows.is_some_and(|n| n > max_tiles)
-        {
-            return invalid("an AV1 frame has at most 64 tile columns and 64 tile rows");
-        }
         if self.pixel_format == PixelFormat::P010 {
             match self.codec {
                 Codec::H264 => return invalid("10-bit (P010) input is for HEVC and AV1 only"),
@@ -639,12 +627,6 @@ impl Config {
             bits = NV_ENC_CONFIG_AV1::enableTimingInfo.insert(bits, u32::from(on));
         }
         av1.bitfields = bits;
-        if let Some(n) = self.av1.tile_columns {
-            av1.numTileColumns = n;
-        }
-        if let Some(n) = self.av1.tile_rows {
-            av1.numTileRows = n;
-        }
         if let Some(color) = self.av1.color {
             av1.colorPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries);
             av1.transferCharacteristics = abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer);
@@ -1095,13 +1077,6 @@ mod tests {
         assert_eq!(c.stream_bit_depth(), 8);
         c.av1.high_bit_depth = Some(true);
         assert_eq!((c.validate(), c.stream_bit_depth()), (Ok(()), 10));
-        // Tiles: at most 64 each way.
-        let mut c = ok.clone();
-        c.av1.tile_columns = Some(64);
-        c.av1.tile_rows = Some(64);
-        assert_eq!(c.validate(), Ok(()));
-        c.av1.tile_rows = Some(65);
-        assert!(reason(&c).contains("64 tile"));
         // Options of another codec, and AV1 options on another codec.
         let mut c = ok.clone();
         c.hevc.slices = Some(1);
@@ -1175,8 +1150,6 @@ mod tests {
 
         let (mut cfg, mut av1) = (preset, av1_preset);
         c.pixel_format = PixelFormat::P010;
-        c.av1.tile_columns = Some(2);
-        c.av1.tile_rows = Some(1);
         c.av1.timing_info = Some(true);
         c.av1.color = Some(Av1Color::new(1, 1, 1, true));
         c.gop_length = Some(1);
@@ -1190,7 +1163,6 @@ mod tests {
             2
         );
         assert_eq!(field(NV_ENC_CONFIG_AV1::enableTimingInfo, av1.bitfields), 1);
-        assert_eq!((av1.numTileColumns, av1.numTileRows), (2, 1));
         assert_eq!(
             (
                 av1.colorPrimaries.0,

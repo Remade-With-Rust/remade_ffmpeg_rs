@@ -566,15 +566,6 @@ impl Session {
                 encode_config.encodeCodecConfig.h264Config = h264;
             }
         }
-        // AV1 pictures restate the tile layout (FFmpeg passes the
-        // configuration's two numbers with every picture as well).
-        let av1_tiles = (config.codec == Codec::Av1).then(|| {
-            // SAFETY: the AV1 member was written just above for the AV1
-            // codec; any bytes are a valid value (see there).
-            let av1 = unsafe { encode_config.encodeCodecConfig.av1Config };
-            (av1.numTileColumns, av1.numTileRows)
-        });
-
         let mut params = Box::new(NV_ENC_INITIALIZE_PARAMS::ZERO);
         params.version = abi::NV_ENC_INITIALIZE_PARAMS_VER;
         params.encodeGUID = codec;
@@ -605,6 +596,19 @@ impl Session {
         // `NV_ENC_CONFIG` that outlives the call; `privData` is null with
         // size 0. The driver copies what it needs before returning.
         self.check("nvEncInitializeEncoder", unsafe { init(enc, &mut *params) })?;
+
+        // AV1 pictures restate the tile layout. FFmpeg passes the two numbers
+        // of its configuration with every picture, read after
+        // `nvEncInitializeEncoder`, which may write its own choice back into
+        // the configuration it was handed; so are these.
+        let av1_tiles = (config.codec == Codec::Av1).then(|| {
+            // SAFETY: the union was fully initialised before the driver and
+            // `apply_av1` wrote the AV1 member for the AV1 codec; every field
+            // of `NV_ENC_CONFIG_AV1` is an integer, a transparent `u32` or a
+            // raw pointer, so any bytes are a valid value.
+            let av1 = unsafe { encode_config.encodeCodecConfig.av1Config };
+            (av1.numTileColumns, av1.numTileRows)
+        });
 
         let interval = u32::try_from(encode_config.frameIntervalP).unwrap_or(0);
         let rc = &encode_config.rcParams;

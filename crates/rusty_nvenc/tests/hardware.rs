@@ -2291,8 +2291,7 @@ fn av1_parameter_sets_and_forced_key_frames() {
     assert!(av1_shown(&packets[5].data).1 && av1_has(&packets[5].data, OBU_SEQUENCE_HEADER));
 }
 
-/// The AV1 options reach the stream: tiles change the pictures and still
-/// decode; timing information and a colour description change the
+/// The AV1 options reach the stream: timing information and a colour description change the
 /// sequence header only.
 #[test]
 #[ignore = "needs an NVIDIA GPU and driver"]
@@ -2323,17 +2322,6 @@ fn av1_options_reach_the_stream() {
     let mut c = av1_config();
     c.av1.color = Some(Av1Color::UNSPECIFIED);
     assert!(stream(&encode(&c, &clip).expect("unspecified")) == stream(&base));
-
-    let mut tiles = av1_config();
-    (tiles.av1.tile_columns, tiles.av1.tile_rows) = (Some(2), Some(2));
-    let tiled = encode(&tiles, &clip).expect("tiles");
-    assert!(
-        stream(&tiled) != stream(&base),
-        "2x2 tiles change the stream"
-    );
-    let (decoded, _, luma, chroma) = av1_decode_and_score(&tiled, &widen(&clip));
-    assert_eq!(decoded, 6);
-    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
 
     for (what, change) in [
         (
@@ -2379,10 +2367,7 @@ fn av1_configurations_refused_are_typed_errors() {
     c.hevc.slices = Some(1);
     assert!(invalid(&c));
     let mut c = hevc_config();
-    c.av1.tile_columns = Some(2);
-    assert!(invalid(&c));
-    let mut c = av1_config();
-    c.av1.tile_rows = Some(65);
+    c.av1.timing_info = Some(true);
     assert!(invalid(&c));
     // The whole quantizer index range is AV1's.
     let mut c = av1_config();

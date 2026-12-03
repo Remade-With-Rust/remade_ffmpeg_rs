@@ -81,8 +81,8 @@ fn encode_10bit(p010: &[u16], width: u32, height: u32) -> Result<(), rusty_nvenc
 }
 ```
 
-AV1 is `Config::av1(width, height)`, plus `config.av1` (`Av1Options`: tiles, timing
-information, a 10-bit stream from 8-bit input, the colour description). Its QP is AV1's
+AV1 is `Config::av1(width, height)`, plus `config.av1` (`Av1Options`: timing information,
+a 10-bit stream from 8-bit input, the colour description). Its QP is AV1's
 quantizer index, 0 to 255; `Config::av1` starts at 100, about the PSNR of H.264 at QP 23. P010
 frames give a 10-bit Main stream. Each packet is one temporal unit of low-overhead OBUs (a
 temporal delimiter first, the sequence header in front of every key frame), what an `.obu`
@@ -235,7 +235,7 @@ the decoder and FFmpeg's libaom decoder (independent of `rusty_av1d`'s dav1d lin
 second one. 52 streams: presets P1, P4, P6 and P7 with 0 to 3 B-frames, 8-bit and 10-bit,
 four clips from 322x242 to 1920x1080, QP (quantizer index) 60 to 200, GOP 1 to 250, output
 delays 0, 2 and 5 and late collection; then 5 and 7 B-frames (the flat-GOP limit), a padded
-stride, the smallest size the driver takes (130x66), 2x2 tiles, timing information, 1080p at
+stride, the smallest size the driver takes (130x66), timing information, GOP 250, 1080p at
 P1 and P4, and a 10-bit stream from 8-bit input:
 
 | Check | Result |
@@ -250,6 +250,8 @@ AV1 needs no hidden setting beyond the `-qp` and `-b:v 0` caveats: the driver's 
 carries what FFmpeg writes (colour description unspecified, level and tiles automatic), and
 the one field FFmpeg changes that matters, repeating the sequence header on every key frame,
 is what this crate sets too. Without it only the sequence headers differ, never a picture.
+Tiles are not offered yet: with more than one tile FFmpeg's `-tile-columns`/`-tile-rows` and
+the same fields set here give different tile data (same headers), for a reason not found yet.
 
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 
