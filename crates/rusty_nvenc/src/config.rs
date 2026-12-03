@@ -7,8 +7,8 @@
 //! GPU.
 
 use crate::abi::{
-    self, NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_CONFIG_H264, NV_ENC_CONFIG_HEVC,
-    NV_ENC_PIC_TYPE, NV_ENC_QP,
+    self, NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_CONFIG_AV1, NV_ENC_CONFIG_H264,
+    NV_ENC_CONFIG_HEVC, NV_ENC_PIC_TYPE, NV_ENC_QP,
 };
 use crate::caps::{Codec, Preset, Profile, Tuning};
 use crate::Error;
@@ -23,7 +23,8 @@ pub enum PixelFormat {
     /// 10-bit 4:2:0 in 16-bit samples, laid out as NV12, each sample's ten
     /// significant bits in the high bits (the low six are ignored). FFmpeg's
     /// `p010le`, NVENC's `NV_ENC_BUFFER_FORMAT_YUV420_10BIT`. Frames are
-    /// [`P010Frame`]s (`Frame` of `u16`). HEVC only; it encodes Main 10.
+    /// [`P010Frame`]s (`Frame` of `u16`). HEVC (it encodes Main 10) and AV1
+    /// (a 10-bit Main stream).
     P010,
 }
 
@@ -143,6 +144,63 @@ pub struct HevcOptions {
     pub access_unit_delimiters: Option<bool>,
 }
 
+/// AV1-specific settings. `None` leaves the preset's choice in place.
+///
+/// Set fields on the `av1` field of a [`Config`]; new settings are added
+/// without a breaking release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct Av1Options {
+    /// Whether the sequence header carries timing information (FFmpeg's
+    /// `-timing-info`).
+    pub timing_info: Option<bool>,
+    /// Encode a 10-bit stream from 8-bit NV12 input (FFmpeg's
+    /// `-highbitdepth`). 10-bit (P010) input is always encoded at 10 bits.
+    pub high_bit_depth: Option<bool>,
+    /// The colour description written into the sequence header.
+    pub color: Option<Av1Color>,
+}
+
+/// The colour description of an AV1 sequence header (`color_config`), as
+/// the numbers of ITU-T H.273, which AV1 uses unchanged.
+///
+/// [`Av1Color::UNSPECIFIED`] is what FFmpeg's `av1_nvenc` writes for input
+/// that does not say otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub struct Av1Color {
+    /// `color_primaries` (1 is BT.709, 2 unspecified).
+    pub primaries: u32,
+    /// `transfer_characteristics` (1 is BT.709, 2 unspecified).
+    pub transfer: u32,
+    /// `matrix_coefficients` (1 is BT.709, 2 unspecified).
+    pub matrix: u32,
+    /// `color_range`: full range when true, studio (limited) range when
+    /// false.
+    pub full_range: bool,
+}
+
+impl Av1Color {
+    /// Primaries, transfer and matrix unspecified (2), limited range.
+    pub const UNSPECIFIED: Self = Self {
+        primaries: 2,
+        transfer: 2,
+        matrix: 2,
+        full_range: false,
+    };
+
+    /// A colour description from its four parts.
+    #[must_use]
+    pub const fn new(primaries: u32, transfer: u32, matrix: u32, full_range: bool) -> Self {
+        Self {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }
+    }
+}
+
 /// A deliberate mistake in what is sent to the driver, for the negative
 /// controls of the test suite: each one must end in a typed error or in a
 /// stream whose quality gate fails, never in a stream that passes.
@@ -168,20 +226,22 @@ pub enum Fault {
     /// Send this `pixelBitDepthMinus8` in the HEVC configuration instead of
     /// the one the pixel format needs.
     HevcBitDepthMinus8(u32),
+    /// Send this `inputPixelBitDepthMinus8` in the AV1 configuration instead
+    /// of the one the pixel format needs.
+    Av1InputBitDepthMinus8(u32),
 }
 
 /// Everything needed to start an encoder.
 ///
-/// Build one with [`Config::h264`] or [`Config::hevc`] and change the public
-/// fields.
+/// Build one with [`Config::h264`], [`Config::hevc`] or [`Config::av1`] and
+/// change the public fields.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Config {
-    /// The codec: [`Codec::H264`] or [`Codec::Hevc`]. AV1 does not encode
-    /// yet.
+    /// The codec: [`Codec::H264`], [`Codec::Hevc`] or [`Codec::Av1`].
     pub codec: Codec,
     /// The layout of the frames the encoder takes. [`PixelFormat::P010`]
-    /// (10-bit) is for HEVC only.
+    /// (10-bit) is for HEVC and AV1.
     pub pixel_format: PixelFormat,
     /// Frame width in pixels. Must be even.
     pub width: u32,
@@ -195,9 +255,11 @@ pub struct Config {
     /// now: it needs settings this crate does not make yet.
     pub tuning: Tuning,
     /// Profile; [`Profile::Auto`] lets the driver choose, except that 10-bit
-    /// input always encodes [`Profile::HevcMain10`].
+    /// HEVC input always encodes [`Profile::HevcMain10`] and AV1 always
+    /// encodes [`Profile::Av1Main`] (its only profile for 4:2:0).
     pub profile: Profile,
-    /// Rate control.
+    /// Rate control. QPs run from 0 to 51 for H.264 and HEVC; for AV1 they
+    /// are quantizer indices, 0 to 255.
     pub rate_control: RateControl,
     /// Distance between keyframes in frames; `None` keeps the preset's. A
     /// distance of 1 makes every picture a keyframe.
@@ -208,6 +270,8 @@ pub struct Config {
     pub h264: H264Options,
     /// HEVC settings. Must be left at their defaults for another codec.
     pub hevc: HevcOptions,
+    /// AV1 settings. Must be left at their defaults for another codec.
+    pub av1: Av1Options,
     /// How many pictures the encoder keeps back while the GPU works on
     /// them: `Encoder::receive_packet` hands a picture out only once this
     /// many newer ones have been started. `None` is
@@ -265,6 +329,7 @@ impl Config {
             b_frames: None,
             h264: H264Options::default(),
             hevc: HevcOptions::default(),
+            av1: Av1Options::default(),
             output_delay: None,
             device: 0,
             #[cfg(feature = "fault-injection")]
@@ -287,14 +352,62 @@ impl Config {
         }
     }
 
+    /// AV1 at `width` by `height` from 8-bit NV12 frames: preset P4,
+    /// high-quality tuning, AV1 Main, 30 frames per second, constant
+    /// quantizer index [`Config::DEFAULT_AV1_QP`] for every picture type, and
+    /// the preset's own keyframe distance and B-frame count.
+    ///
+    /// For 10-bit input set [`Config::pixel_format`] to
+    /// [`PixelFormat::P010`]; the stream is then 10-bit Main. AV1 encoding
+    /// needs an RTX 40 series GPU or later; on older GPUs the encoder refuses
+    /// the configuration with [`Error::UnsupportedConfig`].
+    #[must_use]
+    pub fn av1(width: u32, height: u32) -> Self {
+        Self {
+            codec: Codec::Av1,
+            rate_control: RateControl::const_qp(Self::DEFAULT_AV1_QP),
+            ..Self::h264(width, height)
+        }
+    }
+
+    /// The constant quantizer index of [`Config::av1`]. AV1's index runs
+    /// from 0 to 255, so H.264's default of 23 would be close to lossless;
+    /// this one gives about the PSNR of H.264 at QP 23.
+    pub const DEFAULT_AV1_QP: u8 = 100;
+
     /// The profile the encoder asks the driver for: the configured one, or
-    /// for 10-bit input with [`Profile::Auto`], [`Profile::HevcMain10`] (the
-    /// driver's own choice would not follow the input's bit depth).
+    /// with [`Profile::Auto`], [`Profile::HevcMain10`] for 10-bit HEVC input
+    /// (the driver's own choice would not follow the input's bit depth) and
+    /// [`Profile::Av1Main`] for AV1 (FFmpeg sets it the same way).
     #[must_use]
     pub fn effective_profile(&self) -> Profile {
-        match (self.profile, self.pixel_format) {
-            (Profile::Auto, PixelFormat::P010) => Profile::HevcMain10,
-            (profile, _) => profile,
+        match (self.profile, self.codec, self.pixel_format) {
+            (Profile::Auto, Codec::Av1, _) => Profile::Av1Main,
+            (Profile::Auto, _, PixelFormat::P010) => Profile::HevcMain10,
+            (profile, _, _) => profile,
+        }
+    }
+
+    /// The largest constant QP of the codec: 51 for H.264 and HEVC, 255
+    /// (the largest quantizer index) for AV1.
+    #[must_use]
+    pub const fn max_qp(&self) -> u8 {
+        match self.codec {
+            Codec::Av1 => 255,
+            _ => MAX_QP,
+        }
+    }
+
+    /// The bit depth of the stream: 10 for P010 input and for AV1 with
+    /// [`Av1Options::high_bit_depth`], 8 otherwise.
+    #[must_use]
+    pub fn stream_bit_depth(&self) -> u32 {
+        let high = self.pixel_format == PixelFormat::P010
+            || (self.codec == Codec::Av1 && self.av1.high_bit_depth == Some(true));
+        if high {
+            10
+        } else {
+            8
         }
     }
 
@@ -305,9 +418,6 @@ impl Config {
     /// [`Error::InvalidConfig`] naming the first problem found.
     pub fn validate(&self) -> Result<(), Error> {
         let invalid = |reason| Err(Error::InvalidConfig { reason });
-        if !matches!(self.codec, Codec::H264 | Codec::Hevc) {
-            return invalid("only H.264 and HEVC can be encoded so far");
-        }
         if self.tuning == Tuning::Lossless {
             return invalid("lossless encoding is not supported yet");
         }
@@ -325,8 +435,8 @@ impl Config {
             inter_p,
             inter_b,
         } = self.rate_control;
-        if intra.max(inter_p).max(inter_b) > MAX_QP {
-            return invalid("a QP is at most 51");
+        if intra.max(inter_p).max(inter_b) > self.max_qp() {
+            return invalid("a QP is at most 51 for H.264 and HEVC");
         }
         if self.h264.slices == Some(0) || self.hevc.slices == Some(0) {
             return invalid("a picture has at least one slice");
@@ -337,12 +447,16 @@ impl Config {
         if self.codec != Codec::Hevc && self.hevc != HevcOptions::default() {
             return invalid("HEVC options are set on a configuration for another codec");
         }
+        if self.codec != Codec::Av1 && self.av1 != Av1Options::default() {
+            return invalid("AV1 options are set on a configuration for another codec");
+        }
         if self.pixel_format == PixelFormat::P010 {
-            if self.codec != Codec::Hevc {
-                return invalid("10-bit (P010) input is for HEVC only");
-            }
-            if !matches!(self.profile, Profile::Auto | Profile::HevcMain10) {
-                return invalid("10-bit (P010) input needs the Main 10 profile");
+            match self.codec {
+                Codec::H264 => return invalid("10-bit (P010) input is for HEVC and AV1 only"),
+                Codec::Hevc if !matches!(self.profile, Profile::Auto | Profile::HevcMain10) => {
+                    return invalid("10-bit (P010) input needs the Main 10 profile");
+                }
+                _ => {}
             }
         }
         if self
@@ -373,18 +487,20 @@ impl Config {
                     | Profile::H264ProgressiveHigh
                     | Profile::H264ConstrainedHigh
             ),
-            _ => matches!(
+            Codec::Hevc => matches!(
                 self.profile,
                 Profile::Auto | Profile::HevcMain | Profile::HevcMain10
             ),
+            Codec::Av1 => matches!(self.profile, Profile::Auto | Profile::Av1Main),
         };
         if !profile_fits {
-            return invalid(if self.codec == Codec::H264 {
-                "the profile does not belong to H.264"
-            } else if self.profile == Profile::HevcFrext {
-                "the HEVC range extensions profile (4:4:4) is not supported yet"
-            } else {
-                "the profile does not belong to HEVC"
+            return invalid(match self.codec {
+                Codec::H264 => "the profile does not belong to H.264",
+                Codec::Hevc if self.profile == Profile::HevcFrext => {
+                    "the HEVC range extensions profile (4:4:4) is not supported yet"
+                }
+                Codec::Hevc => "the profile does not belong to HEVC",
+                Codec::Av1 => "the profile does not belong to AV1",
             });
         }
         Ok(())
@@ -475,8 +591,52 @@ impl Config {
         }
     }
 
-    /// The codec-independent part of [`Config::apply`] and
-    /// [`Config::apply_hevc`].
+    /// Writes this configuration over a preset's `NV_ENC_CONFIG` for AV1;
+    /// the AV1 member of the union is handed in separately, as for
+    /// [`Config::apply`].
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn apply_av1(&self, config: &mut NV_ENC_CONFIG, av1: &mut NV_ENC_CONFIG_AV1) {
+        self.apply_common(config);
+        // Every keyframe a key frame with the sequence header in front of
+        // it, so the stream can be cut or joined at any keyframe (FFmpeg sets
+        // the same three fields: MP4 needs the header on every keyframe).
+        av1.idrPeriod = config.gopLength;
+        let mut bits = NV_ENC_CONFIG_AV1::repeatSeqHdr.insert(av1.bitfields, 1);
+        bits = NV_ENC_CONFIG_AV1::disableSeqHdr.insert(bits, 0);
+        // Low-overhead OBUs with a size field each (the format of `.obu`
+        // files, MP4 and Matroska), not the Annex B length-prefixed format.
+        bits = NV_ENC_CONFIG_AV1::outputAnnexBFormat.insert(bits, 0);
+        // 4:2:0; the input's bit depth, and the stream's.
+        bits = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(bits, 1);
+        let input_minus_8 = match self.pixel_format {
+            PixelFormat::Nv12 => 0,
+            PixelFormat::P010 => 2,
+        };
+        let stream_minus_8 = self.stream_bit_depth() - 8;
+        #[cfg(feature = "fault-injection")]
+        let input_minus_8 = match self.fault {
+            Some(Fault::Av1InputBitDepthMinus8(n)) => n,
+            _ => input_minus_8,
+        };
+        bits = NV_ENC_CONFIG_AV1::inputPixelBitDepthMinus8.insert(bits, input_minus_8);
+        bits = NV_ENC_CONFIG_AV1::pixelBitDepthMinus8.insert(bits, stream_minus_8);
+        if let Some(on) = self.av1.timing_info {
+            bits = NV_ENC_CONFIG_AV1::enableTimingInfo.insert(bits, u32::from(on));
+        }
+        av1.bitfields = bits;
+        if let Some(color) = self.av1.color {
+            av1.colorPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries);
+            av1.transferCharacteristics = abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer);
+            av1.matrixCoefficients = abi::NV_ENC_VUI_MATRIX_COEFFS(color.matrix);
+            av1.colorRange = u32::from(color.full_range);
+        }
+    }
+
+    /// The codec-independent part of [`Config::apply`],
+    /// [`Config::apply_hevc`] and [`Config::apply_av1`].
     #[cfg_attr(
         not(all(target_os = "linux", target_arch = "x86_64")),
         allow(dead_code)
@@ -632,10 +792,14 @@ impl PictureType {
 }
 
 /// One encoded picture: an access unit in Annex B byte-stream form (H.264
-/// and HEVC).
+/// and HEVC), or for AV1 one temporal unit of low-overhead OBUs (a temporal
+/// delimiter first, then the sequence header on key frames, then the frame
+/// OBUs; with B-frames a hidden frame can travel with the frame shown).
 ///
 /// Packets come out in decode order, which differs from the order frames
-/// went in only when B-frames are on.
+/// went in only when B-frames are on, and then only for H.264 and HEVC: an
+/// AV1 encoder codes the future frame hidden inside an earlier temporal unit
+/// and shows it later, so its packets stay in input order.
 ///
 /// Only the encoder makes packets; new fields are added without a breaking
 /// release.
@@ -648,16 +812,17 @@ pub struct Packet {
     /// [`Frame`].
     pub pts: u64,
     /// The decode timestamp, in the unit of `pts`: when a container should
-    /// hand the packet to a decoder. Without B-frames it is `pts`. With
-    /// them, packets take the frames' timestamps in input order, shifted
-    /// back by the B-frame count, so it can be negative at the start of a
-    /// stream. For frame timestamps that rise it rises from packet to
+    /// hand the packet to a decoder. Without B-frames, and always for AV1
+    /// (whose packets stay in input order), it is `pts`. With B-frames in
+    /// H.264 and HEVC, packets take the frames' timestamps in input order,
+    /// shifted back by the B-frame count, so it can be negative at the start
+    /// of a stream. For frame timestamps that rise it rises from packet to
     /// packet and is never after `pts`.
     pub dts: i64,
     /// The frame's duration, as given on the [`Frame`].
     pub duration: u64,
     /// Whether a decoder can start here (an IDR picture; for HEVC an
-    /// `IDR_W_RADL` or `IDR_N_LP` one).
+    /// `IDR_W_RADL` or `IDR_N_LP` one; for AV1 a shown key frame).
     pub keyframe: bool,
     /// The picture type the driver chose.
     pub picture_type: PictureType,
@@ -704,7 +869,9 @@ mod tests {
         assert!(reason(&c).contains("non-zero"));
         c = ok.clone();
         c.codec = Codec::Av1;
-        assert!(reason(&c).contains("H.264 and HEVC"));
+        assert_eq!(c.validate(), Ok(()), "every codec NVENC has is encoded");
+        c.profile = Profile::H264High;
+        assert!(reason(&c).contains("does not belong to AV1"));
         c = ok.clone();
         c.tuning = Tuning::Lossless;
         assert!(reason(&c).contains("lossless"));
@@ -745,7 +912,7 @@ mod tests {
         assert!(reason(&c).contains("profile"));
         c = ok.clone();
         c.pixel_format = PixelFormat::P010;
-        assert!(reason(&c).contains("HEVC only"), "no 10-bit H.264");
+        assert!(reason(&c).contains("HEVC and AV1 only"), "no 10-bit H.264");
         c = ok.clone();
         c.hevc.slices = Some(2);
         assert!(reason(&c).contains("HEVC options"));
@@ -866,6 +1033,163 @@ mod tests {
             (cfg.gopLength, cfg.frameIntervalP, hevc.idrPeriod),
             (1, 0, 1),
             "intra-only"
+        );
+    }
+
+    #[test]
+    fn av1_validation_names_each_problem() {
+        let ok = Config::av1(1920, 1080);
+        assert_eq!((ok.codec, ok.pixel_format), (Codec::Av1, PixelFormat::Nv12));
+        assert_eq!(
+            ok.rate_control,
+            RateControl::const_qp(Config::DEFAULT_AV1_QP)
+        );
+        assert_eq!(ok.validate(), Ok(()));
+        let reason = |c: &Config| match c.validate() {
+            Err(Error::InvalidConfig { reason }) => reason,
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        };
+        // AV1's quantizer index runs to 255; H.264 and HEVC stop at 51.
+        let mut c = ok.clone();
+        c.rate_control = RateControl::const_qp(255);
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(c.max_qp(), 255);
+        c.codec = Codec::Hevc;
+        assert!(reason(&c).contains("51"));
+        // Profiles.
+        let mut c = ok.clone();
+        for profile in [Profile::Auto, Profile::Av1Main] {
+            c.profile = profile;
+            assert_eq!(c.validate(), Ok(()), "{profile:?}");
+            assert_eq!(c.effective_profile(), Profile::Av1Main);
+        }
+        c.profile = Profile::HevcMain10;
+        assert!(reason(&c).contains("does not belong to AV1"));
+        // 10-bit: from P010, and from NV12 with high bit depth.
+        let mut c = ok.clone();
+        c.pixel_format = PixelFormat::P010;
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(
+            (c.effective_profile(), c.stream_bit_depth()),
+            (Profile::Av1Main, 10)
+        );
+        let mut c = ok.clone();
+        assert_eq!(c.stream_bit_depth(), 8);
+        c.av1.high_bit_depth = Some(true);
+        assert_eq!((c.validate(), c.stream_bit_depth()), (Ok(()), 10));
+        // Options of another codec, and AV1 options on another codec.
+        let mut c = ok.clone();
+        c.hevc.slices = Some(1);
+        assert!(reason(&c).contains("HEVC options"));
+        let mut c = Config::hevc(1920, 1080);
+        c.av1.timing_info = Some(true);
+        assert!(reason(&c).contains("AV1 options"));
+        let mut c = Config::h264(1920, 1080);
+        c.pixel_format = PixelFormat::P010;
+        assert!(reason(&c).contains("HEVC and AV1 only"));
+        // The codec-independent rules hold for AV1 too.
+        let mut c = ok.clone();
+        (c.gop_length, c.b_frames) = (Some(3), Some(2));
+        assert!(reason(&c).contains("B-frame count plus 1"));
+        c = ok.clone();
+        c.height = 1079;
+        assert!(reason(&c).contains("even"));
+    }
+
+    /// The AV1 fields are written where FFmpeg writes them; the preset's
+    /// choices survive where the config says `None`.
+    #[test]
+    fn apply_av1_sets_depth_sequence_header_and_options() {
+        let mut preset = NV_ENC_CONFIG::ZERO;
+        preset.gopLength = 250;
+        preset.frameIntervalP = 4;
+        let mut av1_preset = NV_ENC_CONFIG_AV1::ZERO;
+        // What driver 616.64's P4 preset holds: 4:2:0, level auto, the
+        // colour description unspecified.
+        av1_preset.bitfields = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(0, 1);
+        av1_preset.level = 24;
+        av1_preset.colorPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES_UNSPECIFIED;
+        av1_preset.numTileColumns = 0;
+
+        let field = |f: abi::Bits, bits| f.extract(bits);
+        let (mut cfg, mut av1) = (preset, av1_preset);
+        let mut c = Config::av1(1280, 720);
+        c.apply_av1(&mut cfg, &mut av1);
+        assert_eq!(cfg.version, abi::NV_ENC_CONFIG_VER);
+        assert!(cfg.profileGUID == abi::NV_ENC_AV1_PROFILE_MAIN_GUID);
+        assert_eq!((cfg.gopLength, cfg.frameIntervalP), (250, 4));
+        let qp = cfg.rcParams.constQP;
+        assert_eq!(
+            (qp.qpIntra, qp.qpInterP, qp.qpInterB),
+            (100, 100, 100),
+            "one quantizer index for every picture type"
+        );
+        assert_eq!(av1.idrPeriod, 250);
+        assert_eq!(av1.level, 24, "left alone");
+        assert_eq!(field(NV_ENC_CONFIG_AV1::repeatSeqHdr, av1.bitfields), 1);
+        assert_eq!(field(NV_ENC_CONFIG_AV1::disableSeqHdr, av1.bitfields), 0);
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::outputAnnexBFormat, av1.bitfields),
+            0
+        );
+        assert_eq!(field(NV_ENC_CONFIG_AV1::chromaFormatIDC, av1.bitfields), 1);
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::inputPixelBitDepthMinus8, av1.bitfields),
+            0
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::pixelBitDepthMinus8, av1.bitfields),
+            0
+        );
+        assert_eq!(field(NV_ENC_CONFIG_AV1::enableTimingInfo, av1.bitfields), 0);
+        assert_eq!((av1.numTileColumns, av1.numTileRows), (0, 0));
+        assert_eq!(
+            av1.colorPrimaries,
+            abi::NV_ENC_VUI_COLOR_PRIMARIES_UNSPECIFIED
+        );
+
+        let (mut cfg, mut av1) = (preset, av1_preset);
+        c.pixel_format = PixelFormat::P010;
+        c.av1.timing_info = Some(true);
+        c.av1.color = Some(Av1Color::new(1, 1, 1, true));
+        c.gop_length = Some(1);
+        c.apply_av1(&mut cfg, &mut av1);
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::inputPixelBitDepthMinus8, av1.bitfields),
+            2
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::pixelBitDepthMinus8, av1.bitfields),
+            2
+        );
+        assert_eq!(field(NV_ENC_CONFIG_AV1::enableTimingInfo, av1.bitfields), 1);
+        assert_eq!(
+            (
+                av1.colorPrimaries.0,
+                av1.transferCharacteristics.0,
+                av1.matrixCoefficients.0,
+                av1.colorRange
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            (cfg.gopLength, cfg.frameIntervalP, av1.idrPeriod),
+            (1, 0, 1),
+            "intra-only"
+        );
+
+        // 8-bit input, 10-bit stream.
+        let (mut cfg, mut av1) = (preset, av1_preset);
+        let mut c = Config::av1(1280, 720);
+        c.av1.high_bit_depth = Some(true);
+        c.apply_av1(&mut cfg, &mut av1);
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::inputPixelBitDepthMinus8, av1.bitfields),
+            0
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_AV1::pixelBitDepthMinus8, av1.bitfields),
+            2
         );
     }
 

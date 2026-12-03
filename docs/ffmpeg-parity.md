@@ -40,7 +40,7 @@ device support) but defensible.
 |---|---|---|---|
 | 1 | **H.264 / AVC** | video | ✅ **decode + encode** — `rusty_h264`, default with SIMD asm (vendored openh264 BSD-2, needs `nasm`); `--no-default-features` for scalar pure Rust |
 | 2 | **AAC** | audio | ✅ in-house decoder, bit-exact vs FFmpeg (decode-only) |
-| 3 | **H.265 / HEVC** | video | ✅ **decode** — in-house [`rusty_h265`](https://crates.io/crates/rusty_h265), **147/147 JCT-VC HEVC_v1 streams bit-exact** (every picture also matches its decoded-picture-hash SEI), Main / Main 10 / Main Still Picture; `#![forbid(unsafe_code)]`, zero dependencies. Encode not yet |
+| 3 | **H.265 / HEVC** | video | ✅ **decode** — in-house [`rusty_h265`](https://crates.io/crates/rusty_h265), **147/147 JCT-VC HEVC_v1 streams bit-exact** (every picture also matches its decoded-picture-hash SEI), Main / Main 10 / Main Still Picture; `#![forbid(unsafe_code)]`, zero dependencies. Software encode not yet; hardware encode via [`rusty_nvenc`](https://crates.io/crates/rusty_nvenc) (below) |
 | 4 | **MP3** | audio | ✅ in-house **decoder + encoder** — decode **bit-exact vs FFmpeg**; encode MPEG-1/2/2.5, CBR/VBR, joint stereo, block switching (`rusty_mp3`, standalone crate) |
 | 5 | **VP9** | video | ✅ in-house **decoder + encoder** — decode 315/315 libvpx conformance; encode **pixel-exact vs libvpx & ffmpeg** (RDO, golden/ALT-REF, two-pass) |
 | 6 | **JPEG** | image | ✅ decode + encode |
@@ -54,6 +54,24 @@ Beyond the top 10 we also cover GIF (enc+dec), Vorbis (dec), FLAC (dec), PCM
 
 With HEVC decode landed 2026-09-05, **all 10 of the top 10** have a pure-Rust
 decoder.
+
+## Hardware encoders (NVIDIA NVENC)
+
+[`rusty_nvenc`](https://crates.io/crates/rusty_nvenc) is the counterpart of
+FFmpeg's `*_nvenc` encoders: a pure-Rust front end to NVIDIA's NVENC (the
+driver stays NVIDIA's; the header, `bindgen` and C loader are replaced). Linux
+x86-64, an NVIDIA GPU and driver, constant QP. Shipped as a crate on crates.io;
+**not yet wired into the `rff` CLI**.
+
+| FFmpeg encoder | `rusty_nvenc` | Inputs | Byte-identical to FFmpeg at matched settings |
+|---|---|---|---|
+| `h264_nvenc` | `Config::h264` | 8-bit NV12 | 42 of 42 streams (presets P1, P4, P6, P7 with 0 to 3 B-frames, four clips) |
+| `hevc_nvenc` | `Config::hevc` | Main from NV12, Main 10 from P010 | 46 of 46 streams |
+| `av1_nvenc` | `Config::av1` | 8-bit NV12, 10-bit P010 (RTX 40 series and later) | 53 of 53 streams |
+
+Measured on an RTX 4060 Laptop (driver 616.64, WSL 2) against FFmpeg 8.0.1;
+the streams also decode in `rusty_h264` / `rusty_h265` / `rusty_av1d` to the
+same frames as FFmpeg's decoder. Not yet: VBR/CBR, Windows, the CLI flags.
 
 ## In flight
 
