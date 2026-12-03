@@ -37,7 +37,7 @@ Media decoders are where memory-safety bugs live: they parse untrusted bytes at 
 
 | Gate | Evidence |
 |---|---|
-| **Conformance** | **VP9:** all 315 libvpx vectors bit-exact, checked in CI. **HEVC:** 147/147 JCT-VC streams bit-exact. **AV2:** a 47-clip corpus byte-identical to AOM's `avmdec`. **H.264:** 35/35 openh264 conformance streams bit-exact against `h264dec`, and our encoder's output decodes bit-exactly in FFmpeg at QP 0–51. **AAC:** all 83 non-USAC ISO/IEC 14496-26 streams within 1 LSB of FFmpeg, re-checked in CI against FATE. **MP3:** bit-exact against FFmpeg; Layer I/II within 1 LSB of the ISO vectors. |
+| **Conformance** | **VP9:** all 315 libvpx vectors bit-exact, checked in CI. **HEVC:** 147/147 JCT-VC streams bit-exact. **AV2:** a 47-clip corpus byte-identical to AOM's `avmdec`. **H.264:** 35/35 openh264 conformance streams bit-exact against `h264dec`, and our encoder's output decodes bit-exactly in FFmpeg at QP 0–51. **AAC:** all 83 non-USAC ISO/IEC 14496-26 streams within 1 LSB of FFmpeg, re-checked in CI against FATE. **MP3:** bit-exact against FFmpeg; Layer I/II within 1 LSB of the ISO vectors. **NVENC (GPU):** byte-identical to FFmpeg's `h264_nvenc` on 42/42 streams and to `hevc_nvenc` on 46/46, with a further 11/11 HEVC streams in an independent run. |
 | **Hostile input** | **VP9:** 50,000 malformed streams per CI run, none may panic. **JPEG:** 117,120 mutated decodes, 0 panics. **PNG:** 175/175 pngsuite files plus 2,100 mutated inputs, 0 panics. **AAC and MP3:** cargo-fuzz corpus replay on every change, plus nightly fuzz sessions. |
 | **Damaged files** | **Our sweep:** 824 damaged audio files (truncated, bit-flipped, zeroed blocks), decoded side by side with symphonia. We recover at least as much audio on every one, and more on 184. **Independent check:** a paired run by ArtCraft over 434 files, 235 of them damaged ([#125](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/125)). Its one shortfall is fixed in 0.6.3. |
 | **Memory safety** | Safe Rust on the core path. The H.264 and HEVC codec cores are `#![forbid(unsafe_code)]`. SIMD is isolated behind runtime dispatch, and each kernel keeps a scalar twin as its test oracle. Miri runs on the AAC and MP3 libraries. |
@@ -59,6 +59,33 @@ Each comparison runs on one pinned core with paired, interleaved runs and the sa
 | **HEVC decode** | **1.37×** on weighted prediction; parity on deblocking-heavy and 10-bit streams; **0.80–0.86×** on mainstream 8-bit inter |
 | **MP3 decode** | **1.24×** on 1 core and **1.39×** on 2, at lower total CPU |
 | **VP9** | younger, still being optimized: decode about 0.2×, encode about 0.3× at about +36% bitrate (both measured on 0.1) |
+| **H.264 GPU encode** (NVENC, vs `h264_nvenc`) | **1.25× faster** at 1080p P1 with **33% less CPU**, byte-identical output. See below. |
+
+## GPU encoding with NVENC
+
+[`rusty_nvenc`](https://crates.io/crates/rusty_nvenc) drives NVIDIA's NVENC hardware encoder from pure Rust. It has no C headers, no `bindgen`, no `-sys` crate and no C toolchain in the build. The driver library is loaded at run time, and its interface is hand-written Rust whose layout is proven against NVIDIA's header.
+
+- **Codecs:** H.264 and HEVC (Main, and Main 10 from 10-bit P010 input), at constant QP, on Linux. AV1 is in progress.
+- **Compliance:** the streams are **byte-identical to FFmpeg's** at matched settings. NVENC is deterministic, so this is an exact check rather than a quality score. Each stream is also decoded by our own decoder (`rusty_h264` / `rusty_h265`), and FFmpeg's decode matches it frame for frame.
+- **Speed:** the encoded pictures come from the same NVIDIA silicon as FFmpeg's. What we compete on is everything around the chip: uploading frames, submitting work, collecting output. Our pipeline overlaps the next frame's upload with the GPU's encode of the current one.
+- **Safety:** every driver or platform failure is a typed error, never a panic. Teardown order is enforced by the types, so a dropped encoder cannot free buffers the driver still holds.
+
+| Gate | Result |
+|---|---|
+| Byte-identical to `ffmpeg -c:v h264_nvenc` (presets, profiles, B-frames, QPs, GOPs, sizes) | **42 of 42** |
+| Byte-identical to `ffmpeg -c:v hevc_nvenc` (P1–P7, 0–5 B-frames, Main and Main 10, 322x242 to 1080p) | **46 of 46**, plus **11 of 11** in an independent run |
+| Drop the encoder mid-stream: 100 fresh processes, plus randomised drop points | no crash |
+| Open, encode and close 1,000 times | process memory, GPU memory and file descriptors flat |
+
+Speed against FFmpeg's `h264_nvenc`: whole process, pinned to one core, 8 interleaved rounds, with an FFmpeg-against-FFmpeg pair in each round as the noise floor. Output was discarded, after checking that the bytes matched.
+
+| 1080p cell | Wall time vs FFmpeg | CPU time vs FFmpeg |
+|---|---|---|
+| P1, no B-frames | **1.25× faster** (8 of 8 rounds) | **33% less** |
+| P4, 2 B-frames | **1.12× faster** (7 of 8) | **38% less** |
+| P7, 2 B-frames | **1.04× faster** (8 of 8) | **33% less** |
+
+HEVC, measured on a loaded machine, was faster in 6–7 of 8 rounds; read that only as "not slower". All numbers are from an RTX 4060 Laptop GPU under WSL 2 (driver 616.64); native Linux and other GPUs have not been measured yet. The full tables and method are in the [crate README](crates/rusty_nvenc/README.md).
 
 ## Codecs and formats
 
@@ -80,6 +107,7 @@ Every backend is pure Rust with no C/C++ FFI, and every container (de)muxer is o
 | PCM, G.711, MS/IMA ADPCM | ✅ | ✅ PCM | in-house |
 | PNG, JPEG, WebP | ✅ | ✅ | [`rusty_png`](https://crates.io/crates/rusty_png), [`rusty_jpeg`](https://crates.io/crates/rusty_jpeg), [`rusty_webp`](https://crates.io/crates/rusty_webp) |
 | GIF · JPEG XL | ✅ | ✅ GIF | `gif` · `jxl-oxide` |
+| H.264, HEVC on NVIDIA GPUs (NVENC) | | ✅ | [`rusty_nvenc`](https://crates.io/crates/rusty_nvenc): Rust down to NVIDIA's driver; library only, not yet in the CLI |
 
 **Containers:**
 - **Demux and mux:** MP4/MOV (including fragmented read), Matroska/WebM, Ogg, WAV (RF64/BW64), FLAC, AVI, IVF, AVIF and the image formats.
