@@ -23,6 +23,7 @@ The plan is `docs/plans/nvenc-enc.md` (section 5.1); the result is
 | `gate_matrix.sh` | Hardware: runs `gate.sh` over a directory of clips and a set of settings, one line per cell. |
 | `nalcmp.py` | Compares two H.264 or HEVC streams NAL unit by NAL unit: are the pictures different, or only the headers around them? |
 | `caps_vs_ffmpeg.sh` | Hardware: checks each capability `rusty_nvenc` reports against what FFmpeg's NVENC encoders accept on the same GPU. |
+| `fakedrv/` | Speed work: a stand-in for `libnvidia-encode.so.1` and `libcuda.so.1` (trivial, deterministic, in-process) so callgrind counts only `rusty_nvenc`'s own instructions; run `examples/nvenc_census.rs` against it with `LD_LIBRARY_PATH`. Not a workspace member. |
 
 `layout_dump.c` also includes `dynlink_cuda.h` from the same checkout, for the one CUDA struct
 the crate passes to `libcuda` (`CUDA_MEMCPY2D`).
