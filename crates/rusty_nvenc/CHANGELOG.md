@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.2.0...rusty_nvenc-v0.3.0) - 2026-12-03
+
+### Added
+
+- *(rusty_nvenc)* [**breaking**] HEVC encode, Main and Main 10 from P010 ([#276](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/276))
+- `Config::hevc(width, height)` and `HevcOptions` (picture timing SEI, slices, access unit delimiters). Output is byte-identical to FFmpeg's `hevc_nvenc` with the recipe in the README.
+- 10-bit input: `PixelFormat::{Nv12, P010}`, `Config::pixel_format`, `Encoder::pixel_format()`, `P010Frame` and `Frame::from_p010`. P010 with `Profile::Auto` encodes HEVC Main 10.
+- Capability checks for the requested profile and for 10-bit encode, each reported as `UnsupportedConfig`.
+
+### Changed
+
+- `CodecCapabilities::supports_size` treats the driver's reported minimum size as exclusive for H.264 and HEVC; the driver refuses exactly that size. AV1 is unchanged.
+
+### Migrating from 0.2
+
+- `Frame` is now `Frame<'a, S = u8>`, generic over a sealed sample type. Code that writes `Frame` or calls `Frame::from_nv12` compiles unchanged.
+- `Encoder::send_frame` and `Encoder::encode` take a type parameter. Calls infer it; only code that names these methods as function pointers, or that turbofishes them, needs `::<u8>`.
+- For 10-bit input, set `pixel_format: PixelFormat::P010` on a `Config::hevc` and pass `P010Frame`s. Strides count samples, not bytes.
+
 ## [0.2.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.1.0...rusty_nvenc-v0.2.0) - 2026-12-03
 
 ### Added
