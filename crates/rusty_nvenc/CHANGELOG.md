@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - *(rusty_nvenc)* [**breaking**] overlap upload and encode (output delay), decode timestamps ([#274](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/274))
+- `Packet::dts`: decode timestamps, the input-order timestamps shifted back by the B-frame count (B6, first part).
+- `Config::output_delay` and `Encoder::output_delay()`: how many finished pictures are kept back so the next upload overlaps the GPU's encode.
+
+### Performance
+
+- 1080p p1 whole process: 1.40x of `ffmpeg -c:v h264_nvenc`'s wall time down to 0.80x, at byte-identical output (p4 with 2 B-frames 0.89x, p7 0.96x; CPU 0.62-0.67x). Measured under WSL 2 on an RTX 4060.
+
+### Migrating from 0.1
+
+- `encode()` now returns `None` for the first two frames under the high-quality tuning, even without B-frames. Set `config.output_delay = Some(0)` for the 0.1.0 timing; the low-latency tunings already default to 0.
+- `Packet` and `H264Options` are `#[non_exhaustive]`: `Packet` is only made by the encoder, and `H264Options` is changed field by field on `config.h264`.
 
 ## [0.1.0] - 2026-12-02
 
