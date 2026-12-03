@@ -904,6 +904,17 @@ impl<'s> InputSurface<'s> {
             }
         };
         let row = width * bytes;
+        if y_pitch == uv_pitch {
+            // One buffer holding the luma rows and then the chroma rows at
+            // one pitch (what `Frame::from_nv12` and `from_p010` make):
+            // one driver call for both planes instead of two.
+            if let Some(result) = self
+                .buffer
+                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height)
+            {
+                return result;
+            }
+        }
         self.buffer
             .copy_rows_from_host(frame.y, y_pitch, 0, row, height)?;
         self.buffer

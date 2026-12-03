@@ -483,6 +483,69 @@ impl DeviceBuffer<'_> {
         });
         check("cuMemcpy2D_v2", code)
     }
+
+    /// Copies a 4:2:0 picture whose two planes sit one after the other in
+    /// host memory at one pitch (`uv` starts exactly `luma_rows` pitches
+    /// after `y`) with ONE driver call: `luma_rows` rows from `y`, then
+    /// `luma_rows / 2` rows from `uv`, into buffer rows from 0.
+    ///
+    /// `None` when the planes are not laid out that way or anything does
+    /// not fit; the caller then copies each plane with
+    /// [`DeviceBuffer::copy_rows_from_host`], which reports any error.
+    pub(crate) fn copy_adjacent_planes_from_host<T: Sample>(
+        &mut self,
+        y: &[T],
+        uv: &[T],
+        pitch: usize,
+        width_bytes: usize,
+        luma_rows: usize,
+    ) -> Option<Result<(), Error>> {
+        let chroma_rows = luma_rows / 2;
+        let rows = luma_rows.checked_add(chroma_rows)?;
+        let fits = width_bytes <= self.width_bytes && rows <= self.rows;
+        let y_needed = host_bytes_needed(pitch, width_bytes, luma_rows)?;
+        let uv_needed = host_bytes_needed(pitch, width_bytes, chroma_rows)?;
+        let adjacent = (y.as_ptr() as usize)
+            .checked_add(luma_rows.checked_mul(pitch)?)
+            .is_some_and(|end| end == uv.as_ptr() as usize);
+        if !fits
+            || !adjacent
+            || core::mem::size_of_val(y) < y_needed
+            || core::mem::size_of_val(uv) < uv_needed
+        {
+            return None;
+        }
+        let mut copy = CUDA_MEMCPY2D::ZERO;
+        copy.srcMemoryType = abi::CU_MEMORYTYPE_HOST;
+        copy.srcHost = y.as_ptr().cast();
+        copy.srcPitch = pitch;
+        copy.dstMemoryType = abi::CU_MEMORYTYPE_DEVICE;
+        copy.dstDevice = self.ptr;
+        copy.dstPitch = self.pitch;
+        copy.WidthInBytes = width_bytes;
+        copy.Height = rows;
+        let _current = match self.cuda.make_current() {
+            Ok(current) => current,
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: `copy` has the layout `cuMemcpy2D` expects (proven in
+        // `abi::layout`). The driver reads `width_bytes` bytes at
+        // `y + r * pitch` for each row `r < rows`, and nothing else. For
+        // `r < luma_rows` those bytes lie inside `y` (its length covers
+        // `(luma_rows - 1) * pitch + width_bytes`, checked above). For the
+        // rest, `y + r * pitch` is `uv + (r - luma_rows) * pitch` (`uv`
+        // starts exactly `luma_rows * pitch` bytes after `y`, checked
+        // above), so they lie inside `uv` (its length covers
+        // `(chroma_rows - 1) * pitch + width_bytes`). Both slices stay
+        // borrowed for the whole synchronous call; the bytes between the
+        // end of a luma row and the next row are never read. Rows
+        // `0..rows` of this buffer exist and are at least `width_bytes`
+        // wide (checked above). The context is current (guard above).
+        let code = time(Stage::Upload, || unsafe {
+            (self.cuda.api.memcpy_2d)(&copy)
+        });
+        Some(check("cuMemcpy2D_v2", code))
+    }
 }
 
 impl Drop for DeviceBuffer<'_> {
