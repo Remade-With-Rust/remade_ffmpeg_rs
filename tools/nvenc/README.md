@@ -19,7 +19,7 @@ The plan is `docs/plans/nvenc-enc.md` (section 5.1); the result is
 | `dump.ps1` | Windows: build with MSVC `cl`, write the Windows dump. |
 | `census.py` | Prints the tables of `docs/plans/nvenc-abi-census.md` from the two dumps. |
 | `poison.sh` | Breaks one thing at a time in the Rust definitions and confirms the build fails each time. |
-| `gate.sh` | Hardware: the stream gates of the plan's section 5.2 for one clip (our decoder, FFmpeg's decoder, PSNR, frame accounting, determinism, and the same encode through `ffmpeg -c:v h264_nvenc`). |
+| `gate.sh` | Hardware: the stream gates of the plan's section 5.2 for one clip, H.264 or HEVC (`CODEC=hevc`, Main 10 from a P010 clip) (our decoder, FFmpeg's decoder, PSNR, frame accounting, determinism, and the same encode through `ffmpeg -c:v h264_nvenc` or `hevc_nvenc`). |
 | `gate_matrix.sh` | Hardware: runs `gate.sh` over a directory of clips and a set of settings, one line per cell. |
 | `nalcmp.py` | Compares two H.264 or HEVC streams NAL unit by NAL unit: are the pictures different, or only the headers around them? |
 | `caps_vs_ffmpeg.sh` | Hardware: checks each capability `rusty_nvenc` reports against what FFmpeg's NVENC encoders accept on the same GPU. |
