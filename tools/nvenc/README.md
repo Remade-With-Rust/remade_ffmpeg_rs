@@ -21,7 +21,7 @@ The plan is `docs/plans/nvenc-enc.md` (section 5.1); the result is
 | `poison.sh` | Breaks one thing at a time in the Rust definitions and confirms the build fails each time. |
 | `gate.sh` | Hardware: the stream gates of the plan's section 5.2 for one clip (our decoder, FFmpeg's decoder, PSNR, frame accounting, determinism, and the same encode through `ffmpeg -c:v h264_nvenc`). |
 | `gate_matrix.sh` | Hardware: runs `gate.sh` over a directory of clips and a set of settings, one line per cell. |
-| `nalcmp.py` | Compares two H.264 streams NAL unit by NAL unit: are the pictures different, or only the headers around them? |
+| `nalcmp.py` | Compares two H.264 or HEVC streams NAL unit by NAL unit: are the pictures different, or only the headers around them? |
 | `caps_vs_ffmpeg.sh` | Hardware: checks each capability `rusty_nvenc` reports against what FFmpeg's NVENC encoders accept on the same GPU. |
 
 `layout_dump.c` also includes `dynlink_cuda.h` from the same checkout, for the one CUDA struct

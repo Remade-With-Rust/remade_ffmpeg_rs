@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
-"""Compare two H.264 Annex B streams NAL unit by NAL unit.
+"""Compare two H.264 or HEVC Annex B streams NAL unit by NAL unit.
 
 Developer tool for the NVENC gates (tools/nvenc/gate.sh), never part of the
 build. It answers the question a plain `cmp` cannot: when two encoders'
 streams differ, is it the pictures (slice data) or only the headers and SEI
 around them?
 
-usage: python3 -I nalcmp.py <a.h264> <b.h264>
+usage: python3 -I nalcmp.py [--hevc] <a.h264> <b.h264>
+
+HEVC is assumed with --hevc, or when either file name ends in .hevc or .h265.
 """
 import hashlib
 import sys
 
-NAMES = {1: "slice", 5: "IDR slice", 6: "SEI", 7: "SPS", 8: "PPS", 9: "AUD", 12: "filler"}
+H264 = {
+    "names": {1: "slice", 5: "IDR slice", 6: "SEI", 7: "SPS", 8: "PPS", 9: "AUD", 12: "filler"},
+    "type": lambda u: u[0] & 0x1F,
+    "slice": lambda t: t in (1, 5),
+    "sets": (7, 8),
+}
+HEVC = {
+    "names": {0: "TRAIL_N", 1: "TRAIL_R", 19: "IDR_W_RADL", 20: "IDR_N_LP", 21: "CRA",
+              32: "VPS", 33: "SPS", 34: "PPS", 35: "AUD", 38: "filler", 39: "prefix SEI",
+              40: "suffix SEI"},
+    "type": lambda u: (u[0] >> 1) & 0x3F,
+    "slice": lambda t: t < 32,
+    "sets": (32, 33, 34),
+}
+CODEC = H264
+NAMES = H264["names"]
 
 
 def nals(path):
@@ -35,7 +52,7 @@ def nals(path):
 def summary(units):
     counts = {}
     for u in units:
-        t = u[0] & 0x1F
+        t = CODEC["type"](u)
         n, size = counts.get(t, (0, 0))
         counts[t] = (n + 1, size + len(u))
     return ", ".join(
@@ -44,11 +61,17 @@ def summary(units):
 
 
 def main():
-    a, b = nals(sys.argv[1]), nals(sys.argv[2])
+    global CODEC, NAMES
+    args = [x for x in sys.argv[1:] if x != "--hevc"]
+    if "--hevc" in sys.argv or any(x.endswith((".hevc", ".h265")) for x in args):
+        CODEC = HEVC
+        NAMES = HEVC["names"]
+    kind, is_slice = CODEC["type"], CODEC["slice"]
+    a, b = nals(args[0]), nals(args[1])
     print(f"a: {summary(a)}")
     print(f"b: {summary(b)}")
-    sa = [u for u in a if u[0] & 0x1F in (1, 5)]
-    sb = [u for u in b if u[0] & 0x1F in (1, 5)]
+    sa = [u for u in a if is_slice(kind(u))]
+    sb = [u for u in b if is_slice(kind(u))]
     same = sum(1 for x, y in zip(sa, sb) if x == y)
     print(f"slices: {len(sa)} vs {len(sb)}; {same} byte-identical in order")
     for i, (x, y) in enumerate(zip(sa, sb)):
@@ -59,9 +82,9 @@ def main():
                 f"first differing byte {common}"
             )
             break
-    for t in (7, 8):
-        xa = [u for u in a if u[0] & 0x1F == t]
-        xb = [u for u in b if u[0] & 0x1F == t]
+    for t in CODEC["sets"]:
+        xa = [u for u in a if kind(u) == t]
+        xb = [u for u in b if kind(u) == t]
         if xa and xb:
             verdict = "identical" if xa[0] == xb[0] else "different"
             print(f"{NAMES[t]}: {verdict} ({xa[0].hex()} vs {xb[0].hex()})")
