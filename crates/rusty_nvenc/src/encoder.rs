@@ -416,6 +416,10 @@ impl Encoder {
                 reason: "an input surface on the free list was not idle",
             });
         };
+        // One context push for the upload, the map and the encode, instead
+        // of one each. If it fails, each call pushes (and reports) on its
+        // own, as without it.
+        let _current = surface.session().cuda().make_current().ok();
         if let Err(e) = surface.upload(frame) {
             slot.idle = Some(surface);
             return Err(e);

@@ -22,6 +22,7 @@
 //! the guard drops, also on unwind. So [`CudaContext`] is `Send` and `Sync`,
 //! and it does not matter which thread created it, uses it or drops it.
 
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -300,14 +301,29 @@ impl CudaContext {
 
     /// Makes this context current on the calling thread until the guard
     /// drops, which restores the thread's previous context.
+    ///
+    /// Inside another guard of the same context on the same thread it is
+    /// free: the context is already on top of the thread's stack (guards
+    /// nest as scopes do), so nothing is pushed and the inner guard pops
+    /// nothing. That lets one guard around a whole frame stand for the
+    /// guards of every call made inside it.
     pub(crate) fn make_current(&self) -> Result<CurrentGuard<'_>, Error> {
+        let context = self.context.as_ptr();
+        if PUSHED.with(Cell::get) == context {
+            return Ok(CurrentGuard {
+                cuda: self,
+                previous: None,
+                _not_send: PhantomData,
+            });
+        }
         // SAFETY: `self.context` is a live context (destroyed only in `drop`).
         let code = time(Stage::ContextPush, || unsafe {
-            (self.api.ctx_push)(self.context.as_ptr())
+            (self.api.ctx_push)(context)
         });
         check("cuCtxPushCurrent_v2", code)?;
         Ok(CurrentGuard {
             cuda: self,
+            previous: Some(PUSHED.with(|pushed| pushed.replace(context))),
             _not_send: PhantomData,
         })
     }
@@ -376,17 +392,33 @@ impl core::fmt::Debug for CudaContext {
     }
 }
 
+thread_local! {
+    /// The context the innermost live [`CurrentGuard`] of this thread pushed
+    /// (null when none is live). While it is set, that context is on top of
+    /// the thread's context stack: guards nest as scopes do, and every push
+    /// a guard makes is popped, and this restored, when it drops.
+    static PUSHED: Cell<CuContext> = const { Cell::new(core::ptr::null_mut()) };
+}
+
 /// Keeps a [`CudaContext`] current on the thread that made the guard; pops
 /// it on drop.
 ///
 /// It is not `Send`: the pop must happen on the thread that pushed.
 pub(crate) struct CurrentGuard<'a> {
     cuda: &'a CudaContext,
+    /// What [`PUSHED`] held before this guard pushed; `None` when an outer
+    /// guard had already made the context current and this one pushed
+    /// nothing.
+    previous: Option<CuContext>,
     _not_send: PhantomData<*mut ()>,
 }
 
 impl Drop for CurrentGuard<'_> {
     fn drop(&mut self) {
+        let Some(previous) = self.previous else {
+            return;
+        };
+        PUSHED.with(|pushed| pushed.set(previous));
         let mut popped: CuContext = core::ptr::null_mut();
         // SAFETY: writes one `CUcontext` through a pointer to a live local.
         // This runs on the thread that pushed (the guard is not `Send`), and

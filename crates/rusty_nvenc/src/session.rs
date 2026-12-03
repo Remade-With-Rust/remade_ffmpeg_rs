@@ -875,6 +875,11 @@ pub(crate) struct InputSurface<'s> {
 }
 
 impl<'s> InputSurface<'s> {
+    /// The session the surface belongs to.
+    pub(crate) fn session(&self) -> &'s Session {
+        self.session
+    }
+
     /// The row pitch of the device memory, in bytes.
     pub(crate) fn pitch(&self) -> u32 {
         self.pitch
