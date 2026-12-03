@@ -469,7 +469,9 @@ impl DeviceBuffer<'_> {
         // call. It writes rows `dst_row..dst_row + rows` of this buffer,
         // which exist and are at least `width_bytes` wide (checked above).
         // The context that owns the buffer is current (guard above).
-        let code = time(Stage::Upload, || unsafe { (self.cuda.api.memcpy_2d)(&copy) });
+        let code = time(Stage::Upload, || unsafe {
+            (self.cuda.api.memcpy_2d)(&copy)
+        });
         check("cuMemcpy2D_v2", code)
     }
 }

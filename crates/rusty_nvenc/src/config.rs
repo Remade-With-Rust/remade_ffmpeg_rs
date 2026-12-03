@@ -215,7 +215,10 @@ impl Config {
         if self.h264.slices == Some(0) {
             return invalid("a picture has at least one slice");
         }
-        if self.output_delay.is_some_and(|d| d > Self::MAX_OUTPUT_DELAY) {
+        if self
+            .output_delay
+            .is_some_and(|d| d > Self::MAX_OUTPUT_DELAY)
+        {
             return invalid("the output delay is at most 32 pictures");
         }
         if self.gop_length == Some(0) {
