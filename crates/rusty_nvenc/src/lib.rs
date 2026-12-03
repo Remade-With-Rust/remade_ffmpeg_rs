@@ -9,8 +9,8 @@
 //!
 //! # Status
 //!
-//! Early: 0.1 is a Linux-only H.264 encode path, validated at constant QP.
-//! The API is unstable.
+//! Early: a Linux-only H.264 and HEVC encode path, validated at constant
+//! QP. The API is unstable.
 //!
 //! - [`abi`]: the NVENC API 12.1 structs, enums, GUIDs and version constants,
 //!   each checked at compile time against the real header's layout.
@@ -20,13 +20,12 @@
 //!   frames are uploaded to.
 //! - `Session`: an encode session, and what the GPU's encoder can do
 //!   ([`CodecCapabilities`]).
-//! - [`Encoder`]: H.264 at constant QP from NV12 frames, in synchronous
-//!   mode.
+//! - [`Encoder`]: H.264 and HEVC at constant QP, from 8-bit NV12 frames, or
+//!   for HEVC Main 10 from 10-bit P010 frames ([`P010Frame`]).
 //!
-//! Not here yet: HEVC and AV1 encoding (their definitions and capability
-//! queries are present), bitrate rate control, decode timestamps for B-frame
-//! streams, and Windows (the loader is a stub there). Nothing is tuned for
-//! speed yet.
+//! Not here yet: AV1 encoding (its definitions and capability queries are
+//! present), bitrate rate control, 4:4:4 and lossless, and Windows (the
+//! loader is a stub there).
 //!
 //! # Platforms
 //!
@@ -62,6 +61,25 @@
 //! while let Some(packet) = encoder.receive_packet()? {
 //!     stream.extend_from_slice(&packet.data);
 //! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! HEVC is the same with [`Config::hevc`]; for 10-bit input set
+//! [`Config::pixel_format`] to [`PixelFormat::P010`] and send
+//! [`P010Frame`]s (16-bit samples, the ten bits in the high bits):
+//!
+//! ```no_run
+//! use rusty_nvenc::{Config, Encoder, Frame, PixelFormat};
+//!
+//! # fn main() -> Result<(), rusty_nvenc::Error> {
+//! let (width, height) = (1920, 1080);
+//! let mut config = Config::hevc(width, height);
+//! config.pixel_format = PixelFormat::P010; // Main 10
+//! let mut encoder = Encoder::new(&config)?;
+//! let p010 = vec![512u16 << 6; (width * height * 3 / 2) as usize];
+//! let frame = Frame::from_p010(&p010, width, height, 0)?;
+//! let _ = encoder.encode(&frame)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -128,7 +146,10 @@ mod timestamps;
 pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 #[cfg(feature = "fault-injection")]
 pub use config::Fault;
-pub use config::{Config, EntropyCoding, Frame, H264Options, Packet, PictureType, RateControl};
+pub use config::{
+    Config, EntropyCoding, Frame, H264Options, HevcOptions, P010Frame, Packet, PictureType,
+    PixelFormat, RateControl, Sample,
+};
 pub use error::{Error, Status};
 pub use loader::Driver;
 pub use version::ApiVersion;

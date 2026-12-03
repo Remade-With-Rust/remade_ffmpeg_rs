@@ -6,9 +6,67 @@
 //! `NV_ENC_CONFIG`. It makes no driver call, so it is unit-tested without a
 //! GPU.
 
-use crate::abi::{self, NV_ENC_CONFIG, NV_ENC_CONFIG_H264, NV_ENC_PIC_TYPE, NV_ENC_QP};
+use crate::abi::{
+    self, NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_CONFIG_H264, NV_ENC_CONFIG_HEVC,
+    NV_ENC_PIC_TYPE, NV_ENC_QP,
+};
 use crate::caps::{Codec, Preset, Profile, Tuning};
 use crate::Error;
+
+/// The layout of the frames an encoder takes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    /// 8-bit 4:2:0: a luma plane, then one plane of interleaved Cb/Cr
+    /// samples at half resolution each way. Frames are [`Frame`]s of `u8`.
+    Nv12,
+    /// 10-bit 4:2:0 in 16-bit samples, laid out as NV12, each sample's ten
+    /// significant bits in the high bits (the low six are ignored). FFmpeg's
+    /// `p010le`, NVENC's `NV_ENC_BUFFER_FORMAT_YUV420_10BIT`. Frames are
+    /// [`P010Frame`]s (`Frame` of `u16`). HEVC only; it encodes Main 10.
+    P010,
+}
+
+impl PixelFormat {
+    /// The sample type of the format's frames, in bytes.
+    #[must_use]
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+
+    /// The driver's buffer format for it.
+    #[must_use]
+    pub const fn to_abi(self) -> NV_ENC_BUFFER_FORMAT {
+        match self {
+            Self::Nv12 => abi::NV_ENC_BUFFER_FORMAT_NV12,
+            Self::P010 => abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+
+/// A sample type a [`Frame`] can hold: `u8` for [`PixelFormat::Nv12`],
+/// `u16` for [`PixelFormat::P010`]. Sealed: no other type implements it.
+pub trait Sample: Copy + sealed::Sealed + 'static {
+    /// The pixel format whose frames have samples of this type.
+    const FORMAT: PixelFormat;
+}
+
+impl Sample for u8 {
+    const FORMAT: PixelFormat = PixelFormat::Nv12;
+}
+
+impl Sample for u16 {
+    const FORMAT: PixelFormat = PixelFormat::P010;
+}
 
 /// How the encoder spends bits.
 ///
@@ -70,6 +128,21 @@ pub struct H264Options {
     pub slices: Option<u32>,
 }
 
+/// HEVC-specific settings. `None` leaves the preset's choice in place.
+///
+/// Set fields on the `hevc` field of a [`Config`]; new settings are added
+/// without a breaking release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct HevcOptions {
+    /// Whether each picture carries a picture timing SEI message.
+    pub picture_timing_sei: Option<bool>,
+    /// The number of slices per picture.
+    pub slices: Option<u32>,
+    /// Whether each access unit starts with an access unit delimiter.
+    pub access_unit_delimiters: Option<bool>,
+}
+
 /// A deliberate mistake in what is sent to the driver, for the negative
 /// controls of the test suite: each one must end in a typed error or in a
 /// stream whose quality gate fails, never in a stream that passes.
@@ -92,16 +165,24 @@ pub enum Fault {
     PicParamsPitch(u32),
     /// Register the NV12 surfaces as planar IYUV.
     RegisterAsIyuv,
+    /// Send this `pixelBitDepthMinus8` in the HEVC configuration instead of
+    /// the one the pixel format needs.
+    HevcBitDepthMinus8(u32),
 }
 
 /// Everything needed to start an encoder.
 ///
-/// Build one with [`Config::h264`] and change the public fields.
+/// Build one with [`Config::h264`] or [`Config::hevc`] and change the public
+/// fields.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Config {
-    /// The codec. Only [`Codec::H264`] encodes so far.
+    /// The codec: [`Codec::H264`] or [`Codec::Hevc`]. AV1 does not encode
+    /// yet.
     pub codec: Codec,
+    /// The layout of the frames the encoder takes. [`PixelFormat::P010`]
+    /// (10-bit) is for HEVC only.
+    pub pixel_format: PixelFormat,
     /// Frame width in pixels. Must be even.
     pub width: u32,
     /// Frame height in pixels. Must be even.
@@ -113,7 +194,8 @@ pub struct Config {
     /// What the preset is tuned for. [`Tuning::Lossless`] is refused for
     /// now: it needs settings this crate does not make yet.
     pub tuning: Tuning,
-    /// Profile; [`Profile::Auto`] lets the driver choose.
+    /// Profile; [`Profile::Auto`] lets the driver choose, except that 10-bit
+    /// input always encodes [`Profile::HevcMain10`].
     pub profile: Profile,
     /// Rate control.
     pub rate_control: RateControl,
@@ -122,8 +204,10 @@ pub struct Config {
     pub gop_length: Option<u32>,
     /// Consecutive B-frames; `None` keeps the preset's.
     pub b_frames: Option<u32>,
-    /// H.264 settings.
+    /// H.264 settings. Must be left at their defaults for another codec.
     pub h264: H264Options,
+    /// HEVC settings. Must be left at their defaults for another codec.
+    pub hevc: HevcOptions,
     /// How many pictures the encoder keeps back while the GPU works on
     /// them: `Encoder::receive_packet` hands a picture out only once this
     /// many newer ones have been started. `None` is
@@ -169,6 +253,7 @@ impl Config {
     pub fn h264(width: u32, height: u32) -> Self {
         Self {
             codec: Codec::H264,
+            pixel_format: PixelFormat::Nv12,
             width,
             height,
             frame_rate: (30, 1),
@@ -179,10 +264,37 @@ impl Config {
             gop_length: None,
             b_frames: None,
             h264: H264Options::default(),
+            hevc: HevcOptions::default(),
             output_delay: None,
             device: 0,
             #[cfg(feature = "fault-injection")]
             fault: None,
+        }
+    }
+
+    /// HEVC at `width` by `height` from 8-bit NV12 frames, with the same
+    /// defaults as [`Config::h264`]: preset P4, high-quality tuning, the
+    /// driver's choice of profile, 30 frames per second, constant QP 23, and
+    /// the preset's own keyframe distance and B-frame count.
+    ///
+    /// For 10-bit input set [`Config::pixel_format`] to
+    /// [`PixelFormat::P010`]; the stream is then Main 10.
+    #[must_use]
+    pub fn hevc(width: u32, height: u32) -> Self {
+        Self {
+            codec: Codec::Hevc,
+            ..Self::h264(width, height)
+        }
+    }
+
+    /// The profile the encoder asks the driver for: the configured one, or
+    /// for 10-bit input with [`Profile::Auto`], [`Profile::HevcMain10`] (the
+    /// driver's own choice would not follow the input's bit depth).
+    #[must_use]
+    pub fn effective_profile(&self) -> Profile {
+        match (self.profile, self.pixel_format) {
+            (Profile::Auto, PixelFormat::P010) => Profile::HevcMain10,
+            (profile, _) => profile,
         }
     }
 
@@ -193,8 +305,8 @@ impl Config {
     /// [`Error::InvalidConfig`] naming the first problem found.
     pub fn validate(&self) -> Result<(), Error> {
         let invalid = |reason| Err(Error::InvalidConfig { reason });
-        if self.codec != Codec::H264 {
-            return invalid("only H.264 can be encoded so far");
+        if !matches!(self.codec, Codec::H264 | Codec::Hevc) {
+            return invalid("only H.264 and HEVC can be encoded so far");
         }
         if self.tuning == Tuning::Lossless {
             return invalid("lossless encoding is not supported yet");
@@ -213,11 +325,25 @@ impl Config {
             inter_p,
             inter_b,
         } = self.rate_control;
-        if intra.max(inter_p).max(inter_b) > H264_MAX_QP {
-            return invalid("an H.264 QP is at most 51");
+        if intra.max(inter_p).max(inter_b) > MAX_QP {
+            return invalid("a QP is at most 51");
         }
-        if self.h264.slices == Some(0) {
+        if self.h264.slices == Some(0) || self.hevc.slices == Some(0) {
             return invalid("a picture has at least one slice");
+        }
+        if self.codec != Codec::H264 && self.h264 != H264Options::default() {
+            return invalid("H.264 options are set on a configuration for another codec");
+        }
+        if self.codec != Codec::Hevc && self.hevc != HevcOptions::default() {
+            return invalid("HEVC options are set on a configuration for another codec");
+        }
+        if self.pixel_format == PixelFormat::P010 {
+            if self.codec != Codec::Hevc {
+                return invalid("10-bit (P010) input is for HEVC only");
+            }
+            if !matches!(self.profile, Profile::Auto | Profile::HevcMain10) {
+                return invalid("10-bit (P010) input needs the Main 10 profile");
+            }
         }
         if self
             .output_delay
@@ -236,17 +362,30 @@ impl Config {
                 return invalid("the keyframe distance must be more than the B-frame count plus 1");
             }
         }
-        if !matches!(
-            self.profile,
-            Profile::Auto
-                | Profile::H264Baseline
-                | Profile::H264Main
-                | Profile::H264High
-                | Profile::H264High444
-                | Profile::H264ProgressiveHigh
-                | Profile::H264ConstrainedHigh
-        ) {
-            return invalid("the profile does not belong to H.264");
+        let profile_fits = match self.codec {
+            Codec::H264 => matches!(
+                self.profile,
+                Profile::Auto
+                    | Profile::H264Baseline
+                    | Profile::H264Main
+                    | Profile::H264High
+                    | Profile::H264High444
+                    | Profile::H264ProgressiveHigh
+                    | Profile::H264ConstrainedHigh
+            ),
+            _ => matches!(
+                self.profile,
+                Profile::Auto | Profile::HevcMain | Profile::HevcMain10
+            ),
+        };
+        if !profile_fits {
+            return invalid(if self.codec == Codec::H264 {
+                "the profile does not belong to H.264"
+            } else if self.profile == Profile::HevcFrext {
+                "the HEVC range extensions profile (4:4:4) is not supported yet"
+            } else {
+                "the profile does not belong to HEVC"
+            });
         }
         Ok(())
     }
@@ -260,36 +399,7 @@ impl Config {
         allow(dead_code)
     )]
     pub(crate) fn apply(&self, config: &mut NV_ENC_CONFIG, h264: &mut NV_ENC_CONFIG_H264) {
-        config.version = abi::NV_ENC_CONFIG_VER;
-        if self.profile != Profile::Auto {
-            config.profileGUID = self.profile.guid();
-        }
-        if let Some(gop) = self.gop_length {
-            config.gopLength = gop;
-        }
-        if let Some(b) = self.b_frames {
-            // `frameIntervalP` is the distance between P pictures: one more
-            // than the B-frames between them.
-            config.frameIntervalP = i32::try_from(b.saturating_add(1)).unwrap_or(i32::MAX);
-        }
-        if config.gopLength == 1 {
-            // Every picture a keyframe: the header's value for "intra only"
-            // is a P distance of 0, and there is nothing to put B-frames
-            // between. (FFmpeg does the same for `-g 1`.)
-            config.frameIntervalP = 0;
-        }
-        let RateControl::ConstQp {
-            intra,
-            inter_p,
-            inter_b,
-        } = self.rate_control;
-        config.rcParams.rateControlMode = abi::NV_ENC_PARAMS_RC_CONSTQP;
-        config.rcParams.constQP = NV_ENC_QP {
-            qpInterP: u32::from(inter_p),
-            qpInterB: u32::from(inter_b),
-            qpIntra: u32::from(intra),
-        };
-
+        self.apply_common(config);
         // Every keyframe is an IDR, and every IDR carries its parameter
         // sets, so the stream can be cut or joined at any keyframe.
         h264.idrPeriod = config.gopLength;
@@ -325,26 +435,110 @@ impl Config {
             h264.sliceModeData = slices;
         }
     }
+
+    /// Writes this configuration over a preset's `NV_ENC_CONFIG` for HEVC;
+    /// the HEVC member of the union is handed in separately, as for
+    /// [`Config::apply`].
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn apply_hevc(&self, config: &mut NV_ENC_CONFIG, hevc: &mut NV_ENC_CONFIG_HEVC) {
+        self.apply_common(config);
+        // As for H.264: every keyframe an IDR with its parameter sets.
+        hevc.idrPeriod = config.gopLength;
+        let mut bits = NV_ENC_CONFIG_HEVC::repeatSPSPPS.insert(hevc.bitfields, 1);
+        // 4:2:0, and the input's bit depth: API 12.1 has one depth for the
+        // input and the stream (FFmpeg sets the same two fields).
+        bits = NV_ENC_CONFIG_HEVC::chromaFormatIDC.insert(bits, 1);
+        let depth_minus_8 = match self.pixel_format {
+            PixelFormat::Nv12 => 0,
+            PixelFormat::P010 => 2,
+        };
+        #[cfg(feature = "fault-injection")]
+        let depth_minus_8 = match self.fault {
+            Some(Fault::HevcBitDepthMinus8(n)) => n,
+            _ => depth_minus_8,
+        };
+        bits = NV_ENC_CONFIG_HEVC::pixelBitDepthMinus8.insert(bits, depth_minus_8);
+        if let Some(on) = self.hevc.picture_timing_sei {
+            bits = NV_ENC_CONFIG_HEVC::outputPictureTimingSEI.insert(bits, u32::from(on));
+        }
+        if let Some(on) = self.hevc.access_unit_delimiters {
+            bits = NV_ENC_CONFIG_HEVC::outputAUD.insert(bits, u32::from(on));
+        }
+        hevc.bitfields = bits;
+        if let Some(slices) = self.hevc.slices {
+            // Slice mode 3: `sliceModeData` is the number of slices per picture.
+            hevc.sliceMode = 3;
+            hevc.sliceModeData = slices;
+        }
+    }
+
+    /// The codec-independent part of [`Config::apply`] and
+    /// [`Config::apply_hevc`].
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    fn apply_common(&self, config: &mut NV_ENC_CONFIG) {
+        config.version = abi::NV_ENC_CONFIG_VER;
+        let profile = self.effective_profile();
+        if profile != Profile::Auto {
+            config.profileGUID = profile.guid();
+        }
+        if let Some(gop) = self.gop_length {
+            config.gopLength = gop;
+        }
+        if let Some(b) = self.b_frames {
+            // `frameIntervalP` is the distance between P pictures: one more
+            // than the B-frames between them.
+            config.frameIntervalP = i32::try_from(b.saturating_add(1)).unwrap_or(i32::MAX);
+        }
+        if config.gopLength == 1 {
+            // Every picture a keyframe: the header's value for "intra only"
+            // is a P distance of 0, and there is nothing to put B-frames
+            // between. (FFmpeg does the same for `-g 1`.)
+            config.frameIntervalP = 0;
+        }
+        let RateControl::ConstQp {
+            intra,
+            inter_p,
+            inter_b,
+        } = self.rate_control;
+        config.rcParams.rateControlMode = abi::NV_ENC_PARAMS_RC_CONSTQP;
+        config.rcParams.constQP = NV_ENC_QP {
+            qpInterP: u32::from(inter_p),
+            qpInterB: u32::from(inter_b),
+            qpIntra: u32::from(intra),
+        };
+    }
 }
 
-/// The largest H.264 quantizer for 8-bit video.
-const H264_MAX_QP: u8 = 51;
+/// The largest quantizer NVENC takes at constant QP, for H.264 and HEVC
+/// (the driver's range at 10 bits too).
+const MAX_QP: u8 = 51;
 
-/// One 8-bit 4:2:0 picture to encode, in NV12 layout: a luma plane, then one
-/// plane of interleaved Cb/Cr samples at half resolution each way.
+/// One 4:2:0 picture to encode, in NV12 layout: a luma plane, then one plane
+/// of interleaved Cb/Cr samples at half resolution each way.
+///
+/// `S` is the sample type: `u8` for 8-bit NV12 (the default, and what
+/// [`Frame::from_nv12`] makes), `u16` for 10-bit P010 ([`P010Frame`],
+/// [`Frame::from_p010`]), whose samples hold their ten bits in the high bits.
+/// Strides count samples, so for `u8` they are bytes.
 ///
 /// The planes are borrowed. The encoder uploads them to the GPU during the
 /// call that takes the frame and keeps no reference afterwards.
 #[derive(Clone, Copy, Debug)]
-pub struct Frame<'a> {
-    /// Luma: `height` rows of `width` samples, `y_stride` bytes apart.
-    pub y: &'a [u8],
-    /// Bytes from one luma row to the next; at least `width`.
+pub struct Frame<'a, S: Sample = u8> {
+    /// Luma: `height` rows of `width` samples, `y_stride` samples apart.
+    pub y: &'a [S],
+    /// Samples from one luma row to the next; at least `width`.
     pub y_stride: usize,
-    /// Chroma: `height / 2` rows of `width / 2` Cb/Cr pairs (`width` bytes),
-    /// `uv_stride` bytes apart.
-    pub uv: &'a [u8],
-    /// Bytes from one chroma row to the next; at least `width`.
+    /// Chroma: `height / 2` rows of `width / 2` Cb/Cr pairs (`width`
+    /// samples), `uv_stride` samples apart.
+    pub uv: &'a [S],
+    /// Samples from one chroma row to the next; at least `width`.
     pub uv_stride: usize,
     /// Presentation timestamp, in any unit the caller likes; it comes back
     /// on the packet unchanged.
@@ -355,7 +549,10 @@ pub struct Frame<'a> {
     pub force_keyframe: bool,
 }
 
-impl<'a> Frame<'a> {
+/// One 10-bit 4:2:0 picture in P010 layout: [`Frame`] of 16-bit samples.
+pub type P010Frame<'a> = Frame<'a, u16>;
+
+impl<'a> Frame<'a, u8> {
     /// A frame over one contiguous NV12 buffer with no row padding: `width *
     /// height` luma bytes followed by `width * height / 2` chroma bytes.
     ///
@@ -363,6 +560,25 @@ impl<'a> Frame<'a> {
     ///
     /// [`Error::InvalidFrame`] if `data` is shorter than that.
     pub fn from_nv12(data: &'a [u8], width: u32, height: u32, pts: u64) -> Result<Self, Error> {
+        Self::split(data, width, height, pts)
+    }
+}
+
+impl<'a> Frame<'a, u16> {
+    /// A frame over one contiguous P010 buffer with no row padding: `width *
+    /// height` luma samples followed by `width * height / 2` chroma samples,
+    /// each sample's ten bits in its high bits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFrame`] if `data` is shorter than that.
+    pub fn from_p010(data: &'a [u16], width: u32, height: u32, pts: u64) -> Result<Self, Error> {
+        Self::split(data, width, height, pts)
+    }
+}
+
+impl<'a, S: Sample> Frame<'a, S> {
+    fn split(data: &'a [S], width: u32, height: u32, pts: u64) -> Result<Self, Error> {
         let (w, h) = (width as usize, height as usize);
         let luma = w.checked_mul(h);
         let total = luma.and_then(|l| l.checked_add(l / 2));
@@ -377,7 +593,7 @@ impl<'a> Frame<'a> {
                 force_keyframe: false,
             }),
             _ => Err(Error::InvalidFrame {
-                reason: "the buffer is shorter than one NV12 frame of this size",
+                reason: "the buffer is shorter than one frame of this size",
             }),
         }
     }
@@ -415,8 +631,8 @@ impl PictureType {
     }
 }
 
-/// One encoded picture: an access unit in Annex B byte-stream form for
-/// H.264.
+/// One encoded picture: an access unit in Annex B byte-stream form (H.264
+/// and HEVC).
 ///
 /// Packets come out in decode order, which differs from the order frames
 /// went in only when B-frames are on.
@@ -440,7 +656,8 @@ pub struct Packet {
     pub dts: i64,
     /// The frame's duration, as given on the [`Frame`].
     pub duration: u64,
-    /// Whether a decoder can start here (an IDR picture).
+    /// Whether a decoder can start here (an IDR picture; for HEVC an
+    /// `IDR_W_RADL` or `IDR_N_LP` one).
     pub keyframe: bool,
     /// The picture type the driver chose.
     pub picture_type: PictureType,
@@ -486,8 +703,8 @@ mod tests {
         c.height = 0;
         assert!(reason(&c).contains("non-zero"));
         c = ok.clone();
-        c.codec = Codec::Hevc;
-        assert!(reason(&c).contains("H.264"));
+        c.codec = Codec::Av1;
+        assert!(reason(&c).contains("H.264 and HEVC"));
         c = ok.clone();
         c.tuning = Tuning::Lossless;
         assert!(reason(&c).contains("lossless"));
@@ -526,6 +743,130 @@ mod tests {
         c = ok.clone();
         c.profile = Profile::HevcMain;
         assert!(reason(&c).contains("profile"));
+        c = ok.clone();
+        c.pixel_format = PixelFormat::P010;
+        assert!(reason(&c).contains("HEVC only"), "no 10-bit H.264");
+        c = ok.clone();
+        c.hevc.slices = Some(2);
+        assert!(reason(&c).contains("HEVC options"));
+    }
+
+    #[test]
+    fn hevc_validation_names_each_problem() {
+        let ok = Config::hevc(1920, 1080);
+        assert_eq!(
+            (ok.codec, ok.pixel_format),
+            (Codec::Hevc, PixelFormat::Nv12)
+        );
+        assert_eq!(ok.validate(), Ok(()));
+        let reason = |c: &Config| match c.validate() {
+            Err(Error::InvalidConfig { reason }) => reason,
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        };
+        let mut c = ok.clone();
+        for profile in [Profile::Auto, Profile::HevcMain, Profile::HevcMain10] {
+            c.profile = profile;
+            assert_eq!(c.validate(), Ok(()), "{profile:?}");
+        }
+        c.profile = Profile::H264High;
+        assert!(reason(&c).contains("does not belong to HEVC"));
+        c.profile = Profile::HevcFrext;
+        assert!(reason(&c).contains("not supported yet"));
+        c = ok.clone();
+        c.pixel_format = PixelFormat::P010;
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(c.effective_profile(), Profile::HevcMain10);
+        c.profile = Profile::HevcMain10;
+        assert_eq!(c.validate(), Ok(()));
+        c.profile = Profile::HevcMain;
+        assert!(reason(&c).contains("Main 10"), "Main is 8-bit only");
+        c = ok.clone();
+        c.h264.entropy_coding = Some(EntropyCoding::Cavlc);
+        assert!(reason(&c).contains("H.264 options"));
+        c = ok.clone();
+        c.hevc.slices = Some(0);
+        assert!(reason(&c).contains("slice"));
+        c.hevc.slices = Some(1);
+        assert_eq!(c.validate(), Ok(()));
+        c.rate_control = RateControl::const_qp(52);
+        assert!(reason(&c).contains("51"));
+        // The rules that do not depend on the codec hold for HEVC too.
+        c = ok.clone();
+        (c.gop_length, c.b_frames) = (Some(3), Some(2));
+        assert!(reason(&c).contains("B-frame count plus 1"));
+        c = ok.clone();
+        c.width = 321;
+        assert!(reason(&c).contains("even"));
+        // 8-bit input keeps the driver's choice of profile.
+        assert_eq!(ok.effective_profile(), Profile::Auto);
+    }
+
+    /// The HEVC fields are written where the H.264 ones are, the preset's
+    /// own choices survive where the config says `None`, and the bit depth
+    /// follows the pixel format.
+    #[test]
+    fn apply_hevc_sets_depth_profile_and_options() {
+        let mut preset = NV_ENC_CONFIG::ZERO;
+        preset.gopLength = 250;
+        preset.frameIntervalP = 4;
+        preset.profileGUID = abi::NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        let mut hevc_preset = NV_ENC_CONFIG_HEVC::ZERO;
+        hevc_preset.bitfields = NV_ENC_CONFIG_HEVC::outputBufferingPeriodSEI.insert(0, 1);
+        hevc_preset.level = 120;
+
+        let (mut cfg, mut hevc) = (preset, hevc_preset);
+        let mut c = Config::hevc(1280, 720);
+        c.apply_hevc(&mut cfg, &mut hevc);
+        assert_eq!(cfg.version, abi::NV_ENC_CONFIG_VER);
+        assert_eq!((cfg.gopLength, cfg.frameIntervalP), (250, 4));
+        assert!(cfg.profileGUID == abi::NV_ENC_HEVC_PROFILE_MAIN_GUID);
+        assert_eq!(cfg.rcParams.rateControlMode, abi::NV_ENC_PARAMS_RC_CONSTQP);
+        assert_eq!(hevc.idrPeriod, 250);
+        assert_eq!(hevc.level, 120, "left alone");
+        let field = |f: abi::Bits, bits| f.extract(bits);
+        assert_eq!(field(NV_ENC_CONFIG_HEVC::repeatSPSPPS, hevc.bitfields), 1);
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::chromaFormatIDC, hevc.bitfields),
+            1
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::pixelBitDepthMinus8, hevc.bitfields),
+            0
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::outputBufferingPeriodSEI, hevc.bitfields),
+            1,
+            "other bits of the unit are left alone"
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::outputPictureTimingSEI, hevc.bitfields),
+            0
+        );
+        assert_eq!((hevc.sliceMode, hevc.sliceModeData), (0, 0));
+
+        let (mut cfg, mut hevc) = (preset, hevc_preset);
+        c.pixel_format = PixelFormat::P010;
+        c.hevc.picture_timing_sei = Some(true);
+        c.hevc.access_unit_delimiters = Some(true);
+        c.hevc.slices = Some(1);
+        c.gop_length = Some(1);
+        c.apply_hevc(&mut cfg, &mut hevc);
+        assert!(cfg.profileGUID == abi::NV_ENC_HEVC_PROFILE_MAIN10_GUID);
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::pixelBitDepthMinus8, hevc.bitfields),
+            2
+        );
+        assert_eq!(
+            field(NV_ENC_CONFIG_HEVC::outputPictureTimingSEI, hevc.bitfields),
+            1
+        );
+        assert_eq!(field(NV_ENC_CONFIG_HEVC::outputAUD, hevc.bitfields), 1);
+        assert_eq!((hevc.sliceMode, hevc.sliceModeData), (3, 1));
+        assert_eq!(
+            (cfg.gopLength, cfg.frameIntervalP, hevc.idrPeriod),
+            (1, 0, 1),
+            "intra-only"
+        );
     }
 
     /// The preset's own choices survive wherever the config says `None`, and

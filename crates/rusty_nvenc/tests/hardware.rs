@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rusty_nvenc::abi;
 use rusty_nvenc::{
     BufferFormat, Codec, Config, CudaContext, Driver, Encoder, EntropyCoding, Error, Frame, Packet,
-    PictureType, Preset, Profile, RateControl, Session,
+    PictureType, PixelFormat, Preset, Profile, RateControl, Sample, Session,
 };
 
 const WIDTH: u32 = 640;
@@ -64,6 +64,162 @@ fn config() -> Config {
     c.gop_length = Some(10);
     c.b_frames = Some(0);
     c
+}
+
+/// The same settings for HEVC.
+fn hevc_config() -> Config {
+    let mut c = Config::hevc(WIDTH, HEIGHT);
+    c.rate_control = RateControl::const_qp(22);
+    c.gop_length = Some(10);
+    c.b_frames = Some(0);
+    c
+}
+
+/// The same settings for HEVC Main 10 from P010 frames.
+fn main10_config() -> Config {
+    let mut c = hevc_config();
+    c.pixel_format = PixelFormat::P010;
+    c
+}
+
+/// The clip at 10 bits, in P010: each 8-bit sample becomes the top eight of
+/// ten bits, and the two below carry deterministic noise, so the low bits
+/// hold content an 8-bit path would lose.
+fn clip10(frames: usize) -> Vec<Vec<u16>> {
+    let mut seed = 0x2468_ACE1u32;
+    clip(frames)
+        .into_iter()
+        .map(|f| {
+            f.into_iter()
+                .map(|v| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let ten = (u16::from(v) << 2) | (seed >> 30) as u16;
+                    ten << 6
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A frame over one tight NV12 or P010 picture of the test size.
+fn frame_of<S: Sample>(data: &[S], pts: u64) -> Frame<'_, S> {
+    let luma = (WIDTH * HEIGHT) as usize;
+    Frame {
+        y: &data[..luma],
+        y_stride: WIDTH as usize,
+        uv: &data[luma..],
+        uv_stride: WIDTH as usize,
+        pts,
+        duration: 1,
+        force_keyframe: false,
+    }
+}
+
+/// [`encode_with`] for frames of either sample type.
+fn encode_any<S: Sample>(encoder: &mut Encoder, clip: &[Vec<S>]) -> Result<Vec<Packet>, Error> {
+    let mut packets = Vec::new();
+    for (i, data) in clip.iter().enumerate() {
+        if let Some(p) = encoder.encode(&frame_of(data, 100 + i as u64))? {
+            packets.push(p);
+        }
+    }
+    encoder.finish()?;
+    while let Some(p) = encoder.receive_packet()? {
+        packets.push(p);
+    }
+    Ok(packets)
+}
+
+/// PSNR of two planes of `bits`-bit samples.
+fn psnr_bits(a: &[u16], b: &[u16], bits: u32) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sse: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum();
+    if sse == 0.0 {
+        return f64::INFINITY;
+    }
+    let peak = f64::from((1u32 << bits) - 1);
+    10.0 * (peak * peak * a.len() as f64 / sse).log10()
+}
+
+/// Decodes an HEVC stream with our own HEVC decoder and returns the number
+/// of pictures, their bit depth, and the worst per-frame PSNR against the
+/// source for luma and for chroma. `source` holds plain sample values (8-bit,
+/// or 10-bit already shifted down from P010), NV12 layout.
+fn hevc_decode_and_score(stream: &[u8], source: &[Vec<u16>]) -> (usize, u8, f64, f64) {
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let mut decoder = rusty_h265::Decoder::new();
+    decoder
+        .push_annexb(stream, None)
+        .expect("rusty_h265 decodes the stream");
+    decoder.flush();
+    let (mut n, mut depth) = (0usize, 0u8);
+    let (mut luma, mut chroma) = (f64::INFINITY, f64::INFINITY);
+    while let Ok(f) = decoder.next_frame() {
+        let src = &source[n];
+        assert_eq!((f.width, f.height), (w, h));
+        depth = f.bit_depth();
+        let bits = u32::from(depth);
+        let p = &f.picture;
+        let (cx, cy, _, _) = p.crop;
+        let plane = |k: usize, pw: usize, ph: usize, x0: usize, y0: usize| -> Vec<u16> {
+            let pl = &p.planes[k];
+            (0..ph)
+                .flat_map(|y| pl.data[(y0 + y) * pl.stride + x0..][..pw].to_vec())
+                .collect()
+        };
+        luma = luma.min(psnr_bits(&src[..w * h], &plane(0, w, h, cx, cy), bits));
+        let (u, v): (Vec<u16>, Vec<u16>) =
+            src[w * h..].chunks_exact(2).map(|q| (q[0], q[1])).unzip();
+        let du = plane(1, w / 2, h / 2, cx / 2, cy / 2);
+        let dv = plane(2, w / 2, h / 2, cx / 2, cy / 2);
+        chroma = chroma
+            .min(psnr_bits(&u, &du, bits))
+            .min(psnr_bits(&v, &dv, bits));
+        n += 1;
+    }
+    (n, depth, luma, chroma)
+}
+
+/// The 8-bit clip as plain sample values.
+fn widen(clip: &[Vec<u8>]) -> Vec<Vec<u16>> {
+    clip.iter()
+        .map(|f| f.iter().map(|&v| u16::from(v)).collect())
+        .collect()
+}
+
+/// The P010 clip as its 10-bit sample values.
+fn ten_bits(clip: &[Vec<u16>]) -> Vec<Vec<u16>> {
+    clip.iter()
+        .map(|f| f.iter().map(|&v| v >> 6).collect())
+        .collect()
+}
+
+/// The HEVC NAL unit types in an Annex B buffer.
+fn hevc_nal_types(data: &[u8]) -> Vec<u8> {
+    data.windows(4)
+        .filter(|w| w[..3] == [0, 0, 1])
+        .map(|w| (w[3] >> 1) & 0x3f)
+        .collect()
+}
+
+/// HEVC NAL unit types: IDR (with and without leading pictures), VPS, SPS.
+const HEVC_IDR: [u8; 2] = [19, 20];
+const HEVC_VPS: u8 = 32;
+const HEVC_SPS: u8 = 33;
+
+/// The general_profile_idc of the first HEVC SPS in a stream.
+fn hevc_profile_idc(data: &[u8]) -> u8 {
+    let at = data
+        .windows(4)
+        .position(|w| w[..3] == [0, 0, 1] && (w[3] >> 1) & 0x3f == HEVC_SPS)
+        .expect("SPS");
+    // Start code, two header bytes, the VPS id / sub-layer byte, then
+    // profile_space(2) tier(1) profile_idc(5).
+    data[at + 3 + 3] & 0x1f
 }
 
 /// Encodes a clip, collecting each packet as soon as it is ready.
@@ -179,6 +335,17 @@ fn capabilities_describe_this_gpu() {
     let h264 = session.capabilities(Codec::H264).expect("H.264");
     assert!(h264.profiles.contains(&Profile::H264High));
     assert!(h264.supports_cabac());
+    let hevc = session.capabilities(Codec::Hevc).expect("HEVC");
+    assert!(hevc.profiles.contains(&Profile::HevcMain));
+    assert!(hevc.profiles.contains(&Profile::HevcMain10));
+    assert!(hevc.supports_10bit());
+    assert!(hevc.max_b_frames() >= 1, "this GPU has HEVC B-frames");
+    for caps in [&h264, &hevc] {
+        // The reported minimum is exclusive for both codecs (plan section 14).
+        let (w, h) = (caps.min_width(), caps.min_height());
+        assert!(!caps.supports_size(w, h + 1) && !caps.supports_size(w + 1, h));
+        assert!(caps.supports_size(w + 1, h + 1));
+    }
 }
 
 #[test]
@@ -564,24 +731,32 @@ fn a_full_queue_is_an_error_not_a_loss() {
 #[test]
 #[ignore = "needs an NVIDIA GPU and driver"]
 fn dropping_with_frames_held_by_the_driver() {
-    let clip = clip(6);
-    for (b_frames, frames) in [(2, 2), (2, 3), (3, 4), (4, 6), (1, 2)] {
-        let mut c = config();
-        c.b_frames = Some(b_frames);
-        c.gop_length = Some(30);
-        let mut encoder = Encoder::new(&c).expect("encoder");
-        let mut received = 0;
-        for data in clip.iter().take(frames) {
-            let frame = Frame::from_nv12(data, WIDTH, HEIGHT, 0).expect("frame");
-            encoder.send_frame(&frame).expect("send");
-            received += usize::from(encoder.receive_packet().expect("receive").is_some());
+    let clip8 = clip(6);
+    let clip10 = clip10(6);
+    for base in [config(), hevc_config(), main10_config()] {
+        for (b_frames, frames) in [(2, 2), (2, 3), (3, 4), (4, 6), (1, 2)] {
+            let mut c = base.clone();
+            c.b_frames = Some(b_frames);
+            c.gop_length = Some(30);
+            let mut encoder = Encoder::new(&c).expect("encoder");
+            let mut received = 0;
+            for i in 0..frames {
+                if c.pixel_format == PixelFormat::P010 {
+                    encoder.send_frame(&frame_of(&clip10[i], 0)).expect("send");
+                } else {
+                    encoder.send_frame(&frame_of(&clip8[i], 0)).expect("send");
+                }
+                received += usize::from(encoder.receive_packet().expect("receive").is_some());
+            }
+            // The point of the test: the driver is holding at least one frame.
+            assert!(
+                received < frames,
+                "{} {:?}, {b_frames} B-frames: nothing was held back",
+                c.codec,
+                c.pixel_format
+            );
+            drop(encoder);
         }
-        // The point of the test: the driver is holding at least one frame.
-        assert!(
-            received < frames,
-            "{b_frames} B-frames: nothing was held back"
-        );
-        drop(encoder);
     }
 }
 
@@ -598,15 +773,27 @@ fn dropping_at_random_points_never_crashes() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
     let clip = clip(FRAMES);
+    let clip10 = clip10(FRAMES);
     let reference = stream(&encode(&config(), &clip).expect("reference"));
+    let hevc_reference = stream(
+        &encode_any(
+            &mut Encoder::new(&main10_config()).expect("encoder"),
+            &clip10,
+        )
+        .expect("HEVC reference"),
+    );
     let mut seed = 0x9E37_79B9u32;
     let mut next = |bound: u32| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 16) % bound
     };
     let mut held_drops = 0;
+    let mut per_kind = [0u32; 3];
     for round in 0..rounds {
-        let mut c = config();
+        // H.264, HEVC Main or HEVC Main 10, at random.
+        let kind = next(3) as usize;
+        per_kind[kind] += 1;
+        let mut c = [config(), hevc_config(), main10_config()][kind].clone();
         let b_frames = next(5);
         c.b_frames = Some(b_frames);
         // The driver wants a GOP longer than one P distance.
@@ -618,10 +805,18 @@ fn dropping_at_random_points_never_crashes() {
         c.output_delay = Some(next(5));
         let mut encoder = Encoder::new(&c).expect("encoder");
         let (mut sent, mut received) = (0u32, 0u32);
-        for data in clip.iter().take(frames) {
-            let mut frame = Frame::from_nv12(data, WIDTH, HEIGHT, u64::from(sent)).expect("frame");
-            frame.force_keyframe = next(9) == 0;
-            match encoder.send_frame(&frame) {
+        for i in 0..frames {
+            let force_keyframe = next(9) == 0;
+            let result = if kind == 2 {
+                let mut frame = frame_of(&clip10[i], u64::from(sent));
+                frame.force_keyframe = force_keyframe;
+                encoder.send_frame(&frame)
+            } else {
+                let mut frame = frame_of(&clip[i], u64::from(sent));
+                frame.force_keyframe = force_keyframe;
+                encoder.send_frame(&frame)
+            };
+            match result {
                 Ok(()) => sent += 1,
                 Err(Error::QueueFull) => {
                     received += u32::from(encoder.receive_packet().expect("receive").is_some());
@@ -646,9 +841,17 @@ fn dropping_at_random_points_never_crashes() {
                 stream(&encode(&config(), &clip).expect("after drops")) == reference,
                 "round {round}: the encoder after the drops differs"
             );
+            let mut after = Encoder::new(&main10_config()).expect("encoder");
+            assert!(
+                stream(&encode_any(&mut after, &clip10).expect("after drops")) == hevc_reference,
+                "round {round}: the HEVC encoder after the drops differs"
+            );
         }
     }
-    println!("{rounds} rounds, {held_drops} dropped with frames not yet received");
+    println!(
+        "{rounds} rounds ({} H.264, {} HEVC Main, {} HEVC Main 10), {held_drops} dropped with frames not yet received",
+        per_kind[0], per_kind[1], per_kind[2]
+    );
     assert!(
         held_drops > rounds / 4,
         "the rounds did not exercise held frames"
@@ -663,7 +866,11 @@ fn dropping_mid_stream_releases_everything() {
     let clip = clip(FRAMES);
     let reference = stream(&encode(&config(), &clip).expect("reference"));
     for round in 0..20 {
-        let mut c = config();
+        let mut c = if round % 3 == 2 {
+            hevc_config()
+        } else {
+            config()
+        };
         c.b_frames = Some(if round % 2 == 0 { 2 } else { 0 });
         let mut encoder = Encoder::new(&c).expect("encoder");
         for data in clip.iter().take(1 + round % 4) {
@@ -917,6 +1124,98 @@ mod negative_controls {
         }
     }
 
+    /// The struct version checks hold for an HEVC session as well, 8-bit
+    /// and 10-bit.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and driver"]
+    fn a_wrong_struct_version_is_a_typed_error_for_hevc() {
+        let clip8 = clip(6);
+        let clip10 = clip10(6);
+        for base in [hevc_config(), main10_config()] {
+            for (fault, call) in [
+                (Fault::InitializeParamsVersion(0), "nvEncInitializeEncoder"),
+                (
+                    Fault::ConfigVersion(abi::NV_ENC_CONFIG_VER & !(1 << 31)),
+                    "nvEncInitializeEncoder",
+                ),
+                (
+                    Fault::PicParamsVersion(abi::NV_ENC_PIC_PARAMS_VER ^ 1),
+                    "nvEncEncodePicture",
+                ),
+            ] {
+                let mut c = base.clone();
+                c.fault = Some(fault);
+                let result = Encoder::new(&c).and_then(|mut e| {
+                    if c.pixel_format == PixelFormat::P010 {
+                        encode_any(&mut e, &clip10)
+                    } else {
+                        encode_any(&mut e, &clip8)
+                    }
+                });
+                match result {
+                    Err(e) => {
+                        println!("HEVC {:?} {fault:?}: {e}", c.pixel_format);
+                        assert!(is_invalid_version(&e, call), "{fault:?}: {e:?}");
+                    }
+                    Ok(_) => panic!("HEVC {:?} {fault:?} was not refused", c.pixel_format),
+                }
+            }
+        }
+    }
+
+    /// A bit depth in the HEVC configuration that is not the input's: each
+    /// one ends in a typed error or a stream the 10-bit quality gate fails,
+    /// never in a stream that passes. Recorded per case, because what the
+    /// driver does with each is not documented.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and driver"]
+    fn a_wrong_hevc_bit_depth_cannot_pass() {
+        let clip8 = clip(6);
+        let clip10 = clip10(6);
+        for (ten, depth_minus_8) in [(true, 0), (false, 2), (true, 1), (true, 4), (false, 7)] {
+            let mut c = if ten { main10_config() } else { hevc_config() };
+            c.fault = Some(Fault::HevcBitDepthMinus8(depth_minus_8));
+            let result = Encoder::new(&c).and_then(|mut e| {
+                if ten {
+                    encode_any(&mut e, &clip10)
+                } else {
+                    encode_any(&mut e, &clip8)
+                }
+            });
+            let what = format!(
+                "{}-bit input, pixelBitDepthMinus8 {depth_minus_8}",
+                if ten { 10 } else { 8 }
+            );
+            match result {
+                Err(e) => println!("{what}: typed error: {e}"),
+                Ok(packets) => {
+                    let data = stream(&packets);
+                    let mut decoder = rusty_h265::Decoder::new();
+                    let decoded = decoder.push_annexb(&data, None);
+                    decoder.flush();
+                    let depth = decoder.next_frame().map(|f| f.bit_depth()).ok();
+                    let (n, depth2, luma, chroma) = if decoded.is_ok() && depth.is_some() {
+                        let source = if ten {
+                            ten_bits(&clip10)
+                        } else {
+                            widen(&clip8)
+                        };
+                        let r = std::panic::catch_unwind(|| hevc_decode_and_score(&data, &source));
+                        r.unwrap_or((0, 0, 0.0, 0.0))
+                    } else {
+                        (0, 0, 0.0, 0.0)
+                    };
+                    let want = if ten { 10 } else { 8 };
+                    println!("{what}: encoded; decoded {n} pictures at {depth2} bits, PSNR {luma:.2} / {chroma:.2} dB");
+                    assert!(
+                        depth2 != want || luma < FLOOR_DB || chroma < FLOOR_DB,
+                        "{what}: passed the gates"
+                    );
+                }
+            }
+        }
+    }
+
     /// A wrong pitch or a wrong plane layout at registration is either
     /// refused or wrecks the picture, and the PSNR gate sees it.
     #[test]
@@ -972,4 +1271,379 @@ mod negative_controls {
             );
         }
     }
+}
+
+/// HEVC Main from NV12: frame accounting, keyframes on IDR pictures with
+/// their parameter sets, and our own HEVC decoder reads it.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_encodes_a_stream_our_decoder_reads() {
+    let clip = clip(FRAMES);
+    let packets = encode(&hevc_config(), &clip).expect("encode");
+    assert_eq!(packets.len(), FRAMES);
+    for (i, p) in packets.iter().enumerate() {
+        let nals = hevc_nal_types(&p.data);
+        assert_eq!(p.frame_index as usize, i, "decode order is input order");
+        assert_eq!((p.pts, p.duration), (100 + i as u64, 1));
+        assert_eq!(p.dts, p.pts as i64);
+        assert_eq!(p.keyframe, i % 10 == 0, "frame {i}: an IDR every 10 frames");
+        assert_eq!(p.keyframe, p.picture_type == PictureType::Idr);
+        assert_eq!(
+            p.keyframe,
+            nals.iter().any(|t| HEVC_IDR.contains(t)),
+            "frame {i}: {nals:?}"
+        );
+        assert_eq!(p.keyframe, nals.contains(&HEVC_VPS), "frame {i}: {nals:?}");
+        assert_eq!(p.keyframe, nals.contains(&HEVC_SPS), "frame {i}: {nals:?}");
+        assert!(nals.iter().any(|&t| t < 32), "frame {i}: no slice");
+        assert_eq!(p.average_qp, 22, "frame {i}: constant QP");
+    }
+    let data = stream(&packets);
+    assert_eq!(hevc_profile_idc(&data), 1, "Main");
+    let (decoded, depth, luma, chroma) = hevc_decode_and_score(&data, &widen(&clip));
+    println!("HEVC: decoded {decoded} {depth}-bit frames, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB");
+    assert_eq!((decoded, depth), (FRAMES, 8));
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+    // Deterministic, and not the H.264 stream.
+    assert!(stream(&encode(&hevc_config(), &clip).expect("again")) == data);
+    assert!(stream(&encode(&config(), &clip).expect("H.264")) != data);
+}
+
+/// HEVC Main 10 from P010: the stream is Main 10, decodes as 10-bit, and the
+/// ten bits survive (the PSNR is measured at 10 bits against the 10-bit
+/// source). Frames of the wrong sample type are refused before anything is
+/// sent, and a stride wider than the frame changes nothing.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_main10_from_p010_decodes_as_10_bit() {
+    let clip = clip10(FRAMES);
+    let mut encoder = Encoder::new(&main10_config()).expect("encoder");
+    assert_eq!(encoder.pixel_format(), PixelFormat::P010);
+    assert!(encoder.input_pitch() >= 2 * WIDTH, "two bytes a sample");
+    // An 8-bit frame is not taken by a 10-bit encoder.
+    let eight = clip_nv12_frame();
+    assert!(matches!(
+        encoder.send_frame(&Frame::from_nv12(&eight, WIDTH, HEIGHT, 0).expect("frame")),
+        Err(Error::InvalidFrame { .. })
+    ));
+    assert_eq!(encoder.frames_sent(), 0);
+    let packets = encode_any(&mut encoder, &clip).expect("encode");
+    assert_eq!(packets.len(), FRAMES);
+    let data = stream(&packets);
+    assert_eq!(hevc_profile_idc(&data), 2, "Main 10");
+    let (decoded, depth, luma, chroma) = hevc_decode_and_score(&data, &ten_bits(&clip));
+    println!("Main 10: decoded {decoded} {depth}-bit frames, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB (10-bit peak)");
+    assert_eq!((decoded, depth), (FRAMES, 10));
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+
+    // And a 10-bit frame is not taken by an 8-bit encoder.
+    let mut eight_bit = Encoder::new(&hevc_config()).expect("8-bit encoder");
+    assert!(matches!(
+        eight_bit.send_frame(&frame_of(&clip[0], 0)),
+        Err(Error::InvalidFrame { .. })
+    ));
+
+    // Padding past the row end, in samples, leaks nothing.
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let stride = w + 24;
+    let mut encoder = Encoder::new(&main10_config()).expect("encoder");
+    let mut padded_out = Vec::new();
+    for (i, data) in clip.iter().enumerate() {
+        let mut padded = vec![0xA5A5u16; stride * (h + h / 2)];
+        for row in 0..h + h / 2 {
+            padded[row * stride..row * stride + w].copy_from_slice(&data[row * w..(row + 1) * w]);
+        }
+        let frame = Frame {
+            y: &padded[..stride * h],
+            y_stride: stride,
+            uv: &padded[stride * h..],
+            uv_stride: stride,
+            pts: 100 + i as u64,
+            duration: 1,
+            force_keyframe: false,
+        };
+        padded_out.extend(encoder.encode(&frame).expect("encode"));
+    }
+    encoder.finish().expect("finish");
+    while let Some(p) = encoder.receive_packet().expect("drain") {
+        padded_out.push(p);
+    }
+    assert!(
+        stream(&padded_out) == data,
+        "padding leaked into the picture"
+    );
+}
+
+/// One tight NV12 frame of the test size.
+fn clip_nv12_frame() -> Vec<u8> {
+    clip(1).remove(0)
+}
+
+/// HEVC with B-frames, 8 and 10 bits: reordered, every frame once, decode
+/// timestamps the input timestamps shifted back by the B-frame count.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_b_frames_reorder_and_account() {
+    let clip8 = clip(FRAMES);
+    let clip10 = clip10(FRAMES);
+    for (ten, b_frames) in [(false, 2), (false, 4), (true, 3), (true, 1)] {
+        let mut c = if ten { main10_config() } else { hevc_config() };
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(30);
+        let what = format!("{}-bit, {b_frames} B-frames", if ten { 10 } else { 8 });
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        assert_eq!(encoder.b_frames(), b_frames);
+        let packets = if ten {
+            encode_any(&mut encoder, &clip10)
+        } else {
+            encode_any(&mut encoder, &clip8)
+        }
+        .expect("encode");
+        assert_eq!(packets.len(), FRAMES, "{what}");
+        let mut order: Vec<u32> = packets.iter().map(|p| p.frame_index).collect();
+        assert!(
+            order.windows(2).any(|w| w[0] > w[1]),
+            "{what}: nothing reordered"
+        );
+        for (k, p) in packets.iter().enumerate() {
+            assert_eq!(p.pts, 100 + u64::from(p.frame_index), "{what}");
+            assert_eq!(
+                p.dts,
+                100 + k as i64 - i64::from(b_frames),
+                "{what}: packet {k}"
+            );
+            assert!(p.dts <= p.pts as i64, "{what}: packet {k}");
+        }
+        order.sort_unstable();
+        assert_eq!(order, (0..FRAMES as u32).collect::<Vec<_>>(), "{what}");
+        assert!(
+            packets.iter().any(|p| p.picture_type == PictureType::B),
+            "{what}"
+        );
+        let source = if ten {
+            ten_bits(&clip10)
+        } else {
+            widen(&clip8)
+        };
+        let (decoded, depth, luma, chroma) = hevc_decode_and_score(&stream(&packets), &source);
+        println!(
+            "HEVC {what}: decoded {decoded}, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB"
+        );
+        assert_eq!(
+            (decoded, depth),
+            (FRAMES, if ten { 10 } else { 8 }),
+            "{what}"
+        );
+        assert!(
+            luma >= FLOOR_DB && chroma >= FLOOR_DB,
+            "{what}: {luma} {chroma}"
+        );
+    }
+}
+
+/// HEVC with the lookahead presets, with and without B-frames: collecting
+/// every packet as early as possible gives every frame once, the decode
+/// timestamps of the rule, and the same stream as collecting late.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_lookahead_presets_hand_out_only_finished_pictures() {
+    const N: usize = 75;
+    let clip8 = clip(N);
+    let clip10 = clip10(N);
+    for preset in [Preset::P6, Preset::P7] {
+        for b_frames in [0, 1, 2, 3] {
+            // Alternate the bit depth so both meet every B-frame count
+            // across the two presets.
+            let ten = (b_frames % 2 == 1) == (preset == Preset::P6);
+            let mut c = if ten { main10_config() } else { hevc_config() };
+            c.preset = preset;
+            c.b_frames = Some(b_frames);
+            c.gop_length = Some(17);
+            let what = format!(
+                "HEVC {} {}-bit with {b_frames} B-frames",
+                preset.name(),
+                if ten { 10 } else { 8 }
+            );
+            let run = |c: &Config, eager: bool| -> Vec<Packet> {
+                let mut encoder = Encoder::new(c).expect("encoder");
+                let mut out = Vec::new();
+                for i in 0..N {
+                    let sent = if ten {
+                        encoder.send_frame(&frame_of(&clip10[i], i as u64))
+                    } else {
+                        encoder.send_frame(&frame_of(&clip8[i], i as u64))
+                    };
+                    sent.unwrap_or_else(|e| panic!("{what}: send {i}: {e}"));
+                    while eager || encoder.free_slots() == 0 {
+                        match encoder
+                            .receive_packet()
+                            .unwrap_or_else(|e| panic!("{what}: receive after {i}: {e}"))
+                        {
+                            Some(p) => out.push(p),
+                            None => break,
+                        }
+                    }
+                }
+                encoder.finish().expect("finish");
+                while let Some(p) = encoder.receive_packet().expect("drain") {
+                    out.push(p);
+                }
+                out
+            };
+            c.output_delay = Some(0);
+            let eager = run(&c, true);
+            let mut order: Vec<u32> = eager.iter().map(|p| p.frame_index).collect();
+            order.sort_unstable();
+            assert_eq!(order, (0..N as u32).collect::<Vec<_>>(), "{what}");
+            for (k, p) in eager.iter().enumerate() {
+                assert_eq!(p.dts, k as i64 - i64::from(b_frames), "{what}: packet {k}");
+                assert!(p.dts <= p.pts as i64, "{what}: packet {k}");
+            }
+            c.output_delay = None;
+            let late = run(&c, false);
+            assert!(stream(&eager) == stream(&late), "{what}");
+            let source = if ten {
+                ten_bits(&clip10)
+            } else {
+                widen(&clip8)
+            };
+            let (decoded, _, luma, chroma) = hevc_decode_and_score(&stream(&eager), &source);
+            assert_eq!(decoded, N, "{what}");
+            assert!(
+                luma >= FLOOR_DB && chroma >= FLOOR_DB,
+                "{what}: {luma} {chroma}"
+            );
+        }
+    }
+}
+
+/// For HEVC too, the output delay moves packets and not bytes.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_output_delay_moves_packets_not_bytes() {
+    let clip8 = clip(FRAMES);
+    let clip10 = clip10(FRAMES);
+    for (ten, preset, b_frames) in [
+        (false, Preset::P1, 0),
+        (true, Preset::P4, 2),
+        (false, Preset::P7, 3),
+        (true, Preset::P6, 1),
+    ] {
+        let mut c = if ten { main10_config() } else { hevc_config() };
+        c.preset = preset;
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(17);
+        let run = |c: &Config| -> Vec<Packet> {
+            let mut encoder = Encoder::new(c).expect("encoder");
+            if ten {
+                encode_any(&mut encoder, &clip10)
+            } else {
+                encode_any(&mut encoder, &clip8)
+            }
+            .expect("encode")
+        };
+        let key = |p: &Packet| {
+            (
+                p.frame_index,
+                p.pts,
+                p.dts,
+                p.keyframe,
+                p.picture_type,
+                p.data.clone(),
+            )
+        };
+        c.output_delay = Some(0);
+        let reference: Vec<_> = run(&c).iter().map(key).collect();
+        for delay in [1, 5, Config::MAX_OUTPUT_DELAY] {
+            c.output_delay = Some(delay);
+            let got: Vec<_> = run(&c).iter().map(key).collect();
+            assert!(
+                got == reference,
+                "{} {ten} {b_frames} B-frames, delay {delay}",
+                preset.name()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_parameter_sets_match_the_stream() {
+    for c in [hevc_config(), main10_config()] {
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        let sets = encoder.parameter_sets().expect("parameter sets");
+        let types = hevc_nal_types(&sets);
+        assert_eq!(types, [32, 33, 34], "VPS, SPS, PPS");
+        let packets = if c.pixel_format == PixelFormat::P010 {
+            encode_any(&mut encoder, &clip10(2))
+        } else {
+            encode_any(&mut encoder, &clip(2))
+        }
+        .expect("encode");
+        assert!(packets[0]
+            .data
+            .windows(sets.len())
+            .any(|w| w == sets.as_slice()));
+    }
+}
+
+/// Configurations no GPU takes, and ones this GPU does not, for HEVC.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn hevc_configurations_refused_are_typed_errors() {
+    // 10-bit H.264 and 10-bit Main: wrong anywhere.
+    let mut ten_bit_h264 = config();
+    ten_bit_h264.pixel_format = PixelFormat::P010;
+    assert!(matches!(
+        Encoder::new(&ten_bit_h264),
+        Err(Error::InvalidConfig { .. })
+    ));
+    let mut ten_bit_main = main10_config();
+    ten_bit_main.profile = Profile::HevcMain;
+    assert!(matches!(
+        Encoder::new(&ten_bit_main),
+        Err(Error::InvalidConfig { .. })
+    ));
+    let mut frext = hevc_config();
+    frext.profile = Profile::HevcFrext;
+    assert!(matches!(
+        Encoder::new(&frext),
+        Err(Error::InvalidConfig { .. })
+    ));
+    // Past this GPU's limits, at the limit and one step past.
+    for ten in [false, true] {
+        let base = if ten { main10_config() } else { hevc_config() };
+        let mut tiny = base.clone();
+        (tiny.width, tiny.height) = (128, 34);
+        assert!(matches!(
+            Encoder::new(&tiny),
+            Err(Error::UnsupportedConfig { .. })
+        ));
+        (tiny.width, tiny.height) = (130, 32);
+        assert!(matches!(
+            Encoder::new(&tiny),
+            Err(Error::UnsupportedConfig { .. })
+        ));
+        (tiny.width, tiny.height) = (130, 34);
+        Encoder::new(&tiny).expect("the smallest size this driver takes");
+        let mut many_b = base.clone();
+        many_b.gop_length = Some(60);
+        many_b.b_frames = Some(5);
+        Encoder::new(&many_b).expect("five B-frames, this GPU's HEVC limit");
+        many_b.b_frames = Some(6);
+        assert!(matches!(
+            Encoder::new(&many_b),
+            Err(Error::UnsupportedConfig { .. })
+        ));
+    }
+    // An 8-bit stream signalled Main 10 is legal HEVC and what FFmpeg makes
+    // of `-profile:v main10` with NV12 input: it encodes, at 8 bits.
+    let mut main10_8bit = hevc_config();
+    main10_8bit.profile = Profile::HevcMain10;
+    let clip = clip(4);
+    let data = stream(&encode(&main10_8bit, &clip).expect("Main 10 at 8 bits"));
+    assert_eq!(hevc_profile_idc(&data), 2);
+    let (decoded, depth, luma, _) = hevc_decode_and_score(&data, &widen(&clip));
+    assert_eq!((decoded, depth), (4, 8));
+    assert!(luma >= FLOOR_DB);
 }

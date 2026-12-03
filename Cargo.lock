@@ -5272,7 +5272,7 @@ version = "0.2.33"
 dependencies = [
  "rff-codec",
  "rff-core",
- "rusty_h265",
+ "rusty_h265 0.8.0",
 ]
 
 [[package]]
@@ -5485,7 +5485,7 @@ dependencies = [
  "rff-core",
  "rff-format",
  "rusty_alloc-api",
- "rusty_h265",
+ "rusty_h265 0.8.0",
 ]
 
 [[package]]
@@ -6062,12 +6062,27 @@ name = "rusty_h265"
 version = "0.8.0"
 dependencies = [
  "rusty_alloc-api",
- "rusty_h265-accel",
+ "rusty_h265-accel 0.7.3",
+]
+
+[[package]]
+name = "rusty_h265"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fe9b11c0ecb0d8bb33a5ae2353dfda9a373f1bd1d4790786c2b320a86e85ea1"
+dependencies = [
+ "rusty_h265-accel 0.8.0",
 ]
 
 [[package]]
 name = "rusty_h265-accel"
 version = "0.7.3"
+
+[[package]]
+name = "rusty_h265-accel"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be4ea69dc27acb7aec92a262fbc09ea14b2533d11e05bcd085732c40d31e1a3f"
 
 [[package]]
 name = "rusty_icc"
@@ -6134,6 +6149,7 @@ version = "0.2.0"
 dependencies = [
  "rusty_alloc-api",
  "rusty_h264",
+ "rusty_h265 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]

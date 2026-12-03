@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::config::{Config, Frame, Packet, PictureType};
+use crate::abi;
+use crate::caps::{BufferFormat, Profile};
+use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, Sample};
 use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::timestamps::DecodeTimestamps;
@@ -39,7 +41,7 @@ struct Slot<'s> {
     output: BitstreamBuffer<'s>,
 }
 
-/// A hardware H.264 encoder.
+/// A hardware H.264 or HEVC encoder.
 ///
 /// ```no_run
 /// use rusty_nvenc::{Config, Encoder, Frame};
@@ -108,6 +110,7 @@ pub struct Encoder {
     gop_length: u32,
     b_frames: u32,
     input_pitch: u32,
+    pixel_format: PixelFormat,
     frames_sent: u32,
     packets_out: u32,
     finished: bool,
@@ -160,6 +163,20 @@ impl Encoder {
                 reason: "more B-frames than this GPU supports for the codec",
             });
         }
+        let profile = config.effective_profile();
+        if profile != Profile::Auto && !caps.profiles.contains(&profile) {
+            return Err(Error::UnsupportedConfig {
+                reason: "this GPU does not offer the profile for the codec",
+            });
+        }
+        if config.pixel_format == PixelFormat::P010 {
+            let format = BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+            if !caps.supports_10bit() || !caps.input_formats.contains(&format) {
+                return Err(Error::UnsupportedConfig {
+                    reason: "this GPU does not encode 10-bit input for the codec",
+                });
+            }
+        }
         session.initialize(config)?;
         let init = *session.initialized()?;
 
@@ -187,6 +204,7 @@ impl Encoder {
             gop_length: init.gop_length,
             b_frames: init.b_frames,
             input_pitch: 0,
+            pixel_format: init.pixel_format,
             frames_sent: 0,
             packets_out: 0,
             finished: false,
@@ -242,7 +260,8 @@ impl Encoder {
     }
 
     /// Bytes between rows of the GPU surfaces frames are uploaded to. The
-    /// driver chooses it; it is at least the width.
+    /// driver chooses it; it is at least one row of samples (the width, or
+    /// twice the width for 10-bit input).
     #[must_use]
     pub fn input_pitch(&self) -> u32 {
         self.input_pitch
@@ -253,6 +272,12 @@ impl Encoder {
     #[must_use]
     pub fn free_slots(&self) -> usize {
         self.free.len()
+    }
+
+    /// The layout of the frames the encoder takes.
+    #[must_use]
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
     }
 
     /// The number of pictures kept back while the GPU works on them: the
@@ -269,8 +294,9 @@ impl Encoder {
         unsafe { self.session.as_ref() }
     }
 
-    /// The stream's parameter sets (for H.264: SPS and PPS, in Annex B
-    /// form), as a container's codec configuration needs them.
+    /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
+    /// for HEVC; in Annex B form), as a container's codec configuration
+    /// needs them.
     ///
     /// # Errors
     ///
@@ -279,9 +305,17 @@ impl Encoder {
         self.session().parameter_sets()
     }
 
-    /// Checks a frame against the encoder's size before anything is sent to
-    /// the GPU.
-    fn check_frame(&self, frame: &Frame<'_>) -> Result<(), Error> {
+    /// Checks a frame against the encoder's size and pixel format before
+    /// anything is sent to the GPU.
+    fn check_frame<S: Sample>(&self, frame: &Frame<'_, S>) -> Result<(), Error> {
+        if S::FORMAT != self.pixel_format {
+            return Err(Error::InvalidFrame {
+                reason: match self.pixel_format {
+                    PixelFormat::P010 => "this encoder takes 10-bit (P010, u16) frames",
+                    _ => "this encoder takes 8-bit (NV12, u8) frames",
+                },
+            });
+        }
         let (width, height) = (self.width as usize, self.height as usize);
         if frame.y_stride < width || frame.uv_stride < width {
             return Err(Error::InvalidFrame {
@@ -310,7 +344,9 @@ impl Encoder {
     /// # Errors
     ///
     /// - [`Error::InvalidFrame`]: a plane is too small for the encoder's
-    ///   frame size. Nothing was sent.
+    ///   frame size, or the frame's sample type is not the encoder's
+    ///   [`Config::pixel_format`] (`u8` for NV12, `u16` for P010). Nothing
+    ///   was sent.
     /// - [`Error::QueueFull`]: every surface is in use. Call
     ///   [`receive_packet`](Encoder::receive_packet) and send the frame
     ///   again.
@@ -318,7 +354,7 @@ impl Encoder {
     ///   called.
     /// - [`Error::Driver`] or [`Error::Cuda`]: the upload or the encode
     ///   failed.
-    pub fn send_frame(&mut self, frame: &Frame<'_>) -> Result<(), Error> {
+    pub fn send_frame<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
         if self.finished {
             return Err(Error::InvalidCall {
                 reason: "the encoder was finished; it takes no more frames",
@@ -368,10 +404,10 @@ impl Encoder {
 
     /// Uploads, maps and submits one frame through slot `index`. On failure
     /// the slot's surface is back to idle unless the driver lost it.
-    fn submit(
+    fn submit<S: Sample>(
         &mut self,
         index: usize,
-        frame: &Frame<'_>,
+        frame: &Frame<'_, S>,
         picture: &Picture,
     ) -> Result<bool, Error> {
         let slot = &mut self.slots[index];
@@ -485,7 +521,7 @@ impl Encoder {
     /// # Errors
     ///
     /// The errors of the two calls it makes.
-    pub fn encode(&mut self, frame: &Frame<'_>) -> Result<Option<Packet>, Error> {
+    pub fn encode<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<Option<Packet>, Error> {
         self.send_frame(frame)?;
         self.receive_packet()
     }

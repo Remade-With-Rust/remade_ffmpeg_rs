@@ -9,7 +9,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>"]
-description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder. 0.1: H.264 at constant QP on Linux, byte-identical to FFmpeg's h264_nvenc at matched settings; hand-written ABI (API 12.1) proven against the C header's layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
+description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder. H.264 and HEVC (Main, Main 10 from P010) at constant QP on Linux, byte-identical to FFmpeg's h264_nvenc and hevc_nvenc at matched settings; hand-written ABI (API 12.1) proven against the C header's layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
 documentation = "https://docs.rs/rusty_nvenc"
 readme = "README.md"
 keywords = ["nvenc", "nvidia", "h264", "encoder", "gpu"]
@@ -54,3 +54,7 @@ rusty_alloc-api.workspace = true
 # `default-features = false`: rusty_h264's default installs a global
 # allocator from a library, which would collide with the example's own.
 rusty_h264 = { version = "0.17.4", default-features = false, features = ["std"] }
+# And HEVC streams with our own HEVC decoder (bit-exact on the JCT-VC
+# conformance suite). Its default features are the SIMD kernels only; it
+# sets no allocator.
+rusty_h265 = "0.8.0"

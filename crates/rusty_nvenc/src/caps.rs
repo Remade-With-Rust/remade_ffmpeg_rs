@@ -427,13 +427,20 @@ impl CodecCapabilities {
         self.size(abi::NV_ENC_CAPS_HEIGHT_MAX)
     }
 
-    /// Smallest frame width, in pixels.
+    /// Smallest frame width, in pixels, as the driver reports it
+    /// (`NV_ENC_CAPS_WIDTH_MIN`). For H.264 and HEVC the driver refuses
+    /// this width itself and takes everything above it (measured on driver
+    /// 616.64: H.264 reports 145 and takes 146, HEVC reports 129 and takes
+    /// 130); [`CodecCapabilities::supports_size`] applies that.
     #[must_use]
     pub fn min_width(&self) -> u32 {
         self.size(abi::NV_ENC_CAPS_WIDTH_MIN)
     }
 
-    /// Smallest frame height, in pixels.
+    /// Smallest frame height, in pixels, as the driver reports it
+    /// (`NV_ENC_CAPS_HEIGHT_MIN`); exclusive for H.264 and HEVC, as for
+    /// [`CodecCapabilities::min_width`] (H.264 reports 49 and takes 50,
+    /// HEVC reports 33 and takes 34).
     #[must_use]
     pub fn min_height(&self) -> u32 {
         self.size(abi::NV_ENC_CAPS_HEIGHT_MIN)
@@ -508,10 +515,21 @@ impl CodecCapabilities {
 
     /// Whether frames of `width` by `height` pixels are within the codec's
     /// size limits on this GPU.
+    ///
+    /// The maxima are inclusive. The minima are exclusive for H.264 and
+    /// HEVC: at the reported minimum width or height the driver refuses the
+    /// encoder ("Frame dimensions are less than the minimum supported
+    /// value"), one pixel more on that axis it accepts, odd sizes included.
+    /// For AV1 they are kept inclusive: there the reported minimum is above
+    /// what the driver takes (`docs/plans/nvenc-enc.md`, 11.7 and 14).
     #[must_use]
     pub fn supports_size(&self, width: u32, height: u32) -> bool {
-        (self.min_width()..=self.max_width()).contains(&width)
-            && (self.min_height()..=self.max_height()).contains(&height)
+        let exclusive = u32::from(matches!(self.codec, Codec::H264 | Codec::Hevc));
+        let (min_w, min_h) = (
+            self.min_width().saturating_add(exclusive),
+            self.min_height().saturating_add(exclusive),
+        );
+        (min_w..=self.max_width()).contains(&width) && (min_h..=self.max_height()).contains(&height)
     }
 }
 
@@ -565,20 +583,34 @@ mod tests {
         }
     }
 
+    /// The driver's answers on the dev machine (section 14 of the plan):
+    /// H.264 reports a minimum of 145x49 and refuses 145x50, 146x49 and
+    /// 145x49 itself, takes 146x50 and 147x51; HEVC the same one step
+    /// lower. The maxima are taken as reported.
     #[test]
-    fn size_limits_are_inclusive_and_per_axis() {
-        let caps = caps_with(&[
+    fn size_limits_are_per_axis_with_exclusive_minima_for_h264_and_hevc() {
+        let mut caps = caps_with(&[
             (abi::NV_ENC_CAPS_WIDTH_MIN, 145),
             (abi::NV_ENC_CAPS_HEIGHT_MIN, 49),
             (abi::NV_ENC_CAPS_WIDTH_MAX, 4096),
             (abi::NV_ENC_CAPS_HEIGHT_MAX, 4096),
         ]);
+        for codec in [Codec::H264, Codec::Hevc] {
+            caps.codec = codec;
+            assert!(caps.supports_size(146, 50), "{codec}");
+            assert!(caps.supports_size(147, 51), "{codec}");
+            assert!(!caps.supports_size(145, 49), "{codec}: the minimum itself");
+            assert!(!caps.supports_size(145, 50), "{codec}");
+            assert!(!caps.supports_size(146, 49), "{codec}");
+            assert!(caps.supports_size(4096, 4096), "{codec}");
+            assert!(!caps.supports_size(4097, 1080), "{codec}");
+            assert!(!caps.supports_size(1920, 4097), "{codec}");
+        }
+        // AV1 keeps the reported minimum inclusive.
+        caps.codec = Codec::Av1;
         assert!(caps.supports_size(145, 49));
-        assert!(caps.supports_size(4096, 4096));
         assert!(!caps.supports_size(144, 49));
         assert!(!caps.supports_size(145, 48));
-        assert!(!caps.supports_size(4097, 1080));
-        assert!(!caps.supports_size(1920, 4097));
     }
 
     /// An unanswered capability reads as "not supported" and as size 0, so
