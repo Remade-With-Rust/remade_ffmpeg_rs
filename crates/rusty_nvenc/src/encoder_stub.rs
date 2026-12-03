@@ -108,6 +108,11 @@ impl Encoder {
         match self.never {}
     }
 
+    /// Hands a packet's buffer back for reuse.
+    pub fn recycle_packet(&mut self, _packet: Packet) {
+        match self.never {}
+    }
+
     /// Sends one frame and takes one packet if one is ready.
     ///
     /// # Errors

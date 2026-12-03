@@ -112,6 +112,7 @@ struct Args {
     warm: usize,
     loops: usize,
     p010: bool,
+    recycle: bool,
     out: Option<String>,
     config: Config,
 }
@@ -133,6 +134,7 @@ fn parse() -> Args {
         warm: 30,
         loops: 1,
         p010: rest.iter().any(|x| x == "--p010"),
+        recycle: false,
         out: None,
         config: if hevc {
             Config::hevc(width, height)
@@ -174,6 +176,11 @@ fn parse() -> Args {
         match rest[i].as_str() {
             "--codec" => {}
             "--p010" => {
+                i += 1;
+                continue;
+            }
+            "--recycle" => {
+                args.recycle = true;
                 i += 1;
                 continue;
             }
@@ -221,7 +228,9 @@ fn fnv(stream: &[Packet]) -> u64 {
 }
 
 /// The measured loop: `count` frames from `frames`, starting at frame
-/// number `start`. Packets are moved out, never inspected here.
+/// number `start`. Packets are moved out, never inspected here. With
+/// `donors`, one donor packet is handed back (`recycle_packet`) before each
+/// frame, as a caller that recycles every packet it has written would.
 #[inline(never)]
 fn encode_loop<S: rusty_nvenc::Sample>(
     encoder: &mut Encoder,
@@ -229,8 +238,12 @@ fn encode_loop<S: rusty_nvenc::Sample>(
     start: usize,
     count: usize,
     out: &mut Vec<Packet>,
+    donors: &mut Vec<Packet>,
 ) {
     for k in start..start + count {
+        if let Some(donor) = donors.pop() {
+            encoder.recycle_packet(donor);
+        }
         let mut frame = frames[k % frames.len()];
         frame.pts = k as u64;
         if let Some(packet) = encoder.encode(&frame).unwrap() {
@@ -246,14 +259,37 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
     let counted = args.frames * args.loops;
     let mut stream: Vec<Packet> = Vec::with_capacity(args.warm + counted + 64);
 
-    encode_loop(&mut encoder, frames, 0, args.warm, &mut stream);
+    encode_loop(
+        &mut encoder,
+        frames,
+        0,
+        args.warm,
+        &mut stream,
+        &mut Vec::new(),
+    );
+    // Donors for --recycle: copies of a warm-up packet, made before counting.
+    let mut donors: Vec<Packet> = Vec::new();
+    if args.recycle {
+        for _ in 0..counted {
+            let mut p = stream[0].clone();
+            p.data.reserve(1 << 16);
+            donors.push(p);
+        }
+    }
 
     #[cfg(feature = "stage-timing")]
     rusty_nvenc::probe::reset();
     let before = stream.len();
     ON.store(true, Relaxed);
     let t1 = Instant::now();
-    encode_loop(&mut encoder, frames, args.warm, counted, &mut stream);
+    encode_loop(
+        &mut encoder,
+        frames,
+        args.warm,
+        counted,
+        &mut stream,
+        &mut donors,
+    );
     let loop_ms = t1.elapsed().as_secs_f64() * 1e3;
     ON.store(false, Relaxed);
     let packets_counted = stream.len() - before;

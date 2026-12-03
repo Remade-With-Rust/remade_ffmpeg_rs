@@ -99,6 +99,9 @@ pub struct Encoder {
     in_flight: Vec<(u32, u64, u64)>,
     /// The decode timestamps of the packets still to come out.
     timestamps: DecodeTimestamps,
+    /// Packet buffers handed back with [`Encoder::recycle_packet`], reused
+    /// (cleared) for the next packets instead of allocating.
+    spare: Vec<Vec<u8>>,
     /// The pool. The `'static` is not real: every slot borrows `*session`.
     /// Declared before `session` and emptied first in `drop`.
     slots: Vec<Slot<'static>>,
@@ -197,6 +200,7 @@ impl Encoder {
             lookahead: u64::from(init.lookahead),
             in_flight: Vec::with_capacity(slot_count),
             timestamps: DecodeTimestamps::new(init.b_frames),
+            spare: Vec::new(),
             slots: Vec::with_capacity(slot_count),
             session,
             width: init.width,
@@ -476,6 +480,7 @@ impl Encoder {
         // own, as without it.
         let _current = slot.output.session().cuda().make_current().ok();
         let in_flight = &mut self.in_flight;
+        let spare = &mut self.spare;
         let packet = slot.output.lock().and_then(|locked| {
             // The driver echoes the frame index it was given as a timestamp.
             let position = in_flight
@@ -491,7 +496,14 @@ impl Encoder {
             };
             let (frame_index, pts, duration) = in_flight.swap_remove(position);
             Ok(Packet {
-                data: time(Stage::PacketCopy, || locked.data().to_vec()),
+                data: time(Stage::PacketCopy, || match spare.pop() {
+                    Some(mut data) => {
+                        data.clear();
+                        data.extend_from_slice(locked.data());
+                        data
+                    }
+                    None => locked.data().to_vec(),
+                }),
                 pts,
                 // Set below, once the lock is known to have worked.
                 dts: 0,
@@ -514,6 +526,35 @@ impl Encoder {
         packet.dts = self.timestamps.next();
         self.packets_out = self.packets_out.wrapping_add(1);
         Ok(Some(packet))
+    }
+
+    /// Hands a packet back once its bytes have been used, so that its buffer
+    /// holds the next packet [`receive_packet`](Encoder::receive_packet)
+    /// returns instead of a new allocation. Optional: a packet that is
+    /// simply dropped costs one allocation per packet, nothing else.
+    ///
+    /// At most one buffer per input surface is kept; any more are dropped.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame};
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// # let mut encoder = Encoder::new(&Config::h264(1280, 720))?;
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// let mut out = std::io::sink();
+    /// for i in 0..60 {
+    ///     let frame = Frame::from_nv12(&nv12, 1280, 720, i)?;
+    ///     if let Some(packet) = encoder.encode(&frame)? {
+    ///         std::io::Write::write_all(&mut out, &packet.data).unwrap();
+    ///         encoder.recycle_packet(packet);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn recycle_packet(&mut self, packet: Packet) {
+        if self.spare.len() < self.slots.len() {
+            self.spare.push(packet.data);
+        }
     }
 
     /// Sends one frame and takes one packet if one is ready:
