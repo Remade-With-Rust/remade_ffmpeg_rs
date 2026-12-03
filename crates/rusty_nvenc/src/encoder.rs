@@ -86,6 +86,9 @@ pub struct Encoder {
     lookahead: u64,
     /// Slots free for the next frame.
     free: Vec<usize>,
+    /// Announced pictures kept back before one is handed out
+    /// (`Config::output_delay`).
+    output_delay: usize,
     /// What the caller said about each frame the driver still holds: (frame
     /// index, timestamp, duration). The driver is given the frame index as
     /// its timestamp and hands it back with the encoded picture, which is
@@ -159,13 +162,17 @@ impl Encoder {
 
         // The driver can hold one frame per B-frame and per lookahead frame
         // before it must emit; plus the frame being submitted, plus spares.
-        let slot_count = init.b_frames as usize + init.lookahead as usize + 1 + SPARE_SLOTS;
+        // The output delay keeps that many announced pictures on top.
+        let output_delay = config.effective_output_delay() as usize;
+        let slot_count =
+            init.b_frames as usize + init.lookahead as usize + 1 + output_delay + SPARE_SLOTS;
 
         let session = NonNull::from(Box::leak(Box::new(session)));
         let mut encoder = Self {
             ready: VecDeque::with_capacity(slot_count),
             pending: VecDeque::with_capacity(slot_count),
             free: Vec::with_capacity(slot_count),
+            output_delay,
             submitted: 0,
             lookahead: u64::from(init.lookahead),
             in_flight: Vec::with_capacity(slot_count),
@@ -242,6 +249,13 @@ impl Encoder {
     #[must_use]
     pub fn free_slots(&self) -> usize {
         self.free.len()
+    }
+
+    /// The number of pictures kept back while the GPU works on them: the
+    /// configuration's [`Config::output_delay`], or its tuning's default.
+    #[must_use]
+    pub fn output_delay(&self) -> usize {
+        self.output_delay
     }
 
     fn session(&self) -> &Session {
@@ -382,16 +396,26 @@ impl Encoder {
         }
     }
 
-    /// Takes the next encoded picture, if the driver has one ready. Blocks
-    /// only for as long as that picture still needs to finish encoding.
+    /// Takes the next encoded picture, if one is due. Blocks only for as
+    /// long as that picture still needs to finish encoding.
     ///
-    /// Packets come in decode order. `Ok(None)` means nothing is ready yet:
-    /// send more frames, or call [`finish`](Encoder::finish) to drain.
+    /// Packets come in decode order. `Ok(None)` means nothing is due yet:
+    /// the driver has announced no more than [`Config::output_delay`]
+    /// pictures that have not been handed out. Send more frames, or call
+    /// [`finish`](Encoder::finish) to drain.
     ///
     /// # Errors
     ///
     /// [`Error::Driver`] or [`Error::Cuda`] if reading the output fails.
     pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
+        // The newest announced pictures are the ones the GPU is still
+        // encoding. Locking one of those blocks until it is done, and the
+        // GPU then idles while the caller uploads the next frame; holding
+        // `output_delay` of them back lets the two overlap. At the end of
+        // the stream nothing newer is coming, so everything goes out.
+        if !self.finished && self.ready.len() <= self.output_delay {
+            return Ok(None);
+        }
         let Some(index) = self.ready.pop_front() else {
             return Ok(None);
         };
@@ -438,9 +462,11 @@ impl Encoder {
     /// [`send_frame`](Encoder::send_frame) then
     /// [`receive_packet`](Encoder::receive_packet).
     ///
-    /// Without B-frames or lookahead this returns the packet of the frame
-    /// just sent. With them, the first calls return `None` and later calls
-    /// return earlier frames' packets.
+    /// The first calls return `None` and later calls return earlier frames'
+    /// packets: the encoder keeps [`Config::output_delay`] pictures back,
+    /// and B-frames and lookahead hold more. Only with an output delay of 0
+    /// and neither of those does this return the packet of the frame just
+    /// sent.
     ///
     /// # Errors
     ///

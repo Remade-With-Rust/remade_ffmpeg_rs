@@ -69,6 +69,12 @@ impl Encoder {
         match self.never {}
     }
 
+    /// The number of pictures kept back while the GPU works on them.
+    #[must_use]
+    pub fn output_delay(&self) -> usize {
+        match self.never {}
+    }
+
     /// The stream's parameter sets.
     ///
     /// # Errors

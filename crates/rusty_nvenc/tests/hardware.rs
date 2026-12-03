@@ -367,7 +367,10 @@ fn lookahead_presets_hand_out_only_finished_pictures() {
             c.gop_length = Some(17);
             let what = format!("{} with {b_frames} B-frames", preset.name());
 
-            // Eager: after every frame, take everything that is ready.
+            // Eager: after every frame, take everything that is ready, with
+            // no output delay, so that the newest announced picture is
+            // locked every time.
+            c.output_delay = Some(0);
             let mut encoder = Encoder::new(&c).expect("encoder");
             let mut eager = Vec::new();
             for (i, data) in clip.iter().enumerate() {
@@ -390,7 +393,9 @@ fn lookahead_presets_hand_out_only_finished_pictures() {
             order.sort_unstable();
             assert_eq!(order, (0..N as u32).collect::<Vec<_>>(), "{what}");
 
-            // One packet per frame sent, the rest at the end.
+            // One packet per frame sent, the rest at the end, with the
+            // default output delay.
+            c.output_delay = None;
             let late = encode(&c, &clip).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(stream(&eager), stream(&late), "{what}");
 
@@ -404,6 +409,84 @@ fn lookahead_presets_hand_out_only_finished_pictures() {
     }
 }
 
+/// The output delay decides when a packet comes out and nothing else: the
+/// stream and every packet's fields are the same at any delay, and a caller
+/// who takes all it can after each frame is left holding exactly the delay.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn the_output_delay_moves_packets_not_bytes() {
+    let clip = clip(FRAMES);
+    let describe = |packets: &[Packet]| -> Vec<(u32, u64, u64, bool, PictureType, u32)> {
+        packets
+            .iter()
+            .map(|p| {
+                (
+                    p.frame_index,
+                    p.pts,
+                    p.duration,
+                    p.keyframe,
+                    p.picture_type,
+                    p.average_qp,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        Encoder::new(&config()).expect("encoder").output_delay(),
+        Config::DEFAULT_OUTPUT_DELAY as usize
+    );
+    for (preset, b_frames) in [
+        (Preset::P1, 0),
+        (Preset::P4, 2),
+        (Preset::P6, 1),
+        (Preset::P7, 3),
+    ] {
+        let mut c = config();
+        c.preset = preset;
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(17);
+        c.output_delay = Some(0);
+        let reference = encode(&c, &clip).expect("reference");
+        assert_eq!(reference.len(), FRAMES);
+        for delay in [1, 2, 3, 7, Config::MAX_OUTPUT_DELAY] {
+            let what = format!("{} with {b_frames} B-frames, delay {delay}", preset.name());
+            c.output_delay = Some(delay);
+            let mut encoder = Encoder::new(&c).expect("encoder");
+            assert_eq!(encoder.output_delay(), delay as usize, "{what}");
+            let mut packets = Vec::new();
+            for (i, data) in clip.iter().enumerate() {
+                let mut frame =
+                    Frame::from_nv12(data, WIDTH, HEIGHT, 100 + i as u64).expect("frame");
+                frame.duration = 1;
+                encoder
+                    .send_frame(&frame)
+                    .unwrap_or_else(|e| panic!("{what}: send {i}: {e}"));
+                while let Some(p) = encoder
+                    .receive_packet()
+                    .unwrap_or_else(|e| panic!("{what}: receive after frame {i}: {e}"))
+                {
+                    packets.push(p);
+                }
+                let held = encoder.frames_sent() - encoder.packets_received();
+                assert!(
+                    held >= delay.min(i as u32 + 1),
+                    "{what}: {held} held after frame {i}"
+                );
+                if b_frames == 0 && preset == Preset::P1 {
+                    // Nothing else holds frames back: exactly the delay.
+                    assert_eq!(held, delay.min(i as u32 + 1), "{what}: frame {i}");
+                }
+            }
+            encoder.finish().expect("finish");
+            while let Some(p) = encoder.receive_packet().expect("drain") {
+                packets.push(p);
+            }
+            assert_eq!(describe(&packets), describe(&reference), "{what}");
+            assert!(stream(&packets) == stream(&reference), "{what}: bytes");
+        }
+    }
+}
+
 /// A caller who never collects packets is told so, loses nothing, and gets
 /// the same stream once it does collect.
 #[test]
@@ -412,7 +495,11 @@ fn a_full_queue_is_an_error_not_a_loss() {
     let clip = clip(FRAMES);
     let reference = stream(&encode(&config(), &clip).expect("reference"));
 
-    let mut encoder = Encoder::new(&config()).expect("encoder");
+    // No output delay: draining then empties the encoder, which makes the
+    // arithmetic below exact.
+    let mut undelayed = config();
+    undelayed.output_delay = Some(0);
+    let mut encoder = Encoder::new(&undelayed).expect("encoder");
     let capacity = encoder.free_slots();
     assert!(capacity >= 2);
     let mut packets = Vec::new();
@@ -485,7 +572,7 @@ fn dropping_with_frames_held_by_the_driver() {
 }
 
 /// Drops encoders at random points of random streams: any number of
-/// B-frames, any number of frames sent, packets collected or not, finished
+/// B-frames, any output delay, any number of frames sent, packets collected or not, finished
 /// or not, drained or not. No sequence of safe calls followed by a drop may
 /// crash, and an encoder made afterwards must still give the reference
 /// bytes. `NVENC_STRESS` sets the number of rounds (default 60).
@@ -512,6 +599,9 @@ fn dropping_at_random_points_never_crashes() {
         c.gop_length = Some(b_frames + 2 + next(40));
         let frames = next(14) as usize;
         let receive_one_in = 1 + next(4);
+        // Any output delay: it decides how many announced pictures are
+        // still unread when the encoder goes.
+        c.output_delay = Some(next(5));
         let mut encoder = Encoder::new(&c).expect("encoder");
         let (mut sent, mut received) = (0u32, 0u32);
         for data in clip.iter().take(frames) {
@@ -575,7 +665,10 @@ fn dropping_mid_stream_releases_everything() {
 #[ignore = "needs an NVIDIA GPU and driver"]
 fn bad_input_is_a_typed_error() {
     let clip = clip(1);
-    let mut encoder = Encoder::new(&config()).expect("encoder");
+    // No output delay, so that the good frame's packet comes straight back.
+    let mut undelayed = config();
+    undelayed.output_delay = Some(0);
+    let mut encoder = Encoder::new(&undelayed).expect("encoder");
     let good = Frame::from_nv12(&clip[0], WIDTH, HEIGHT, 0).expect("frame");
 
     let mut short = good;

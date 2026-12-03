@@ -66,7 +66,7 @@ fn usage() -> ! {
          [--tune hq|ll|ull] [--gop N] [--bf N] [--profile baseline|main|high] \
          [--entropy cabac|cavlc] [--t8x8 on|off] [--pic-timing on|off] \
          [--bitstream-restriction on|off] [--slices N] [--fps N] [--frames N] [--min-psnr DB] \
-         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--fault NAME[=N]]"
+         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--output-delay N] \n         [--fault NAME[=N]]"
     );
     std::process::exit(2)
 }
@@ -141,6 +141,7 @@ fn parse_args() -> Args {
             }
             "--slices" => args.config.h264.slices = Some(number()),
             "--fps" => args.config.frame_rate = (number(), 1),
+            "--output-delay" => args.config.output_delay = Some(number()),
             "--frames" => args.frames = Some(number() as usize),
             "--min-psnr" => args.min_psnr = value.parse().unwrap_or_else(|_| usage()),
             "--stride-pad" => args.stride_pad = number() as usize,

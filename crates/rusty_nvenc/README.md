@@ -18,8 +18,7 @@ no `-sys` crate, no C toolchain in the build.
   but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
 - Not here yet: bitrate rate control (VBR, CBR), 10-bit and 4:4:4 input, lossless,
-  reconfiguration, decode timestamps for B-frame streams. Nothing is tuned for speed and no
-  speed is claimed.
+  reconfiguration, decode timestamps for B-frame streams.
 
 ## What "pure Rust" means for a hardware encoder
 
@@ -64,6 +63,12 @@ fn encode(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_
   several encoders can share one driver and one context.
 - `send_frame`, `receive_packet` and `finish` are the three calls underneath; `encode` is
   `send_frame` then `receive_packet`.
+- Packets come out a little behind the frames. The encoder keeps `Config::output_delay`
+  pictures back (2 by default, 0 for the low-latency tunings) so that the GPU encodes one
+  frame while the next is uploaded; B-frames and lookahead hold more. So the first calls to
+  `encode` return `None`, and `finish` then `receive_packet` hands out the rest. The delay
+  changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
+  packet as early as possible, at the price of throughput (see Speed below).
 - A `Frame` borrows its two planes with their strides. It is uploaded during the call;
   nothing is kept.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
@@ -157,6 +162,27 @@ What this evidence does not cover: other GPUs and drivers, native Linux (only WS
 run), frame sizes other than 352x288, 640x360 and 1280x720, and anything in the "not here
 yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
 on your own machine before relying on it.
+
+## Speed
+
+Measured after 0.1.0, on the same machine (WSL 2, so every driver call crosses into the
+Windows host; native Linux has not been measured). Whole process, pinned to one core, three
+arms in rotating order for 8 rounds, with an FFmpeg-against-FFmpeg pair in every round as the
+noise floor. Output discarded; the bytes were identical to FFmpeg's in every cell first.
+
+| Cell | Wall, this crate / FFmpeg | CPU, this crate / FFmpeg | FFmpeg / FFmpeg (noise) |
+|---|---|---|---|
+| 1920x1080, P1, Main, no B-frames, 1800 frames | 0.80 (faster in 8 of 8) | 0.67 (8 of 8) | 0.95 |
+| 1920x1080, P4, High, 2 B-frames, 1800 frames | 0.89 (7 of 8) | 0.62 (7 of 8) | 0.97 |
+| 1920x1080, P7, High, 2 B-frames, 1200 frames | 0.96 (8 of 8) | 0.67 (8 of 8) | 1.00 |
+| 640x360, P4, High, 2 B-frames, 5400 frames | 0.97 (5 of 8): no difference | 0.88 (6 of 8): no difference | 0.99 |
+
+Single pairs swung by 20% and more on this machine, so read the win counts with the
+medians. With `output_delay = Some(0)` (how 0.1.0 always ran) the 1080p cells are 1.08 to 1.40
+times FFmpeg's wall time: the thread then waits for each picture before it uploads the next
+frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time is the upload
+(about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
+calls.
 
 ## Errors
 
