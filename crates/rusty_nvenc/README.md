@@ -232,19 +232,19 @@ mismatched bit depth sent on purpose ends in a typed error from the driver.
 
 AV1, on the same machine, FFmpeg's `av1_nvenc` as the reference, our own `rusty_av1d` as
 the decoder and FFmpeg's libaom decoder (independent of `rusty_av1d`'s dav1d lineage) as the
-second one. 52 streams: presets P1, P4, P6 and P7 with 0 to 3 B-frames, 8-bit and 10-bit,
-four clips from 322x242 to 1920x1080, QP (quantizer index) 60 to 200, GOP 1 to 250, output
+second one. 53 streams: presets P1, P4, P6 and P7 with 0 to 3 B-frames, 8-bit and 10-bit,
+four clips from 322x242 to 1920x1080, QP (quantizer index) 60 to 255, GOP 1 to 250, output
 delays 0, 2 and 5 and late collection; then 5 and 7 B-frames (the flat-GOP limit), a padded
 stride, the smallest size the driver takes (130x66), timing information, GOP 250, 1080p at
 P1 and P4, and a 10-bit stream from 8-bit input:
 
 | Check | Result |
 |---|---|
-| `rusty_av1d` decodes every picture, at 10 bits for every 10-bit stream | AV1_MATRIX |
-| FFmpeg (libaom) decodes each stream to the same frames, byte for byte | AV1_MATRIX |
-| PSNR against the source at the stream's bit depth, above the floor | AV1_MATRIX |
-| Frame accounting, one shown frame per packet, key frames with the sequence header, decode timestamps | AV1_MATRIX |
-| **Byte-identical to `ffmpeg -c:v av1_nvenc -f obu` at matched settings** | **AV1_MATRIX** |
+| `rusty_av1d` decodes every picture, at 10 bits for every 10-bit stream | 53 of 53 |
+| FFmpeg (libaom) decodes each stream to the same frames, byte for byte | 53 of 53 |
+| PSNR against the source at the stream's bit depth, above the floor | 53 of 53 |
+| Frame accounting, one shown frame per packet, key frames with the sequence header, decode timestamps | 53 of 53 |
+| **Byte-identical to `ffmpeg -c:v av1_nvenc -f obu` at matched settings** | **53 of 53** |
 
 AV1 needs no hidden setting beyond the `-qp` and `-b:v 0` caveats: the driver's preset already
 carries what FFmpeg writes (colour description unspecified, level and tiles automatic), and
@@ -290,7 +290,10 @@ frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time i
 (about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
 calls.
 
-AV1_SPEED
+AV1, the same method (two arms in ABBA order) with `av1_nvenc`, 1080p, quantizer index 100,
+with no other process on the GPU: wall 0.70 (P1, 8-bit, no B-frames), 0.63 (P4, 8-bit, 2
+B-frames) and 0.76 (P4, 10-bit, 2 B-frames) of FFmpeg's, faster in 8 of 8 rounds each, CPU 0.61,
+0.56 and 0.71; the noise floor spanned 0.52 to 2.33, so read it as "not slower".
 
 HEVC, the same method (two arms in ABBA order) with `hevc_nvenc`, 1080p, on a machine
 loaded by other work, so only the direction is worth reading: wall 0.93 (P1, Main, no

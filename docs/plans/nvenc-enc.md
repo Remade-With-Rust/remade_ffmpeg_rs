@@ -1061,7 +1061,108 @@ above) and were replaced.
 
 ### 15.3 Gates
 
-GATE_TABLE
+**Byte identity** (a `cell.sh` per cell on the dev machine: our gate example, then FFmpeg with
+the recipe of 15.2, `cmp` of the two `.obu` streams, and FFmpeg's libaom decode of our stream
+against `rusty_av1d`'s). **53 of 53 cells byte-identical to `ffmpeg -c:v av1_nvenc -f obu`**,
+with every gate of 5.2 passing in each, run on the final code (1aa80500):
+
+- presets P1, P4, P6 and P7, each with 0, 1, 2 and 3 B-frames, each 8-bit (NV12) and 10-bit
+  (P010) (32 cells), the lookahead presets P6 and P7 always included with B-frames;
+- clips 322x242, 640x360, 854x480 and 1920x1080 rotating; QP (quantizer index) 60, 90, 120,
+  160 and 200 (the noise clip `plasma` at 120 or more, see below); GOP 17, 30, 45, 60 and 250;
+  output delay default (2), 0, 5 and late collection, rotating;
+- extra cells, each 8- and 10-bit: intra-only (FFmpeg `-g 0`), 5 B-frames, 7 B-frames (the
+  flat-GOP limit) at P7, a stride 40 samples wider than the frame, the smallest size the driver
+  takes (130x66, P6), GOP 250 at 1080p with P7 and late collection, timing information on both
+  sides (`-timing-info 1`), and the two speed cells (1080p P1 without B-frames, P4 with 2 and
+  delay 5); a 10-bit stream from NV12 on both sides (`-highbitdepth 1`, 2 cells); QP 255.
+
+The first run of this matrix (on 96c95cb4) had 49 of 52: the two 2x2-tile cells (15.2a, tiles
+withdrawn and replaced) and the cell below.
+
+**The output buffer at QP 60 on noise (`bufprobe`).** `plasma` 1920x1080 at QP 60, P7, 3
+B-frames, 45 frames: the driver reports `NV_ENC_ERR_NOT_ENOUGH_BUFFER` from
+`nvEncLockBitstream` to both encoders. Ours returns it as `Error::Driver` and the gate example,
+which writes its stream only after a clean finish, writes nothing. FFmpeg logs "Failed locking
+bitstream buffer: not enough buffer (14)" and "Error encoding a frame: Buffer too small", exits
+with status 190, and leaves a 1,859,097-byte file. That file is one complete temporal unit (a
+temporal delimiter, the sequence header and one frame OBU, the first key frame; no OBU cut
+short); libaom decodes it to 1 frame of the 45 without an error. So neither encoder produces
+the stream: FFmpeg's file is the packet it had written before the failure, not a truncated or
+partial encode of the clip. With our `Encoder`, packets collected before the error stay with
+the caller (which picture failed on our side was not recorded); the gate example drops them on
+an error. This cell is kept
+outside the count, and the matrix holds the noise clip at QP 120 or more.
+
+**Decoder oracle.** Every cell: `rusty_av1d` 1.3.0 (pure-Rust build, strict, one thread)
+decoded every picture, at 10 bits for every P010 and `-highbitdepth` stream and 8 bits
+otherwise, and FFmpeg's libaom decode (`-c:v libaom-av1`, `yuv420p` or `yuv420p10le`) is
+byte-identical to it. libaom rather than FFmpeg's default libdav1d, because `rusty_av1d` is a
+dav1d port. PSNR against the source at the stream's bit depth: 20.7 to 49.8 dB luma (the low end
+is `plasma`, a noise clip, at QP 200); floor 28 dB up to QP 90, 24 dB up to 120, 18 dB above.
+`cell` has flat chroma and scores the capped 100 dB there.
+
+**Frame accounting and timestamps** (gate example, every cell): one packet per frame, in input
+order, each frame index once, pts carried through, exactly one shown frame per packet, the
+keyframe flag set exactly on packets with a shown key frame, each key frame with its sequence
+header, every packet starting with a temporal delimiter, `parameter_sets()` equal to the
+stream's sequence header, `dts == pts`, and a key frame within every GOP.
+
+| Preset | B | Bits | Clip | QP | GOP | Extra | Bytes vs `av1_nvenc` | Size | PSNR Y/U/V, dB |
+|---|---|---|---|---|---|---|---|---:|---|
+| P1 | 0 | 8 | small 322x242 | 60 | 30 | - | identical | 25,329 | 45.826 / 47.108 / 46.870 |
+| P1 | 0 | 10 | cell 854x480 | 90 | 60 | --late | identical | 478,794 | 38.460 / 100.000 / 100.000 |
+| P1 | 1 | 8 | life 640x360 | 90 | 250 | --output-delay0 | identical | 2,018,356 | 42.773 / 37.725 / 37.310 |
+| P1 | 1 | 10 | plasma 1920x1080 | 120 | 45 | - | identical | 44,341,871 | 32.503 / 31.936 / 31.932 |
+| P1 | 2 | 8 | cell 854x480 | 120 | 60 | --output-delay5 | identical | 458,636 | 36.522 / 100.000 / 100.000 |
+| P1 | 2 | 10 | small 322x242 | 160 | 17 | --output-delay0 | identical | 9,616 | 39.284 / 37.785 / 36.449 |
+| P1 | 3 | 8 | plasma 1920x1080 | 160 | 45 | --late | identical | 44,735,729 | 26.595 / 25.951 / 25.961 |
+| P1 | 3 | 10 | life 640x360 | 200 | 30 | --output-delay5 | identical | 90,618 | 27.832 / 31.109 / 29.005 |
+| P4 | 0 | 8 | small 322x242 | 200 | 17 | - | identical | 8,315 | 35.292 / 32.229 / 31.148 |
+| P4 | 0 | 10 | cell 854x480 | 60 | 250 | --late | identical | 320,199 | 43.334 / 100.000 / 100.000 |
+| P4 | 1 | 8 | life 640x360 | 60 | 30 | --output-delay0 | identical | 2,567,102 | 46.998 / 41.105 / 40.861 |
+| P4 | 1 | 10 | plasma 1920x1080 | 120 | 60 | - | identical | 44,646,907 | 32.723 / 31.901 / 31.899 |
+| P4 | 2 | 8 | cell 854x480 | 90 | 250 | --output-delay5 | identical | 278,160 | 41.314 / 100.000 / 100.000 |
+| P4 | 2 | 10 | small 322x242 | 120 | 45 | --output-delay0 | identical | 8,552 | 45.242 / 43.323 / 42.159 |
+| P4 | 3 | 8 | plasma 1920x1080 | 120 | 60 | --late | identical | 64,253,000 | 32.828 / 32.021 / 32.049 |
+| P4 | 3 | 10 | life 640x360 | 160 | 17 | --output-delay5 | identical | 370,107 | 32.026 / 33.450 / 30.975 |
+| P6 | 0 | 8 | small 322x242 | 160 | 45 | - | identical | 8,341 | 41.765 / 37.080 / 36.815 |
+| P6 | 0 | 10 | cell 854x480 | 200 | 30 | --late | identical | 242,660 | 25.325 / 100.000 / 100.000 |
+| P6 | 1 | 8 | life 640x360 | 200 | 17 | --output-delay0 | identical | 410,515 | 27.118 / 28.451 / 25.874 |
+| P6 | 1 | 10 | plasma 1920x1080 | 120 | 250 | - | identical | 44,542,113 | 32.736 / 31.923 / 31.924 |
+| P6 | 2 | 8 | cell 854x480 | 60 | 30 | --output-delay5 | identical | 923,509 | 44.319 / 100.000 / 100.000 |
+| P6 | 2 | 10 | small 322x242 | 90 | 60 | --output-delay0 | identical | 10,705 | 47.578 / 46.338 / 45.601 |
+| P6 | 3 | 8 | plasma 1920x1080 | 120 | 250 | --late | identical | 64,282,969 | 32.831 / 32.027 / 32.056 |
+| P6 | 3 | 10 | life 640x360 | 120 | 45 | --output-delay5 | identical | 992,666 | 37.564 / 36.782 / 34.957 |
+| P7 | 0 | 8 | small 322x242 | 120 | 60 | - | identical | 11,936 | 44.915 / 41.887 / 41.996 |
+| P7 | 0 | 10 | cell 854x480 | 160 | 17 | --late | identical | 624,862 | 30.367 / 100.000 / 100.000 |
+| P7 | 1 | 8 | life 640x360 | 160 | 45 | --output-delay0 | identical | 932,136 | 33.641 / 31.426 / 29.017 |
+| P7 | 1 | 10 | plasma 1920x1080 | 200 | 30 | - | identical | 8,837,011 | 20.677 / 24.754 / 24.465 |
+| P7 | 2 | 8 | cell 854x480 | 200 | 17 | --output-delay5 | identical | 590,161 | 25.350 / 100.000 / 100.000 |
+| P7 | 2 | 10 | small 322x242 | 60 | 250 | --output-delay0 | identical | 13,341 | 49.379 / 49.313 / 48.626 |
+| P7 | 3 | 8 | plasma 1920x1080 | 120 | 30 | --late | identical | 64,036,072 | 32.841 / 32.031 / 32.060 |
+| P7 | 3 | 10 | life 640x360 | 90 | 60 | --output-delay5 | identical | 1,524,653 | 41.341 / 39.403 / 38.282 |
+| P4 | 0 | 8 | small 322x242 | 90 | 1 | - | identical | 153,410 | 45.321 / 45.225 / 45.052 |
+| P4 | 5 | 8 | life 640x360 | 120 | 60 | - | identical | 1,628,462 | 39.735 / 34.915 / 33.953 |
+| P7 | 7 | 8 | cell 854x480 | 120 | 60 | - | identical | 452,044 | 37.028 / 100.000 / 100.000 |
+| P4 | 2 | 8 | life 640x360 | 100 | 30 | --stride-pad40 | identical | 1,966,260 | 42.325 / 36.878 / 36.524 |
+| P6 | 2 | 8 | tiny 130x66 | 100 | 30 | - | identical | 30,855 | 40.872 / 38.836 / 38.408 |
+| P7 | 3 | 8 | plasma 1920x1080 | 160 | 250 | --late | identical | 44,904,658 | 26.761 / 25.972 / 25.979 |
+| P4 | 0 | 8 | small 322x242 | 100 | 30 | --timing-infoon | identical | 18,397 | 45.611 / 43.788 / 43.757 |
+| P1 | 0 | 8 | ts2 1920x1080 | 100 | 60 | - | identical | 2,072,043 | 49.380 / 45.255 / 45.987 |
+| P4 | 2 | 8 | ts2 1920x1080 | 100 | 60 | --output-delay5 | identical | 2,012,521 | 49.809 / 45.935 / 47.112 |
+| P4 | 0 | 10 | small 322x242 | 90 | 1 | - | identical | 127,518 | 46.907 / 45.822 / 45.105 |
+| P4 | 5 | 10 | life 640x360 | 120 | 60 | - | identical | 980,495 | 37.476 / 36.785 / 34.981 |
+| P7 | 7 | 10 | cell 854x480 | 120 | 60 | - | identical | 383,047 | 36.028 / 100.000 / 100.000 |
+| P4 | 2 | 10 | life 640x360 | 100 | 30 | --stride-pad40 | identical | 1,348,033 | 40.170 / 38.459 / 37.244 |
+| P6 | 2 | 10 | tiny 130x66 | 100 | 30 | - | identical | 18,026 | 41.482 / 39.704 / 39.344 |
+| P7 | 3 | 10 | plasma 1920x1080 | 160 | 250 | --late | identical | 25,270,914 | 26.482 / 27.386 / 27.249 |
+| P4 | 0 | 10 | small 322x242 | 100 | 30 | --timing-infoon | identical | 15,146 | 46.532 / 44.544 / 43.867 |
+| P1 | 0 | 10 | ts2 1920x1080 | 100 | 60 | - | identical | 1,202,304 | 48.845 / 46.077 / 45.948 |
+| P4 | 2 | 10 | ts2 1920x1080 | 100 | 60 | --output-delay5 | identical | 1,126,878 | 49.092 / 46.516 / 46.165 |
+| P4 | 2 | 8 | life 640x360 | 100 | 60 | --highbitdepthon | identical | 1,940,047 | 42.533 / 36.948 / 36.591 |
+| P7 | 3 | 8 | small 322x242 | 100 | 30 | --highbitdepthon | identical | 12,605 | 45.735 / 45.193 / 44.711 |
+| P4 | 2 | 8 | small 322x242 | 255 | 30 | - | identical | 3,665 | 25.563 / 25.571 / 22.090 |
 
 ### 15.4 Capabilities: the AV1 minimum size, resolved
 
@@ -1107,18 +1208,65 @@ The other two AV1 capability notes of 11.7:
 | An HEVC profile on an AV1 config, HEVC or H.264 options on AV1, AV1 options on HEVC | `InvalidConfig`, before any driver call |
 | Sizes under 130x66, 8 B-frames | `UnsupportedConfig` (15.4) |
 | Initialise-params version 0, config version without bit 31, picture-params revision bit flipped, AV1 8- and 10-bit | `NV_ENC_ERR_INVALID_VERSION` from the named call |
-NEG_ROWS
+| P010 surfaces with `inputPixelBitDepthMinus8` 0 | `nvEncRegisterResource`: `NV_ENC_ERR_INVALID_PARAM` |
+| NV12 surfaces with `inputPixelBitDepthMinus8` 2 | `nvEncInitializeEncoder`: `NV_ENC_ERR_INVALID_PARAM`, "10 bit to 8 bit internal bit depth conversion is not supported." |
+| `inputPixelBitDepthMinus8` 1 or 4 (P010), 7 (NV12) | `nvEncInitializeEncoder`: `NV_ENC_ERR_INVALID_PARAM`, "Invalid input pixel bit depth." |
 | An 8-bit frame sent to a 10-bit AV1 encoder, and the reverse | `InvalidFrame`, nothing sent, no frame counted |
 
 `Fault::Av1InputBitDepthMinus8` is the new fault behind the input-depth rows.
 
 ### 15.6 Hardware suite and teardown
 
-SUITE_ROWS
+New hardware tests (8, plus 2 negative controls, 30 to 40 in all): AV1 encode/decode/accounting (input order,
+one shown frame and a temporal delimiter per packet, the sequence header on key frames only,
+the reported average QP equal to the quantizer index), 10-bit from P010 and from NV12 with
+`high_bit_depth` (10-bit decode and PSNR, wrong-sample-type refusals, a padded stride), B-frames
+(8-bit with 2 and 7, 10-bit with 1 and 3: hidden frames and `show_existing_frame` present,
+`dts == pts`), the lookahead presets P6/P7 with 0 to 3 B-frames collected eagerly at delay 0 and
+late, the output delay (1, 5, 32) against delay 0 field by field, the sequence header and forced
+key frames, the options reaching the stream (timing information and colour change the sequence
+header; colour changes nothing else; the preset's colour equals `Av1Color::UNSPECIFIED`), the
+refused configurations, and AV1 in the capabilities test. The drop tests cover AV1: the
+held-frames test adds AV1 8-bit and 10-bit with 1 to 4 B-frames, the mid-stream drop test an AV1
+round in three, and the random-drop test picks one of five kinds (H.264, HEVC Main, HEVC Main
+10, AV1 8-bit, AV1 10-bit) per round and checks an AV1 10-bit reference stream with 3 B-frames
+after every 15 drops, besides the H.264 and HEVC ones.
+
+| Check | Result |
+|---|---|
+| Hardware suite, serial (`cargo test --release -p rusty_nvenc --features fault-injection -- --ignored --test-threads 1`), on 1aa80500 | 40 + 3 + 1 pass (was 30 + 3 + 1) |
+| Unit tests and doctests, without features and with `fault-injection,stage-timing` | 46 unit, 8 doctests, both builds |
+| Drop/teardown tests (held frames, mid-stream drops) in 100 fresh processes (`--skip random`) | 100 of 100 |
+| The random-drop test, 150 rounds each (30 H.264, 24 HEVC Main, 29 HEVC Main 10, 31 AV1 8-bit, 36 AV1 10-bit; 105 dropped with frames outstanding), 3 fresh processes | 3 of 3 (the seed is fixed, so the three repeat one sequence) |
+| `fmt --check`, `clippy -D warnings` with and without `fault-injection,stage-timing`, `rustdoc -D warnings` (Linux); Windows clippy of the stub | clean |
+| `tools/nvenc/gate.sh` with `CODEC=av1` (8-bit, 2 B-frames; `BITS=10`, P7, 3 B-frames) | every gate, byte-identical |
+| H.264 and HEVC regression (`gate.sh`, presets P1/P4/P6/P7 with 0, 2 and 3 B-frames, H.264, HEVC Main and Main 10, three clips) | 36 of 36 byte-identical to `h264_nvenc` / `hevc_nvenc`, every gate passing (PSNR floor 25 dB) |
+
+The other GPU user: a second session was running its own `rusty_nvenc` hardware tests on the
+same GPU during the suite and the drop loop (`/root/nvcopies`). Nothing failed from it (no
+`NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY`); the suite took 905 s instead of about 130.
 
 ### 15.7 Speed sanity check (not a hunt)
 
-SPEED_ROWS
+`aab.py` on the dev machine (adapted from 14.7's `hab.py`): whole process, `taskset -c 2`,
+ours and `ffmpeg -c:v av1_nvenc` in ABBA order for 8 rounds plus an FFmpeg-against-FFmpeg pair
+per round as the null arm, wall by `perf_counter`, CPU by `wait4`, output discarded in the timed
+runs, the bench binary (`nvabench`, a scratch example not in the repository: one packet collected
+per frame sent, default output delay) under rusty_alloc. Work parity: our frame, packet and byte
+counts were the same in every run, and the bytes equal FFmpeg's (checked in a warm-up run per
+cell). 1080p is the `testsrc2` clip of section 12, quantizer index 100, GOP 60. No other process
+was using the GPU when the run started or ended (the other session's tests had stopped; checked
+with `nvidia-smi` and `ps`), but single runs still swung widely, as the null arm shows.
+
+| Cell | Wall, ours / FFmpeg (ours faster) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
+|---|---|---|---|---|
+| P1, 8-bit, no B-frames, 1800 frames | 0.70 (8 of 8) | 0.61 (8 of 8) | 0.98 (0.79..2.33) | 289 / 205 |
+| P4, 8-bit, 2 B-frames, 1800 frames | 0.63 (8 of 8) | 0.56 (8 of 8) | 1.02 (0.52..1.13) | 303 / 191 |
+| P4, 10-bit from P010, 2 B-frames, 1200 frames | 0.76 (8 of 8) | 0.71 (8 of 8) | 0.99 (0.92..1.38) | 185 / 139 |
+
+Read it as "not slower than FFmpeg": 8 of 8 is z = 2.83, and the null arm's span (0.52 to 2.33)
+is wider than the differences. The direction matches H.264 (12.2) and HEVC (14.7). No hunt was
+made, by instruction.
 
 ### 15.8 Traps met
 

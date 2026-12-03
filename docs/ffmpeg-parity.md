@@ -67,7 +67,7 @@ x86-64, an NVIDIA GPU and driver, constant QP. Shipped as a crate on crates.io;
 |---|---|---|---|
 | `h264_nvenc` | `Config::h264` | 8-bit NV12 | 42 of 42 streams (presets P1, P4, P6, P7 with 0 to 3 B-frames, four clips) |
 | `hevc_nvenc` | `Config::hevc` | Main from NV12, Main 10 from P010 | 46 of 46 streams |
-| `av1_nvenc` | `Config::av1` | 8-bit NV12, 10-bit P010 (RTX 40 series and later) | AV1_N streams |
+| `av1_nvenc` | `Config::av1` | 8-bit NV12, 10-bit P010 (RTX 40 series and later) | 53 of 53 streams |
 
 Measured on an RTX 4060 Laptop (driver 616.64, WSL 2) against FFmpeg 8.0.1;
 the streams also decode in `rusty_h264` / `rusty_h265` / `rusty_av1d` to the
