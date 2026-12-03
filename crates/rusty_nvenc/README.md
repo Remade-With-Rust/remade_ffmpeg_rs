@@ -5,19 +5,19 @@ no `-sys` crate, no C toolchain in the build.
 
 ## What 0.1.0 is
 
-- **A Linux-only H.264 encode path, validated at constant QP.** NV12 frames in, an Annex B
-  stream out. Linux x86-64 only.
+- **A Linux-only H.264 and HEVC encode path, validated at constant QP.** NV12 frames in
+  (or, for HEVC Main 10, 10-bit P010 frames), an Annex B stream out. Linux x86-64 only.
 - **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
   **530.41.03 or newer on Linux**. Without them every entry point returns a typed error;
   nothing falls back to software.
 - **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
   closed driver library. This crate replaces the C layer above the driver, not the driver.
-- **HEVC and AV1 definitions are present but not gated yet.** Their structs, GUIDs and
-  capability queries are here and proven against the header; nothing has encoded with them.
+- **AV1 definitions are present but not gated yet.** Its structs, GUIDs and capability
+  queries are here and proven against the header; nothing has encoded with them.
 - **The Windows loader is a stub.** The crate builds on Windows and the ABI is proven for it,
   but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: bitrate rate control (VBR, CBR), 10-bit and 4:4:4 input, lossless,
+- Not here yet: bitrate rate control (VBR, CBR), 4:4:4 input, lossless, AV1,
   reconfiguration.
 
 ## What "pure Rust" means for a hardware encoder
@@ -58,6 +58,26 @@ fn encode(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_
 }
 ```
 
+HEVC is `Config::hevc(width, height)` with the same fields, plus `config.hevc`
+(`HevcOptions`). For 10-bit input, set `config.pixel_format = PixelFormat::P010` and send
+`P010Frame`s (`Frame<u16>`: 16-bit samples, NV12 layout, the ten bits in the high bits,
+FFmpeg's `p010le`); the stream is Main 10:
+
+```rust,no_run
+use rusty_nvenc::{Config, Encoder, Frame, PixelFormat};
+
+fn encode_10bit(p010: &[u16], width: u32, height: u32) -> Result<(), rusty_nvenc::Error> {
+    let mut config = Config::hevc(width, height);
+    config.pixel_format = PixelFormat::P010;
+    let mut encoder = Encoder::new(&config)?;
+    let frame = Frame::from_p010(p010, width, height, 0)?;
+    let _ = encoder.encode(&frame)?;
+    encoder.finish()?;
+    while let Some(_packet) = encoder.receive_packet()? {}
+    Ok(())
+}
+```
+
 - `Encoder::new(&Config)` loads the driver, creates a CUDA context and opens a session.
   `Encoder::with_session(session, &config)` starts one on a session the caller opened, so
   several encoders can share one driver and one context.
@@ -69,8 +89,9 @@ fn encode(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_
   `encode` return `None`, and `finish` then `receive_packet` hands out the rest. The delay
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
   packet as early as possible, at the price of throughput (see Speed below).
-- A `Frame` borrows its two planes with their strides. It is uploaded during the call;
-  nothing is kept.
+- A `Frame` borrows its two planes with their strides (in samples). It is uploaded during
+  the call; nothing is kept. A frame whose sample type is not the encoder's pixel format is
+  refused with `Error::InvalidFrame`.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from
   input order only with B-frames.
@@ -116,8 +137,10 @@ On the development machine (RTX 4060 Laptop, driver 616.64, under WSL 2):
 | Weighted prediction | yes | yes | no |
 | Interlaced | no | no | no |
 
-These are what the driver reports, not what this crate encodes: 0.1.0 encodes H.264, 8-bit
-4:2:0.
+These are what the driver reports, not what this crate encodes, which is H.264 8-bit 4:2:0
+and HEVC 8-bit and 10-bit 4:2:0. For H.264 and HEVC the reported minimum size is exclusive:
+the driver refuses 145x49 (H.264) and 129x33 (HEVC) themselves and takes one pixel more on
+each axis; `CodecCapabilities::supports_size` and the encoder apply that.
 
 ## Evidence
 
@@ -149,6 +172,23 @@ P-frame QP only (I and B follow `i_qfactor` and `b_qfactor`), its default profil
 and it always asks for the picture timing SEI, one slice per picture and the VUI bitstream
 restriction, which changes the pictures and not only the header. `tools/nvenc/gate.sh` in
 the repository sets all of that on both sides.
+
+HEVC, on the same machine, FFmpeg's `hevc_nvenc` as the reference and our own `rusty_h265`
+as the decoder (46 streams: presets P1, P4, P6 and P7 with 0 to 3 B-frames, Main and Main 10,
+four clips from 322x242 to 1920x1080, QP 18 to 35, GOP 1 to 250, output delays 0, 2 and 5 and
+late collection, 4 and 5 B-frames, a padded stride, access unit delimiters):
+
+| Check | Result |
+|---|---|
+| `rusty_h265` decodes every picture, at 10 bits for every Main 10 stream | 46 of 46 |
+| FFmpeg decodes each stream to the same frames, byte for byte | 46 of 46 |
+| PSNR against the source at the stream's bit depth, above the floor | 46 of 46 |
+| Frame accounting, keyframes on IDR pictures with VPS/SPS/PPS, decode timestamps | 46 of 46 |
+| **Byte-identical to `ffmpeg -c:v hevc_nvenc` at matched settings** | **46 of 46** |
+
+For HEVC FFmpeg's hidden settings are fewer: the same `-qp` and `-b:v 0` caveats, the
+picture timing SEI (which changes only the SPS), and no VUI bitstream restriction. A
+mismatched bit depth sent on purpose ends in a typed error from the driver.
 
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 
@@ -187,6 +227,11 @@ frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time i
 (about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
 calls.
 
+HEVC, the same method (two arms in ABBA order) with `hevc_nvenc`, 1080p, on a machine
+loaded by other work, so only the direction is worth reading: wall 0.93 (P1, Main, no
+B-frames), 0.88 (P4, Main, 2 B-frames) and 0.95 (P4, Main 10, 2 B-frames) of FFmpeg's, faster
+in 6, 7 and 6 of 8 rounds, against a noise floor that spanned 0.46 to 1.20.
+
 ## Errors
 
 Every failure is a variant of `Error`; nothing panics on a driver or platform problem.
@@ -200,7 +245,7 @@ Every failure is a variant of `Error`; nothing panics on a driver or platform pr
 | `Driver { call, status, detail }` | a driver call failed; `detail` is the driver's own description |
 | `Cuda { call, code }` | a CUDA call failed |
 | `InvalidConfig`, `UnsupportedConfig` | the configuration is wrong anywhere, or beyond this GPU |
-| `InvalidFrame` | a plane is too small for the frame size; nothing was sent |
+| `InvalidFrame` | a plane is too small for the frame size, or its sample type is not the encoder's pixel format; nothing was sent |
 | `InvalidCall`, `QueueFull` | the call does not fit the encoder's state |
 
 ## Threads

@@ -1,10 +1,12 @@
 # NVENC encoder in pure Rust (`rusty_nvenc`)
 
 Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
-memory, capability queries, H.264 at constant QP; Linux). B6 onward is not started. Section
-10 lists what B0 to B2 found that differs from this plan as first written, section 11 what
-B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of B6 that
-is built (decode timestamps); the census is `nvenc-abi-census.md`.
+memory, capability queries, H.264 at constant QP; Linux), and the HEVC half of B7 (HEVC Main
+and Main 10 at constant QP). The rest of B6 and B7 (AV1) and B8 onward are not started.
+Section 10 lists what B0 to B2 found that differs from this plan as first written, section
+11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of
+B6 that is built (decode timestamps), section 14 what HEVC found; the census is
+`nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -717,3 +719,209 @@ the ends of the integer range.
 | Section 5.2 on a 600-frame clip (640x360 `testsrc2` with noise): our decoder, FFmpeg's decode identical, PSNR, accounting, decode timestamps exact, bytes equal to FFmpeg's | 8 of 8 cells: 0 to 4 B-frames, presets P1, P4, P6 and P7, GOP 30 to 250, output delay 0, 2 and 5, late collection |
 | Hardware suite, serial | 21 + 3 + 1 pass; the B-frame and lookahead tests now assert every packet's decode timestamp (P6 and P7 with 0 to 3 B-frames, collected eagerly at delay 0 and normally) |
 | Byte-identity matrix of section 12.2, rerun on this code | 42 of 42 |
+
+## 14. B7 HEVC (2026-12-02)
+
+HEVC Main from NV12 and HEVC Main 10 from P010, at constant QP, on the same machine as
+sections 11 to 13 (RTX 4060 Laptop, driver 616.64, WSL 2, FFmpeg 8.0.1). AV1, the other half
+of B7, is not started.
+
+### 14.1 What had to be built
+
+Less than the plan expected. B1 had already written and proven `NV_ENC_CONFIG_HEVC`,
+`NV_ENC_PIC_PARAMS_HEVC`, the codec and profile GUIDs and their bitfields against the header
+(`src/abi/layout/*.in`), so no ABI was added. What was added:
+
+- `Config::hevc(w, h)` (the same defaults as `Config::h264`), `HevcOptions` (`#[non_exhaustive]`,
+  every field an `Option` that leaves the preset's choice: picture timing SEI, slices, access
+  unit delimiters), and `Config::apply_hevc`, the HEVC twin of the H.264 config writer: IDR
+  period = GOP, `repeatSPSPPS`, `chromaFormatIDC = 1`, `pixelBitDepthMinus8` from the input.
+- `PixelFormat { Nv12, P010 }` on `Config`, and frames generic over their sample type:
+  `Frame<'a, S: Sample = u8>`, `P010Frame<'a> = Frame<'a, u16>`, `Frame::from_p010`. `Sample`
+  is sealed (`u8`, `u16`). The default type parameter keeps every existing `Frame` use
+  compiling unchanged; `send_frame` and `encode` became generic over `S`. A frame whose sample
+  type is not the encoder's format is `InvalidFrame` before anything is sent. Strides count
+  samples. The surfaces are registered as `NV_ENC_BUFFER_FORMAT_YUV420_10BIT` with rows of
+  `2 * width` bytes; the upload is the same two `cuMemcpy2D` calls.
+- With `Profile::Auto` and P010 input the encoder asks for Main 10 (FFmpeg forces it the same
+  way; the driver's own pick would not follow the input).
+- Capability checks before the driver is touched: the profile must be one the GPU lists, and
+  10-bit needs `SUPPORT_10BIT_ENCODE` and `YUV420_10BIT` among the input formats.
+
+H.264 code paths, defaults and bytes are unchanged: the 42-cell H.264 byte-identity matrix of
+12.2 (presets P1, P4, P6, P7 with 0 to 3 B-frames, four clips, delays 0, 1, 2, 7 and late)
+rerun on this code is 42 of 42 identical to `h264_nvenc`, and the H.264 hardware tests pass.
+
+### 14.2 The byte-identity recipe for HEVC
+
+FFmpeg's `nvenc_setup_hevc_config` (FFmpeg 8.0.1) differs from its H.264 one in what matters
+here:
+
+| | H.264 (11.1) | HEVC |
+|---|---|---|
+| `-qp` is the P QP only; pass `-i_qfactor 1 -i_qoffset 0 -b_qfactor 1 -b_qoffset 0` | yes | yes |
+| `-b:v 0` (else the default 2 Mbit/s lands in the VPS/SPS: HRD fields and a higher `general_level_idc`, 63 to 90 at 640x360) | yes | yes |
+| Picture timing SEI always on | yes | yes, and needed: without it the SPS differs (VUI), slice data does not |
+| One slice per picture | yes | yes, but the preset already has one: `--slices 1` changes nothing |
+| VUI bitstream restriction | set by FFmpeg, changes the pictures | **not set by FFmpeg**; the preset's value stays, so nothing to match |
+| Default profile | Main (the preset's is High) | Main; P010 input forces Main 10 |
+
+So the gate passes `-c:v hevc_nvenc -preset pN -tune hq -profile:v main|main10 -rc constqp
+-qp Q -i_qfactor 1 -i_qoffset 0 -b_qfactor 1 -b_qoffset 0 -b:v 0 -g G -bf B` (and `-g 0` for
+intra-only) against ours with `HevcOptions { picture_timing_sei: Some(true), slices: Some(1) }`.
+`-aud 1` matches `access_unit_delimiters: Some(true)`.
+
+Both missing-element probes changed only headers (`nalcmp.py`, now HEVC-aware: 90 of 90
+slices identical, VPS/SPS different), which is the opposite of H.264's bitstream restriction,
+where the pictures changed.
+
+An 8-bit stream signalled Main 10 (`Profile::HevcMain10` with NV12 input) is legal HEVC
+(Main 10 allows bit depth 8). The driver encodes it at 8 bits with `general_profile_idc` 2,
+byte-identical to FFmpeg's `-profile:v main10` with NV12 input, so it is allowed. P010 with
+`Profile::HevcMain` is refused (`InvalidConfig`): Main is 8-bit only. API 12.1 has one bit
+depth for input and stream; FFmpeg 8 (API 13) writes the newer `inputBitDepth` and
+`outputBitDepth` instead of `pixelBitDepthMinus8`, and the driver gives the same bytes for
+both.
+
+### 14.3 Gates
+
+**Byte identity** (`/root/nvhevc/in/matrix.sh` on the dev machine, one `cell.sh` per cell:
+our gate example, then FFmpeg with the recipe above, `cmp` of the two streams, and FFmpeg's
+decode of our stream against `rusty_h265`'s). 46 of 46 cells byte-identical to `ffmpeg -c:v
+hevc_nvenc`, with every gate of 5.2 passing in each:
+
+- presets P1, P4, P6 and P7, each with 0, 1, 2 and 3 B-frames, each in Main and in Main 10
+  (32 cells), the lookahead presets P6 and P7 always included with B-frames;
+- clips 322x242, 640x360, 854x480 and 1920x1080 rotating; QP 18, 23, 27, 32 and 35; GOP 17,
+  30, 45, 60 and 250; output delay default (2), 0, 5 and late collection, rotating;
+- extra cells, each in Main and Main 10: intra-only (FFmpeg `-g 0`), 4 B-frames, 5 B-frames
+  (this GPU's HEVC limit) at P7, a stride 40 samples wider than the frame, access unit
+  delimiters on both sides, and the two speed cells (1080p P1 without B-frames, P4 with 2 and
+  delay 5).
+
+The Main 10 clips are the NV12 clips converted to 10 bits with a light blur in 10-bit
+(`gblur=sigma=0.7`), so the two low bits carry content: 73% of the samples are not a multiple
+of 4.
+
+**Decoder oracle.** Every cell: `rusty_h265` 0.8.0 (published; the workspace copy is 0.7.1)
+decoded every picture, at 10 bits for every Main 10 stream and 8 bits otherwise, and FFmpeg's
+decode (`yuv420p` or `yuv420p10le`) is byte-identical to it. PSNR against the source,
+computed at the stream's bit depth (peak 1023 for 10-bit): 25.2 to 50.7 dB luma (the low end
+is `plasma`, a noise clip, at QP 35); floor 25 dB (22 at QP 32 and 35). One clip (`cell`) has
+flat chroma and scores the capped 100 dB there.
+
+**Frame accounting and decode timestamps** (in the gate example, every cell): one packet per
+frame, each frame index once, pts carried through, keyframe flag set exactly on packets with
+an `IDR_W_RADL`/`IDR_N_LP` slice, each IDR with its VPS, SPS and PPS, `parameter_sets()`
+equal to the stream's, and `dts` equal to the input timestamps shifted back by the B-frame
+count. The timestamp and output-delay code needed no change for HEVC.
+
+### 14.4 Capabilities: the minimum size, resolved for H.264 and HEVC
+
+11.7 recorded that for H.264 and HEVC "the reported minimum and the driver's behaviour agree
+(146x50 and 130x34 accepted, one block less refused)". The reported values themselves were
+never tried, and they are odd (145x49, 129x33). Through FFmpeg, which hands odd sizes to the
+driver unchanged:
+
+| Codec | Reported minimum | Refused ("Frame dimensions are less than the minimum supported value") | Encoded |
+|---|---|---|---|
+| H.264 | 145x49 | 145x49, 145x50, 146x49, 144x50, 146x48 | 146x50, 147x51 |
+| HEVC, 8-bit and 10-bit | 129x33 | 129x33, 129x34, 130x33, 128x34, 130x32 | 130x34, 131x34, 130x35, 131x35 |
+
+So for H.264 and HEVC the reported minimum is **exclusive**: one pixel more on each axis is
+the real minimum, odd sizes are fine above it. `CodecCapabilities::supports_size` now applies
+that for these two codecs (`min_width()`/`min_height()` still return the reported values,
+documented as exclusive). It changes no encode: `Config::validate` already refused the odd
+reported minima. AV1 is the other way round (the reported 192x128 is above what the driver
+takes) and stays open for the AV1 half of B7; `supports_size` keeps AV1 inclusive.
+
+The rest of the HEVC limits agree with the driver, through our encoder and through FFmpeg,
+at the limit and one step past, 8-bit and 10-bit alike: B-frames 5 encoded, 6 refused
+(`UnsupportedConfig`); 8192x34 and 192x8192 encoded, 8194x34 and 192x8194 refused; 130x34
+encoded, 128x34 and 130x32 refused. HEVC B-frames need no GOP-structure cap here: 11.7's
+"cap B-frames by GOP structure" is an AV1 matter (a flat GOP stops at 7 of its reported 31);
+HEVC's 5 holds with the flat GOP. `SUPPORT_BFRAME_REF_MODE` is likewise left to AV1.
+
+### 14.5 Negative controls
+
+| Mistake | Result |
+|---|---|
+| P010 input with H.264; P010 with `Profile::HevcMain`; `Profile::HevcFrext` (4:4:4, not built) | `InvalidConfig`, before any driver call |
+| Initialise-params version 0, config version without bit 31, picture-params revision bit flipped, HEVC 8- and 10-bit | `NV_ENC_ERR_INVALID_VERSION` from the named call |
+| P010 surfaces with `pixelBitDepthMinus8` 0, NV12 surfaces with 2 | `nvEncRegisterResource`: `NV_ENC_ERR_INVALID_PARAM` (the driver checks the registered format against the depth) |
+| `pixelBitDepthMinus8` 1, 4 or 7 | `nvEncInitializeEncoder`: `NV_ENC_ERR_INVALID_PARAM`, "Invalid input pixel bit depth." |
+| An 8-bit frame sent to a 10-bit encoder, and the reverse | `InvalidFrame`, nothing sent, no frame counted |
+| Sizes and B-frames past the GPU's HEVC limits | `UnsupportedConfig` (14.4) |
+
+None encoded a stream. (`Fault::HevcBitDepthMinus8` is the new fault behind the third and
+fourth rows.)
+
+### 14.6 Hardware suite and teardown
+
+New hardware tests: HEVC Main encode/decode/accounting, Main 10 from P010 (10-bit decode,
+10-bit PSNR, wrong-sample-type refusals, padded stride), HEVC B-frames (8-bit with 2 and 4,
+10-bit with 1 and 3), the lookahead presets P6/P7 with 0 to 3 B-frames collected eagerly at
+delay 0 and late, the output delay (1, 5, 32) against delay 0 field by field, parameter sets,
+the refused configurations, and the two HEVC negative controls. The drop tests now cover HEVC:
+the held-frames test runs H.264, HEVC Main and HEVC Main 10, each with 1 to 4 B-frames dropped
+while the driver holds frames; the random-drop test picks H.264, HEVC Main or Main 10 per
+round and checks both an H.264 and a Main 10 reference stream after every 15 drops.
+
+| Check | Result |
+|---|---|
+| Hardware suite, serial (`cargo test --release -p rusty_nvenc --features fault-injection -- --ignored --test-threads 1`) | 30 + 3 + 1 pass (was 21 + 3 + 1) |
+| Unit tests and doctests, without features and with `fault-injection,stage-timing` | 41 unit, 6 doctests, both builds |
+| Drop/teardown tests (held frames, mid-stream drops) in 100 fresh processes (`--skip random`) | 100 of 100 |
+| The random-drop test, 150 rounds each (44 H.264, 48 HEVC Main, 58 HEVC Main 10; 106 dropped with frames outstanding), 3 fresh processes | 3 of 3 (the seed is fixed, so the three repeat one sequence) |
+| `fmt --check`, `clippy -D warnings` with and without `fault-injection,stage-timing`, Linux and Windows; `cargo check` of the Windows stub; `rustdoc -D warnings` | clean |
+| The H.264 matrix of 12.2 on this code | 42 of 42 byte-identical |
+| `tools/nvenc/gate.sh`, now with `CODEC=hevc` (P010 clip for `PROFILE=main10`) | H.264, HEVC Main with 2 B-frames, Main 10 P7 with 3: every gate, byte-identical |
+
+### 14.7 Speed sanity check (not a hunt)
+
+`/root/nvhevc/in/hab.py` on the dev machine: whole process, `taskset -c 2`, ours and
+`ffmpeg -c:v hevc_nvenc` in ABBA order for 8 rounds plus an FFmpeg-against-FFmpeg pair per
+round as the null arm, wall by `perf_counter`, CPU by `wait4`, output discarded in the timed
+runs, the bench binary (`nvhbench`, one packet collected per frame sent, default output
+delay) under rusty_alloc. Work parity: our frame, packet and byte counts were the same in
+every run, and the bytes equal FFmpeg's (checked in a warm-up run per cell). 1080p is the
+`testsrc2` clip of section 12, QP 27, GOP 60.
+
+| Cell | Wall, ours / FFmpeg (ours faster) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
+|---|---|---|---|---|
+| P1, Main, no B-frames, 1800 frames | 0.93 (6 of 8) | 0.79 (6 of 8) | 0.98 (0.46..1.20) | 163 / 129 |
+| P4, Main, 2 B-frames, 1800 frames | 0.88 (7 of 8) | 0.80 (6 of 8) | 0.98 (0.52..1.18) | 121 / 110 |
+| P4, Main 10, 2 B-frames, 1200 frames | 0.95 (6 of 8) | 0.92 (6 of 8) | 0.99 (0.95..1.11) | 81 / 77 |
+
+Read it as "not slower than FFmpeg", nothing finer. The machine was loaded throughout by
+another session (a `miri` run, Postgres, Python; core 2 at 92% busy with our own run): single
+runs of the same arm swung from 4.1 to 15 s at 1080p Main, the null arm spans 0.46 to 1.20,
+and no win count is beyond z = 2.1. The ratios are of the same sign and size as H.264's in
+12.2 (0.80 and 0.89), which is what the shared code path predicts; the frame rates are far
+lower than H.264's there because the machine was busier, not because of HEVC (the fastest
+P1 run, 4.1 s, is 440 fps). No hunt was made, by instruction.
+
+### 14.8 Traps met
+
+1. **`ffmpeg` in a `while read` loop eats the loop's input** (the next cell's arguments came
+   out truncated: `all_322x242`). `-nostdin` in every FFmpeg call of the scripts.
+2. **The extension decides FFmpeg's demuxer.** An HEVC stream written as `.h264` is probed as
+   H.264; the gate example now writes `.hevc` for HEVC.
+3. **`nalcmp.py` read HEVC as H.264** and reported no slices (empty-input hash `e3b0...` on
+   both sides, which looks like "identical"). It now switches on `--hevc` or the `.hevc`
+   extension.
+4. **The GPU had 7.6 GB of its 8 GB in use by another process** at the start; nothing failed
+   for memory, but the 8192-wide probes were kept to 34 rows.
+5. **`pgrep -f NAME` in a `bash -lc 'while pgrep -f NAME ...'` waiter matches the waiter's own
+   command line** and never ends. Wait on a PID, or match a pattern the waiter does not
+   contain.
+
+### 14.9 Changes to the plan from this
+
+- **B7** is half done: HEVC passes section 5.2's gates; AV1 remains, with 11.7's AV1 notes
+  (minimum size, flat-GOP B-frame cap, B-frame reference mode 7) still open.
+- **11.7**: the H.264/HEVC sentence about the minimum size is superseded by 14.4 (exclusive
+  minima).
+- **B8**: 10-bit is already in for HEVC; it is AV1 and rate control that remain.
+- **B9**: the `rff` wrapper maps `-pix_fmt p010le` to `PixelFormat::P010` and `-profile:v
+  main10` to `Profile::HevcMain10` (an 8-bit Main 10 stream for NV12 input, as FFmpeg).
