@@ -3,8 +3,8 @@
 Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
 memory, capability queries, H.264 at constant QP; Linux). B6 onward is not started. Section
 10 lists what B0 to B2 found that differs from this plan as first written, section 11 what
-B3 to B5 found, section 12 what the first speed hunt found; the census is
-`nvenc-abi-census.md`.
+B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of B6 that
+is built (decode timestamps); the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -681,3 +681,39 @@ in 1 of 8) did not repeat in the 18-round look (1.00, 9 of 18).
 - **B6:** latency (send to matching receive, p50/p99/max) now has a knob to be measured
   against: `output_delay` 0 for the low-latency tunings.
 - **B9:** the `rff` wrapper should expose `output_delay` as FFmpeg's `-delay`.
+
+## 13. B6, first part: decode timestamps (2026-12-02)
+
+Built: `Packet::dts`. Not built yet from B6: reconfiguration, and the latency numbers of
+section 7.
+
+**The rule** (x264's and FFmpeg's): packets, in the order they come out, take the frames'
+presentation timestamps in the order the frames went in, shifted back by the B-frame count.
+A picture comes out at most that many places after its place in input order, so its decode
+timestamp is never after its presentation timestamp, and the values rise because the input
+timestamps do. The first packets have no earlier frame to borrow from: they count back from
+the first frame's timestamp in steps of the distance between the first two frames (the
+first frame's duration, then one tick, when there is no second frame or the timestamps do
+not advance). `dts` is therefore signed, and negative at the start of a stream that begins
+at 0.
+
+Two consequences:
+
+1. **With B-frames, nothing comes out until two frames are in** (or the stream ends): the
+   first decode timestamp needs the second frame's timestamp. With the default output delay
+   this changes nothing; with a delay of 0 it holds the first packet back by one frame.
+2. **`Packet` gained a public field**, which breaks code that builds a `Packet` by hand.
+   Nothing in this repository does.
+
+The arithmetic is plain data in `src/timestamps.rs`, tested without a GPU: every B-frame
+count from 0 to 5 against every stream length from 1 to 40, the fall-backs, and saturation at
+the ends of the integer range.
+
+**Gates.**
+
+| Check | Result |
+|---|---|
+| FFmpeg's own decode timestamps for the same stream (`h264_nvenc`, 2 B-frames, 12 frames, Matroska, read with `ffprobe`) | the same rule: packet k has the timestamp of input frame k - 2 (0, 33, 67, 100 ms from the third packet on). The first two, which are negative, show as N/A: Matroska does not store them |
+| Section 5.2 on a 600-frame clip (640x360 `testsrc2` with noise): our decoder, FFmpeg's decode identical, PSNR, accounting, decode timestamps exact, bytes equal to FFmpeg's | 8 of 8 cells: 0 to 4 B-frames, presets P1, P4, P6 and P7, GOP 30 to 250, output delay 0, 2 and 5, late collection |
+| Hardware suite, serial | 21 + 3 + 1 pass; the B-frame and lookahead tests now assert every packet's decode timestamp (P6 and P7 with 0 to 3 B-frames, collected eagerly at delay 0 and normally) |
+| Byte-identity matrix of section 12.2, rerun on this code | 42 of 42 |
