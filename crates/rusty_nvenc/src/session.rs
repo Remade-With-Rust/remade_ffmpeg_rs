@@ -497,6 +497,10 @@ impl Session {
     }
 
     /// What `initialize` settled, or an error if it has not run.
+    // Lazily on purpose: `Error` owns a `String` in other variants, so an
+    // eager value is a drop (`drop_in_place<Error>`) on every success, once
+    // per frame; clippy cannot see that cost.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
         self.initialized.as_ref().ok_or_else(|| Error::InvalidCall {
             reason: "the session has no encoder initialised yet",
