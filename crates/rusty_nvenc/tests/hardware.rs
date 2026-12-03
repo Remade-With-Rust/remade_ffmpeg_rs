@@ -453,10 +453,21 @@ fn pictures_larger_than_a_raw_frame_come_out_whole() {
             "{name}: the test must reach pictures over one raw frame ({largest} <= {raw})"
         );
         if name == "h264" {
+            // A cut-short picture still decodes without an error, with the
+            // missing part concealed, so the check is the pixels: at QP 10
+            // every picture must match its source closely.
             let decoded = rusty_h264::Decoder::new()
                 .decode_stream(&stream(&packets))
                 .expect("rusty_h264 decodes the oversized pictures");
             assert_eq!(decoded.len(), frames.len());
+            let luma = (w * h) as usize;
+            for (i, (f, src)) in decoded.iter().zip(&frames).enumerate() {
+                let y = psnr(&src[..luma], &f.y);
+                assert!(
+                    y > 30.0,
+                    "h264 picture {i}: luma PSNR {y:.2} dB, the picture is not whole"
+                );
+            }
         }
     }
 }
