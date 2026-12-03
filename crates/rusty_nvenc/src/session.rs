@@ -89,7 +89,9 @@ macro_rules! entry {
             .driver
             .functions()
             .$f
-            .ok_or(Error::IncompleteFunctionTable {
+            // Lazily: an `Error` built eagerly is dropped on every call
+            // that succeeds, three times a frame.
+            .ok_or_else(|| Error::IncompleteFunctionTable {
                 function: stringify!($f),
             })
     };
@@ -496,7 +498,7 @@ impl Session {
 
     /// What `initialize` settled, or an error if it has not run.
     pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
-        self.initialized.as_ref().ok_or(Error::InvalidCall {
+        self.initialized.as_ref().ok_or_else(|| Error::InvalidCall {
             reason: "the session has no encoder initialised yet",
         })
     }
