@@ -54,3 +54,7 @@ rusty_alloc-api.workspace = true
 # `default-features = false`: rusty_h264's default installs a global
 # allocator from a library, which would collide with the example's own.
 rusty_h264 = { version = "0.17.4", default-features = false, features = ["std"] }
+# And HEVC streams with our own HEVC decoder (bit-exact on the JCT-VC
+# conformance suite). Its default features are the SIMD kernels only; it
+# sets no allocator.
+rusty_h265 = "0.8.0"
