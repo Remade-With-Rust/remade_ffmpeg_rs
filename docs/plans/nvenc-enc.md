@@ -3,7 +3,8 @@
 Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
 memory, capability queries, H.264 at constant QP; Linux). B6 onward is not started. Section
 10 lists what B0 to B2 found that differs from this plan as first written, section 11 what
-B3 to B5 found; the census is `nvenc-abi-census.md`.
+B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of B6 that
+is built (decode timestamps); the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -578,3 +579,141 @@ Three things about what the capability values mean:
   driver, 12.1 client).
 - **Windows:** unchanged. The session, encoder and gates carry over; the loader and the
   CUDA library name are what is missing.
+
+## 12. What the speed hunt found (2026-12-02)
+
+0.1.0 used less CPU than FFmpeg's `h264_nvenc` and still took more wall time at 1080p (1.21
+times at preset P1). Same machine as section 11: WSL 2, where every driver call crosses into
+the Windows host, with the desktop using the GPU's 3D engine throughout (20 to 40%) and
+another session using the CPU. Native Linux has not been measured, and the split between
+stages may differ there.
+
+### 12.1 Where one frame's time went
+
+The `stage-timing` feature of the crate times and counts every per-frame driver call
+(`rusty_nvenc::probe`); the bench prints the table. 1080p `testsrc2`, P1, Main, no B-frames,
+QP 27, 1800 frames, pinned to one core. Microseconds per frame; 0.1.0 over three runs, the
+delay column over two runs for the four large stages and five for the total.
+
+| Stage | Calls per frame | 0.1.0 | With an output delay of 2 |
+|---|---|---|---|
+| `nvEncLockBitstream` | 1 | 1514 to 1596 (57 to 60%) | 345 to 387 |
+| `nvEncEncodePicture` | 1 | 447 to 524 | 385 to 426 |
+| `cuMemcpy2D`, luma and chroma | 2 | 430 to 514 | 379 to 412 |
+| `nvEncUnlockBitstream` | 1 | 74 to 85 | 57 to 65 |
+| `nvEncMapInputResource` | 1 | 29 to 33 | 36 to 39 (delay 1, a slower window) |
+| `cuCtxPushCurrent` + `cuCtxPopCurrent` | 7 pairs | 15 to 20 | 17 to 18 (the same window) |
+| copy into `Packet::data` | 1 | 3 to 5 | not re-read |
+| `nvEncUnmapInputResource` | 1 | under 1 | not re-read |
+| Not in any stage | | 8 to 9 | not re-read |
+| **Total** | | **2518 to 2786 (359 to 397 fps)** | **1209 to 1387 (721 to 827 fps)** |
+
+The stages add up to the total. What waited on what: `encode` sent a frame and locked its
+output straight away, so the thread sat in the lock until the GPU finished the picture, and
+the GPU then sat idle while the next frame was uploaded and submitted. A lock on a picture
+that finished long ago (6 ms of sleep before it) still costs 350 to 650 us: that part is the
+call itself, reading the bitstream back, and the rest of the 1.5 ms was waiting.
+
+FFmpeg does not wait there. `nvenc.c` hands a packet out only when the number of frames in
+flight has reached its `async_depth`, which is one less than its surface count: 4 surfaces
+and a depth of 3 without B-frames, 12 and 11 with two, more with lookahead. So when it
+locks a picture, two newer frames are already with the encoder. It also uploads
+differently (a driver-owned input buffer, locked, copied into and unlocked, where we copy
+into CUDA memory and map it), and it pushes and pops the CUDA context around each group of
+calls as we do.
+
+### 12.2 The fix: an output delay
+
+`Config::output_delay` is the number of announced pictures the encoder keeps back before
+`receive_packet` hands one out; `finish` releases them all. It counts pictures the driver
+has announced, not frames in flight, so B-frames and lookahead need no formula of their own.
+Default 2 for the high-quality tuning (what FFmpeg's depth of 3 amounts to without
+B-frames), 0 for the low-latency tunings, at most 32. The pool grows by the delay.
+
+It changes when packets come out and nothing else: 42 of 42 cells byte-identical to FFmpeg
+(presets P1, P4, P6 and P7, each with 0 to 3 B-frames, four clips from 322x242 to
+1920x1080, delays 0, 1, 2, 7 and late collection), and a hardware test that compares every
+packet's bytes and fields across delays 0, 1, 2, 3, 7 and 32.
+
+Sweep, encode loop only, 12 interleaved rounds per cell, ratio to delay 0 (wins of 12):
+
+| Cell | Same code twice | Delay 1 | 2 | 3 | 6 |
+|---|---|---|---|---|---|
+| 1080p P1, no B-frames (frames in flight) | 0.99 | 0.65 (12) | 0.65 (11) | 0.66 (12) | 0.63 (12) |
+| 1080p P4, 2 B-frames | 0.99 | 0.84 (12) | 0.86 (10) | 0.86 (10) | 0.91 (11) |
+| 1080p P7, 2 B-frames | 1.04 | 0.79 (12) | 0.78 (12) | 0.77 (12) | 0.77 (12) |
+| 640x360 P4, 2 B-frames | 1.06 | 1.00 (5) | 1.03 (5) | 0.87 (8) | 0.93 (8) |
+
+One picture kept back is the whole gain; more buys nothing measurable. 640x360 does not
+move: a second look (18 rounds, 0.1.0 against the new default) read 0.98 for wall and 1.00
+for CPU with a same-binary pair at 1.06, so it is neutral there, not slower.
+
+Against FFmpeg, whole process, pinned to one core, 0.1.0, the new code and FFmpeg in
+rotating order for 8 rounds, an FFmpeg pair per round as the noise floor, output discarded,
+bytes identical in every cell:
+
+| Cell | 0.1.0 / FFmpeg, wall | New / FFmpeg, wall | New / 0.1.0, wall | New / FFmpeg, CPU | FFmpeg / FFmpeg |
+|---|---|---|---|---|---|
+| 1080p P1, Main, no B-frames, 1800 frames | 1.40 (1 of 8) | 0.80 (8 of 8) | 0.58 (8 of 8) | 0.67 (8 of 8) | 0.95 |
+| 1080p P4, High, 2 B-frames, 1800 frames | 1.08 (2 of 8) | 0.89 (7 of 8) | 0.83 (7 of 8) | 0.62 (7 of 8) | 0.97 |
+| 1080p P7, High, 2 B-frames, 1200 frames | 1.16 (1 of 8) | 0.96 (8 of 8) | 0.83 (8 of 8) | 0.67 (8 of 8) | 1.00 |
+| 640x360 P4, High, 2 B-frames, 5400 frames | 0.94 (5 of 8) | 0.97 (5 of 8) | 1.06 (3 of 8) | 0.88 (6 of 8) | 0.99 |
+
+Whole-process frame rates at 1080p P1: 340 fps before, 564 after, FFmpeg 458. CPU time,
+new / 0.1.0, read 0.90, 1.00, 0.97 and 1.05 in the four cells; the 1.05 (640x360, better
+in 1 of 8) did not repeat in the 18-round look (1.00, 9 of 18).
+
+### 12.3 What was tried and not built
+
+| Lever | Measurement | Verdict |
+|---|---|---|
+| FFmpeg's upload path: a driver input buffer, lock, copy, unlock | lock + copy + unlock 500 to 580 us per frame against 555 for the two CUDA copies and the map; two run pairs, one faster and one slower; same bytes | inside the noise; not built |
+| One `cuMemcpy2D` for both planes when they are one buffer | upload 500 down to 408 us per frame (two pairs), about 6% of a frame | a real stage saving, not built: `Frame` holds two slices, and joining two borrows into one is not sound; it needs a `Frame` that can carry the whole buffer |
+| Upload on a second thread while the first locks the previous output | 1280 us per frame down to 1020 to 1100 with two cores (three pairs, a thread spawned per frame); no change pinned to one core (1300) | a real 15 to 20% for callers with a spare core, not built: it puts a worker thread inside the encoder, a decision for Tim |
+| Fewer context pushes and pops | 7 pairs, 15 to 20 us per frame, 1.2% of a frame at most | below what this machine resolves; not built |
+| No per-frame allocation of the two parameter structs | 2 allocations per frame against 1.2 ms of driver calls | not measurable; not built |
+| A deeper delay than 1 | the sweep above | no gain past 1 |
+
+### 12.4 Changes to the plan from this
+
+- **Section 7, speed:** row 1 of the ship gates holds on this machine for the four cells
+  above. The measurement must be repeated on native Linux before it is claimed in general.
+- **B6:** latency (send to matching receive, p50/p99/max) now has a knob to be measured
+  against: `output_delay` 0 for the low-latency tunings.
+- **B9:** the `rff` wrapper should expose `output_delay` as FFmpeg's `-delay`.
+
+## 13. B6, first part: decode timestamps (2026-12-02)
+
+Built: `Packet::dts`. Not built yet from B6: reconfiguration, and the latency numbers of
+section 7.
+
+**The rule** (x264's and FFmpeg's): packets, in the order they come out, take the frames'
+presentation timestamps in the order the frames went in, shifted back by the B-frame count.
+A picture comes out at most that many places after its place in input order, so its decode
+timestamp is never after its presentation timestamp, and the values rise because the input
+timestamps do. The first packets have no earlier frame to borrow from: they count back from
+the first frame's timestamp in steps of the distance between the first two frames (the
+first frame's duration, then one tick, when there is no second frame or the timestamps do
+not advance). `dts` is therefore signed, and negative at the start of a stream that begins
+at 0.
+
+Two consequences:
+
+1. **With B-frames, nothing comes out until two frames are in** (or the stream ends): the
+   first decode timestamp needs the second frame's timestamp. With the default output delay
+   this changes nothing; with a delay of 0 it holds the first packet back by one frame.
+2. **`Packet` gained a public field**, which breaks code that builds a `Packet` by hand.
+   Nothing in this repository does.
+
+The arithmetic is plain data in `src/timestamps.rs`, tested without a GPU: every B-frame
+count from 0 to 5 against every stream length from 1 to 40, the fall-backs, and saturation at
+the ends of the integer range.
+
+**Gates.**
+
+| Check | Result |
+|---|---|
+| FFmpeg's own decode timestamps for the same stream (`h264_nvenc`, 2 B-frames, 12 frames, Matroska, read with `ffprobe`) | the same rule: packet k has the timestamp of input frame k - 2 (0, 33, 67, 100 ms from the third packet on). The first two, which are negative, show as N/A: Matroska does not store them |
+| Section 5.2 on a 600-frame clip (640x360 `testsrc2` with noise): our decoder, FFmpeg's decode identical, PSNR, accounting, decode timestamps exact, bytes equal to FFmpeg's | 8 of 8 cells: 0 to 4 B-frames, presets P1, P4, P6 and P7, GOP 30 to 250, output delay 0, 2 and 5, late collection |
+| Hardware suite, serial | 21 + 3 + 1 pass; the B-frame and lookahead tests now assert every packet's decode timestamp (P6 and P7 with 0 to 3 B-frames, collected eagerly at delay 0 and normally) |
+| Byte-identity matrix of section 12.2, rerun on this code | 42 of 42 |

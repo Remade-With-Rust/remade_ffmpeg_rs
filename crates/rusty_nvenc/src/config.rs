@@ -51,7 +51,11 @@ pub enum EntropyCoding {
 }
 
 /// H.264-specific settings. `None` leaves the preset's choice in place.
+///
+/// Set fields on the `h264` field of a [`Config`]; new settings are added
+/// without a breaking release.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub struct H264Options {
     /// Entropy coding mode.
     pub entropy_coding: Option<EntropyCoding>,
@@ -120,6 +124,18 @@ pub struct Config {
     pub b_frames: Option<u32>,
     /// H.264 settings.
     pub h264: H264Options,
+    /// How many pictures the encoder keeps back while the GPU works on
+    /// them: `Encoder::receive_packet` hands a picture out only once this
+    /// many newer ones have been started. `None` is
+    /// [`Config::DEFAULT_OUTPUT_DELAY`] for the high-quality tuning and 0
+    /// for the low-latency tunings; at most [`Config::MAX_OUTPUT_DELAY`].
+    ///
+    /// It trades latency for throughput and changes no byte of the stream.
+    /// At 0 every packet is collected as soon as its picture has been
+    /// started, so the caller waits for the GPU to finish it and the GPU
+    /// then waits for the caller to upload the next frame. With a delay the
+    /// two overlap. (FFmpeg's `-delay` is the same idea.)
+    pub output_delay: Option<u32>,
     /// The GPU, by CUDA ordinal. Used by `Encoder::new`, which creates its
     /// own device context.
     pub device: u32,
@@ -129,6 +145,23 @@ pub struct Config {
 }
 
 impl Config {
+    /// The output delay of the high-quality tuning when
+    /// [`Config::output_delay`] is `None`.
+    pub const DEFAULT_OUTPUT_DELAY: u32 = 2;
+
+    /// The largest [`Config::output_delay`].
+    pub const MAX_OUTPUT_DELAY: u32 = 32;
+
+    /// The output delay the encoder runs with: the configured one, or the
+    /// tuning's default.
+    #[must_use]
+    pub fn effective_output_delay(&self) -> u32 {
+        self.output_delay.unwrap_or(match self.tuning {
+            Tuning::LowLatency | Tuning::UltraLowLatency => 0,
+            _ => Self::DEFAULT_OUTPUT_DELAY,
+        })
+    }
+
     /// H.264 at `width` by `height`: preset P4, high-quality tuning, the
     /// driver's choice of profile, 30 frames per second, constant QP 23, and
     /// the preset's own keyframe distance and B-frame count.
@@ -146,6 +179,7 @@ impl Config {
             gop_length: None,
             b_frames: None,
             h264: H264Options::default(),
+            output_delay: None,
             device: 0,
             #[cfg(feature = "fault-injection")]
             fault: None,
@@ -184,6 +218,12 @@ impl Config {
         }
         if self.h264.slices == Some(0) {
             return invalid("a picture has at least one slice");
+        }
+        if self
+            .output_delay
+            .is_some_and(|d| d > Self::MAX_OUTPUT_DELAY)
+        {
+            return invalid("the output delay is at most 32 pictures");
         }
         if self.gop_length == Some(0) {
             return invalid("the keyframe distance must be at least 1");
@@ -380,13 +420,24 @@ impl PictureType {
 ///
 /// Packets come out in decode order, which differs from the order frames
 /// went in only when B-frames are on.
+///
+/// Only the encoder makes packets; new fields are added without a breaking
+/// release.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Packet {
     /// The bitstream.
     pub data: Vec<u8>,
     /// The timestamp of the frame this packet encodes, as given on the
     /// [`Frame`].
     pub pts: u64,
+    /// The decode timestamp, in the unit of `pts`: when a container should
+    /// hand the packet to a decoder. Without B-frames it is `pts`. With
+    /// them, packets take the frames' timestamps in input order, shifted
+    /// back by the B-frame count, so it can be negative at the start of a
+    /// stream. For frame timestamps that rise it rises from packet to
+    /// packet and is never after `pts`.
+    pub dts: i64,
     /// The frame's duration, as given on the [`Frame`].
     pub duration: u64,
     /// Whether a decoder can start here (an IDR picture).
@@ -403,6 +454,22 @@ pub struct Packet {
 mod tests {
     use super::*;
     use crate::abi::Zeroed;
+
+    /// The default output delay follows the tuning; a configured one wins.
+    #[test]
+    fn the_output_delay_defaults_by_tuning() {
+        let mut c = Config::h264(1280, 720);
+        assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
+        c.tuning = Tuning::LowLatency;
+        assert_eq!(c.effective_output_delay(), 0);
+        c.tuning = Tuning::UltraLowLatency;
+        assert_eq!(c.effective_output_delay(), 0);
+        c.output_delay = Some(5);
+        assert_eq!(c.effective_output_delay(), 5);
+        c.tuning = Tuning::HighQuality;
+        c.output_delay = Some(0);
+        assert_eq!(c.effective_output_delay(), 0);
+    }
 
     #[test]
     fn validation_names_each_problem() {
@@ -427,6 +494,11 @@ mod tests {
         c = ok.clone();
         c.frame_rate = (30, 0);
         assert!(reason(&c).contains("frame rate"));
+        c = ok.clone();
+        c.output_delay = Some(Config::MAX_OUTPUT_DELAY);
+        assert_eq!(c.validate(), Ok(()));
+        c.output_delay = Some(Config::MAX_OUTPUT_DELAY + 1);
+        assert!(reason(&c).contains("output delay"));
         c = ok.clone();
         c.rate_control = RateControl::const_qp(52);
         assert!(reason(&c).contains("51"));
