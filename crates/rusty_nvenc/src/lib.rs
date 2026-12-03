@@ -98,6 +98,16 @@ mod config;
 mod error;
 mod version;
 
+#[cfg(feature = "stage-timing")]
+#[doc(hidden)]
+pub mod probe;
+#[cfg(all(
+    not(feature = "stage-timing"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod probe;
+
 #[allow(unsafe_code)]
 mod loader;
 

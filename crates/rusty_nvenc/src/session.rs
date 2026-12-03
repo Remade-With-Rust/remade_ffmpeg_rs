@@ -76,6 +76,7 @@ use crate::abi::{
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
 use crate::config::{Config, Frame, PictureType};
 use crate::device::cuda::DeviceBuffer;
+use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
 
 /// Fetches one entry of the driver's function table, or reports it missing.
@@ -751,7 +752,9 @@ impl Session {
         // `BitstreamBuffer::submit`, moves the mapping into the buffer, and
         // the buffer releases neither before the output is read or the
         // session is flushed.
-        let status = unsafe { encode(self.encoder.as_ptr(), &mut *params) };
+        let status = time(Stage::Encode, || unsafe {
+            encode(self.encoder.as_ptr(), &mut *params)
+        });
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
         }
@@ -878,7 +881,9 @@ impl<'s> InputSurface<'s> {
         // struct with the driver's layout, version set, reserved fields
         // zero; `registeredResource` is a registration of this session that
         // `self` keeps registered.
-        let status = unsafe { map(self.session.encoder.as_ptr(), &mut params) };
+        let status = time(Stage::Map, || unsafe {
+            map(self.session.encoder.as_ptr(), &mut params)
+        });
         drop(current);
         if let Err(e) = self.session.check("nvEncMapInputResource", status) {
             return Err((e, self));
@@ -964,9 +969,9 @@ impl<'s> MappedInput<'s> {
         // two callers (`unmap` and `drop`) are told apart by `surface`
         // being taken. A failure cannot be acted on: the surface is
         // unregistered or reused either way.
-        unsafe {
+        time(Stage::Unmap, || unsafe {
             unmap(surface.session.encoder.as_ptr(), mapped.as_ptr());
-        }
+        });
     }
 }
 
@@ -1047,7 +1052,9 @@ impl<'s> BitstreamBuffer<'s> {
         // zero (so `doNotWait` is 0: the call blocks until the picture is
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
-        let status = unsafe { lock(self.session.encoder.as_ptr(), &mut *params) };
+        let status = time(Stage::Lock, || unsafe {
+            lock(self.session.encoder.as_ptr(), &mut *params)
+        });
         self.session.check("nvEncLockBitstream", status)?;
         // The picture is out: the driver is done with this buffer and with
         // the input that came with it.
@@ -1159,9 +1166,9 @@ impl Drop for LockedBitstream<'_, '_> {
         // SAFETY: the buffer was locked by the `nvEncLockBitstream` call
         // that made this guard, on this session, which is still open; it is
         // unlocked only here.
-        unsafe {
+        time(Stage::Unlock, || unsafe {
             unlock(session.encoder.as_ptr(), self.buffer.buffer.as_ptr());
-        }
+        });
     }
 }
 

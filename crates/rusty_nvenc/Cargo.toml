@@ -41,6 +41,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 # a typed error or a failed quality gate. Nothing but the hardware tests
 # turns it on.
 fault-injection = []
+# Measurement-only: times and counts every per-frame driver call, per stage
+# (`rusty_nvenc::probe`, hidden from the docs). Off, it compiles to nothing.
+stage-timing = []
 
 [dev-dependencies]
 # Example roots only (project convention, see CLAUDE.md): every binary that

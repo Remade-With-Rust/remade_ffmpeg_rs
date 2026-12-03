@@ -28,6 +28,7 @@ use core::ptr::NonNull;
 
 use crate::abi::{self, CUdeviceptr, Zeroed, CUDA_MEMCPY2D};
 use crate::loader::{Library, OpenError};
+use crate::probe::{time, Stage};
 use crate::Error;
 
 /// `CUresult`: 0 is `CUDA_SUCCESS`.
@@ -300,9 +301,10 @@ impl CudaContext {
     /// drops, which restores the thread's previous context.
     pub(crate) fn make_current(&self) -> Result<CurrentGuard<'_>, Error> {
         // SAFETY: `self.context` is a live context (destroyed only in `drop`).
-        check("cuCtxPushCurrent_v2", unsafe {
+        let code = time(Stage::ContextPush, || unsafe {
             (self.api.ctx_push)(self.context.as_ptr())
-        })?;
+        });
+        check("cuCtxPushCurrent_v2", code)?;
         Ok(CurrentGuard {
             cuda: self,
             _not_send: PhantomData,
@@ -390,9 +392,9 @@ impl Drop for CurrentGuard<'_> {
         // guards nest as scopes do, so the top of this thread's stack is the
         // context this guard pushed. A failure cannot be reported from
         // `drop`; the next push or driver call reports the broken state.
-        unsafe {
+        time(Stage::ContextPop, || unsafe {
             (self.cuda.api.ctx_pop)(&mut popped);
-        }
+        });
     }
 }
 
@@ -467,7 +469,8 @@ impl DeviceBuffer<'_> {
         // call. It writes rows `dst_row..dst_row + rows` of this buffer,
         // which exist and are at least `width_bytes` wide (checked above).
         // The context that owns the buffer is current (guard above).
-        check("cuMemcpy2D_v2", unsafe { (self.cuda.api.memcpy_2d)(&copy) })
+        let code = time(Stage::Upload, || unsafe { (self.cuda.api.memcpy_2d)(&copy) });
+        check("cuMemcpy2D_v2", code)
     }
 }
 

@@ -20,6 +20,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::config::{Config, Frame, Packet, PictureType};
+use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::{CudaContext, Driver, Error};
 
@@ -411,7 +412,7 @@ impl Encoder {
             };
             let (frame_index, pts, duration) = in_flight.swap_remove(position);
             Ok(Packet {
-                data: locked.data().to_vec(),
+                data: time(Stage::PacketCopy, || locked.data().to_vec()),
                 pts,
                 duration,
                 keyframe: locked.picture_type == PictureType::Idr,
