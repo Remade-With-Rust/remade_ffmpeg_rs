@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.1.0...rusty_nvenc-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(rusty_nvenc)* [**breaking**] overlap upload and encode (output delay), decode timestamps ([#274](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/274))
+
 ## [0.1.0] - 2026-12-02
 
 First release. A Linux-only H.264 encode path through NVIDIA's NVENC, validated at constant
