@@ -1,0 +1,494 @@
+//! Loading the NVIDIA driver library at run time and fetching its function
+//! table.
+//!
+//! All `unsafe` in this module is here for one of three reasons: calling the
+//! dynamic loader (`dlopen`, `dlsym`, `dlclose`, `dlerror`), turning a symbol
+//! address into a typed function pointer, or calling one of the two functions
+//! the driver exports. Public functions uphold the invariants themselves, so
+//! callers never write `unsafe`; the one exception is [`Driver::load_from`],
+//! which is `unsafe` because the caller chooses which library to trust.
+
+use core::ffi::{c_void, CStr};
+use core::ptr::NonNull;
+use std::ffi::CString;
+
+use crate::abi::{
+    self, NvEncodeAPICreateInstanceFn, NvEncodeAPIGetMaxSupportedVersionFn, Zeroed,
+    NV_ENCODE_API_FUNCTION_LIST,
+};
+use crate::{ApiVersion, Error, Status};
+
+/// Why a library could not be opened. Each target builds only one of the two.
+#[allow(dead_code)]
+pub(crate) enum OpenError {
+    /// This target has no loader.
+    Unsupported(&'static str),
+    /// The dynamic loader refused; the string is its message.
+    Failed(String),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sys {
+    //! The four dynamic-loader functions, declared by hand (no `libc` crate).
+    //! They live in the C library `std` already links on Linux.
+
+    use core::ffi::{c_char, c_int, c_void};
+
+    /// Resolve every symbol at load time (`RTLD_NOW`, Linux value), so a
+    /// broken driver install fails in `dlopen` and not in the middle of an
+    /// encode. `RTLD_LOCAL` is 0 and is the default.
+    pub const RTLD_NOW: c_int = 2;
+
+    #[link(name = "dl")]
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
+        pub fn dlerror() -> *mut c_char;
+    }
+}
+
+/// An open shared library. Closed on drop. Only ever built on a target with
+/// a loader.
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) struct Library {
+    handle: NonNull<c_void>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Library {
+    /// Opens `name` through the system's library search path.
+    pub(crate) fn open(name: &CStr) -> Result<Self, OpenError> {
+        // SAFETY: `name` is a valid NUL-terminated string for the whole call,
+        // and `RTLD_NOW` is a valid flag. `dlopen` runs the library's
+        // initialisers; the callers of `open` are responsible for which
+        // library that is (see `Driver::load_from`).
+        let handle = unsafe { sys::dlopen(name.as_ptr(), sys::RTLD_NOW) };
+        match NonNull::new(handle) {
+            Some(handle) => Ok(Self { handle }),
+            None => Err(OpenError::Failed(last_dl_error())),
+        }
+    }
+
+    /// The address of an exported symbol, or `None` if the library has none
+    /// by that name.
+    pub(crate) fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
+        // SAFETY: `self.handle` came from a successful `dlopen` and is not
+        // closed before `self` drops; `name` is a valid NUL-terminated string.
+        NonNull::new(unsafe { sys::dlsym(self.handle.as_ptr(), name.as_ptr()) })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` came from a successful `dlopen` and this is
+        // the only place it is closed. Everything that holds a pointer into
+        // the library (`Driver`, `CudaContext`) owns the `Library` and so
+        // cannot outlive this call.
+        unsafe {
+            sys::dlclose(self.handle.as_ptr());
+        }
+    }
+}
+
+/// The dynamic loader's message for the failure that just happened.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn last_dl_error() -> String {
+    // SAFETY: `dlerror` takes no arguments and returns either null or a
+    // pointer to a NUL-terminated string that stays valid until the next
+    // loader call on this thread.
+    let message = unsafe { sys::dlerror() };
+    if message.is_null() {
+        return String::from("unknown dynamic loader error");
+    }
+    // SAFETY: non-null, NUL-terminated (see above), and copied out before any
+    // other loader call can invalidate it.
+    unsafe { CStr::from_ptr(message) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+impl Library {
+    /// There is no loader for this target yet.
+    pub(crate) fn open(_name: &CStr) -> Result<Self, OpenError> {
+        #[cfg(target_os = "windows")]
+        const REASON: &str =
+            "the Windows driver loader is not built yet (Linux x86-64 only so far)";
+        #[cfg(not(target_os = "windows"))]
+        const REASON: &str = "NVENC needs an NVIDIA driver on Linux x86-64 or Windows x86-64";
+        Err(OpenError::Unsupported(REASON))
+    }
+
+    /// Never reached: no `Library` can be built on this target.
+    pub(crate) fn symbol(&self, _name: &CStr) -> Option<NonNull<c_void>> {
+        None
+    }
+}
+
+/// The NVIDIA encode driver, loaded, with its function table.
+///
+/// This is the entry point of the crate. Loading does not touch the GPU: it
+/// opens the driver's user-mode library, checks that the driver is new enough
+/// and fetches the table of functions every later call goes through.
+///
+/// `Driver` is `Send` and `Sync`: it is the library handle and a table of
+/// function pointers that never changes after loading. One `Driver` can serve
+/// sessions on several threads; what must not be shared is a session.
+pub struct Driver {
+    library_name: String,
+    max_supported: ApiVersion,
+    functions: Box<NV_ENCODE_API_FUNCTION_LIST>,
+    /// Keeps the driver mapped. Declared last so it drops last: `functions`
+    /// points into it.
+    _library: Library,
+}
+
+// SAFETY: a `Driver` is strings, a version, a boxed function table and the
+// library handle. The table is filled in once by `NvEncodeAPICreateInstance`
+// and only read afterwards; its raw-pointer fields are reserved words the
+// driver set and nobody dereferences. Nothing in it belongs to the loading
+// thread: the driver's entry points may be called from any thread, and
+// `dlclose` (on drop) is thread-safe.
+unsafe impl Send for Driver {}
+// SAFETY: every `&self` method only reads the fields above. Calling the
+// driver through the shared table from several threads at once is the
+// driver's documented use: sessions are independent, and the per-session
+// rule (one call at a time) is enforced by `Session` not being `Sync`.
+unsafe impl Sync for Driver {}
+
+impl Driver {
+    /// The driver library's name on Linux.
+    pub const LIBRARY_LINUX: &'static str = "libnvidia-encode.so.1";
+    /// The driver library's name on 64-bit Windows.
+    pub const LIBRARY_WINDOWS: &'static str = "nvEncodeAPI64.dll";
+
+    /// The driver library's name on the target this was built for.
+    #[must_use]
+    pub const fn default_library() -> &'static str {
+        if cfg!(target_os = "windows") {
+            Self::LIBRARY_WINDOWS
+        } else {
+            Self::LIBRARY_LINUX
+        }
+    }
+
+    /// Loads the NVIDIA encode driver from the system's library search path.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Unsupported`]: this build target cannot use NVENC.
+    /// - [`Error::NoDriver`]: no NVIDIA driver library was found.
+    /// - [`Error::MissingSymbol`]: the library is not an NVENC driver.
+    /// - [`Error::DriverTooOld`]: the driver's newest NVENC API is older than
+    ///   [`ApiVersion::REQUIRED`].
+    /// - [`Error::Driver`]: the driver refused to report its version or to
+    ///   hand over its function table.
+    /// - [`Error::IncompleteFunctionTable`]: the table lacks a needed entry.
+    pub fn load() -> Result<Self, Error> {
+        // SAFETY: the library opened is the one NVIDIA's driver installs
+        // under this name, found through the system's own search path; that
+        // is the trust the whole crate rests on, and the same trust any
+        // program linking the driver places in it.
+        unsafe { Self::load_from(Self::default_library()) }
+    }
+
+    /// Loads an NVENC driver library by name or path.
+    ///
+    /// A name without a slash is searched for as the dynamic loader always
+    /// does; a path is opened as given. A library that cannot be opened is
+    /// reported as [`Error::NoDriver`], as in [`Driver::load`].
+    ///
+    /// # Safety
+    ///
+    /// If the library opens, its initialisers run and its
+    /// `NvEncodeAPIGetMaxSupportedVersion` and `NvEncodeAPICreateInstance`
+    /// exports are called with the NVENC signatures. The caller must make
+    /// sure `library` names a genuine NVIDIA NVENC driver library (or does
+    /// not exist).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Driver::load`].
+    pub unsafe fn load_from(library: &str) -> Result<Self, Error> {
+        let no_driver = |detail: String| Error::NoDriver {
+            library: library.to_owned(),
+            detail,
+        };
+        let c_name = CString::new(library)
+            .map_err(|_| no_driver(String::from("the library name contains a NUL byte")))?;
+        let lib = Library::open(&c_name).map_err(|e| match e {
+            OpenError::Unsupported(reason) => Error::Unsupported { reason },
+            OpenError::Failed(detail) => no_driver(detail),
+        })?;
+        let export = |symbol: &'static CStr, name: &'static str| {
+            lib.symbol(symbol).ok_or_else(|| Error::MissingSymbol {
+                library: library.to_owned(),
+                symbol: name,
+            })
+        };
+
+        let get_max = export(
+            c"NvEncodeAPIGetMaxSupportedVersion",
+            "NvEncodeAPIGetMaxSupportedVersion",
+        )?;
+        let create = export(c"NvEncodeAPICreateInstance", "NvEncodeAPICreateInstance")?;
+        // SAFETY: by this function's contract the library is an NVENC driver,
+        // so the symbol is a function with this exact signature and calling
+        // convention (`NVENCAPI`, i.e. `extern "system"`). A data pointer and
+        // a function pointer have the same size and representation on every
+        // target `Library::open` can succeed on.
+        let get_max: NvEncodeAPIGetMaxSupportedVersionFn =
+            unsafe { core::mem::transmute(get_max.as_ptr()) };
+        // SAFETY: as above, for `NvEncodeAPICreateInstance`.
+        let create: NvEncodeAPICreateInstanceFn = unsafe { core::mem::transmute(create.as_ptr()) };
+
+        let mut raw_version = 0u32;
+        // SAFETY: the function writes one `uint32_t` through the pointer,
+        // which points at a live, writable `u32`. `lib` is still open.
+        let status = Status(unsafe { get_max(&mut raw_version) });
+        if !status.is_success() {
+            return Err(Error::Driver {
+                call: "NvEncodeAPIGetMaxSupportedVersion",
+                status,
+                detail: String::new(),
+            });
+        }
+        let max_supported = ApiVersion::from_driver(raw_version);
+        check_version(max_supported, ApiVersion::REQUIRED)?;
+
+        let mut functions = Box::new(NV_ENCODE_API_FUNCTION_LIST::ZERO);
+        functions.version = abi::NV_ENCODE_API_FUNCTION_LIST_VER;
+        // SAFETY: the function fills in the table it is handed. `functions`
+        // is a live, writable `NV_ENCODE_API_FUNCTION_LIST` whose size and
+        // field offsets are proven equal to the C struct's (`abi::layout`),
+        // with the version field set as the driver requires and everything
+        // else zero. `lib` is still open.
+        let status = Status(unsafe { create(&mut *functions) });
+        if !status.is_success() {
+            return Err(Error::Driver {
+                call: "NvEncodeAPICreateInstance",
+                status,
+                detail: String::new(),
+            });
+        }
+        check_function_table(&functions)?;
+
+        Ok(Self {
+            library_name: library.to_owned(),
+            max_supported,
+            functions,
+            _library: lib,
+        })
+    }
+
+    /// The newest NVENC API version the installed driver supports. It is at
+    /// least [`ApiVersion::REQUIRED`], or loading would have failed.
+    #[must_use]
+    pub fn max_supported_version(&self) -> ApiVersion {
+        self.max_supported
+    }
+
+    /// The NVENC API version this crate speaks to the driver.
+    #[must_use]
+    pub fn api_version(&self) -> ApiVersion {
+        ApiVersion::REQUIRED
+    }
+
+    /// The library this driver was loaded from.
+    #[must_use]
+    pub fn library_name(&self) -> &str {
+        &self.library_name
+    }
+
+    /// The driver's function table. Every entry `check_function_table` names
+    /// is non-null.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn functions(&self) -> &NV_ENCODE_API_FUNCTION_LIST {
+        &self.functions
+    }
+}
+
+impl core::fmt::Debug for Driver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Driver")
+            .field("library_name", &self.library_name)
+            .field("max_supported", &self.max_supported)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The driver must support at least the API version the client speaks.
+fn check_version(have: ApiVersion, need: ApiVersion) -> Result<(), Error> {
+    if have < need {
+        Err(Error::DriverTooOld { have, need })
+    } else {
+        Ok(())
+    }
+}
+
+/// Every table entry the first release calls must be present, so that later
+/// code can rely on them without re-checking at each call.
+fn check_function_table(list: &NV_ENCODE_API_FUNCTION_LIST) -> Result<(), Error> {
+    macro_rules! require {
+        ($($f:ident),* $(,)?) => {
+            $(if list.$f.is_none() {
+                return Err(Error::IncompleteFunctionTable { function: stringify!($f) });
+            })*
+        };
+    }
+    require!(
+        nvEncOpenEncodeSessionEx,
+        nvEncGetEncodeGUIDCount,
+        nvEncGetEncodeGUIDs,
+        nvEncGetEncodeProfileGUIDCount,
+        nvEncGetEncodeProfileGUIDs,
+        nvEncGetInputFormatCount,
+        nvEncGetInputFormats,
+        nvEncGetEncodeCaps,
+        nvEncGetEncodePresetCount,
+        nvEncGetEncodePresetGUIDs,
+        nvEncGetEncodePresetConfigEx,
+        nvEncInitializeEncoder,
+        nvEncCreateBitstreamBuffer,
+        nvEncDestroyBitstreamBuffer,
+        nvEncEncodePicture,
+        nvEncLockBitstream,
+        nvEncUnlockBitstream,
+        nvEncGetSequenceParams,
+        nvEncRegisterResource,
+        nvEncUnregisterResource,
+        nvEncMapInputResource,
+        nvEncUnmapInputResource,
+        nvEncReconfigureEncoder,
+        nvEncGetLastErrorString,
+        nvEncDestroyEncoder,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V12_1: ApiVersion = ApiVersion {
+        major: 12,
+        minor: 1,
+    };
+
+    #[test]
+    fn version_check_boundaries() {
+        let v = |major, minor| ApiVersion { major, minor };
+        assert_eq!(check_version(v(12, 1), V12_1), Ok(()));
+        assert_eq!(check_version(v(12, 2), V12_1), Ok(()));
+        assert_eq!(
+            check_version(v(13, 0), V12_1),
+            Ok(()),
+            "newer major, lower minor"
+        );
+        assert_eq!(
+            check_version(v(12, 0), V12_1),
+            Err(Error::DriverTooOld {
+                have: v(12, 0),
+                need: V12_1
+            })
+        );
+        assert_eq!(
+            check_version(v(11, 15), V12_1),
+            Err(Error::DriverTooOld {
+                have: v(11, 15),
+                need: V12_1
+            }),
+            "older major, higher minor"
+        );
+    }
+
+    /// The check works on what the driver actually reports, in the driver's
+    /// own encoding: 0xC0 is 12.0 (too old), 0xC1 is 12.1 (the floor).
+    #[test]
+    fn version_check_in_the_drivers_unit() {
+        let need = ApiVersion::REQUIRED;
+        assert!(check_version(ApiVersion::from_driver(0xC0), need).is_err());
+        assert!(check_version(ApiVersion::from_driver(0xC1), need).is_ok());
+        assert!(check_version(ApiVersion::from_driver(0xD0), need).is_ok());
+    }
+
+    /// `NvEncOpenEncodeSessionEx` stand-in, to make one table entry non-null.
+    unsafe extern "system" fn fake_open(
+        _params: *mut abi::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+        _encoder: *mut *mut c_void,
+    ) -> abi::NVENCSTATUS {
+        abi::NV_ENC_ERR_GENERIC
+    }
+
+    #[test]
+    fn an_empty_function_table_is_refused() {
+        let mut list = NV_ENCODE_API_FUNCTION_LIST::ZERO;
+        assert_eq!(
+            check_function_table(&list),
+            Err(Error::IncompleteFunctionTable {
+                function: "nvEncOpenEncodeSessionEx"
+            })
+        );
+        // Filling the first required entry moves the report to the next one,
+        // so the check reads each entry and not just the first.
+        list.nvEncOpenEncodeSessionEx = Some(fake_open);
+        assert_eq!(
+            check_function_table(&list),
+            Err(Error::IncompleteFunctionTable {
+                function: "nvEncGetEncodeGUIDCount"
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_library_is_no_driver_or_unsupported() {
+        let name = "librusty-nvenc-no-such-driver.so.1";
+        // SAFETY: no library of this name exists, so nothing is loaded or run.
+        let err = unsafe { Driver::load_from(name) }.expect_err("the library does not exist");
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            match err {
+                Error::NoDriver { library, detail } => {
+                    assert_eq!(library, name);
+                    assert!(!detail.is_empty());
+                }
+                other => panic!("expected NoDriver, got {other:?}"),
+            }
+        } else {
+            assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_nul_in_the_library_name_is_no_driver() {
+        // SAFETY: a name with an interior NUL is rejected before the loader
+        // is called, so nothing is loaded or run.
+        let err = unsafe { Driver::load_from("lib\0nvidia") }.expect_err("invalid name");
+        assert!(matches!(err, Error::NoDriver { .. }), "{err:?}");
+    }
+
+    /// A real library that is not an NVENC driver: it opens, and is refused
+    /// for lacking the NVENC exports, before anything in it is called.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_library_that_is_not_nvenc_is_refused() {
+        // SAFETY: the C math library is already safe to load into any
+        // process, and it exports neither NVENC entry point, so `load_from`
+        // stops at the symbol lookup and calls nothing in it.
+        let err = unsafe { Driver::load_from("libm.so.6") }.expect_err("libm is not NVENC");
+        assert_eq!(
+            err,
+            Error::MissingSymbol {
+                library: String::from("libm.so.6"),
+                symbol: "NvEncodeAPIGetMaxSupportedVersion"
+            }
+        );
+    }
+}

@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-02
+
+First release. A Linux-only H.264 encode path through NVIDIA's NVENC, validated at constant
+QP. The API is unstable and will change before 1.0.
+
+### Added
+
+- `abi`: the NVENC API 12.1 structs, enums, GUIDs and struct version constants for H.264,
+  HEVC and AV1, written by hand in Rust and asserted at compile time against the layout the
+  C compiler gives the real header, on Linux and Windows x86-64. The one CUDA struct the
+  crate passes to `libcuda` is covered the same way.
+- `Driver`: loads `libnvidia-encode.so.1` at run time, checks that the driver speaks API 12.1
+  or newer (driver 530.41.03 on Linux), and fetches its function table.
+- `CudaContext`: a CUDA context through `libcuda.so.1`, loaded at run time, and the device
+  memory frames are uploaded to.
+- `Session`: an encode session, and `CodecCapabilities` for H.264, HEVC and AV1: profiles,
+  presets, input formats and every capability value the API defines.
+- `Encoder`: H.264 from NV12 frames at constant QP, presets P1 to P7, the high-quality and
+  the two low-latency tunings, Baseline, Main and High profiles, CABAC or CAVLC, B-frames, forced keyframes.
+  `send_frame`, `receive_packet`, `finish`, and `encode` for the simple case.
+- Typed errors for every failure, with the driver's own description of a refused call.
+- `Driver` and `CudaContext` are `Send + Sync`; `Session` and `Encoder` are `Send`.
+- Examples: `nvenc_probe` (what this GPU can encode), `nvenc_gate` (the stream checks for
+  one clip) and `nvenc_leak` (open and close an encoder many times).
+
+### Not in this release
+
+- HEVC and AV1 encoding. Their definitions and capability queries are present; nothing has
+  encoded with them yet.
+- Bitrate rate control (VBR, CBR), 10-bit and 4:4:4 input, lookahead settings, reconfiguration.
+- Windows. The crate builds there and the ABI is proven for it, but the driver loader is a
+  stub: every entry point returns `Error::Unsupported`.
+- Decode timestamps for B-frame streams. A packet carries its frame's presentation timestamp
+  and its position in decode order.
