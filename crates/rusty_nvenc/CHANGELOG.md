@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.2.0...rusty_nvenc-v0.3.0) - 2026-12-03
+
+### Added
+
+- *(rusty_nvenc)* [**breaking**] HEVC encode, Main and Main 10 from P010 ([#276](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/276))
+
 ## [0.2.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.1.0...rusty_nvenc-v0.2.0) - 2026-12-03
 
 ### Added
