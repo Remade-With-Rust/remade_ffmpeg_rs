@@ -738,7 +738,9 @@ impl Session {
     ) -> Result<bool, Error> {
         let init = self.initialized()?;
         let encode = entry!(self, nvEncEncodePicture)?;
-        let mut params = Box::new(NV_ENC_PIC_PARAMS::ZERO);
+        // On the stack (3,360 bytes): a `Box` here was a heap allocation
+        // per frame.
+        let mut params = NV_ENC_PIC_PARAMS::ZERO;
         params.version = abi::NV_ENC_PIC_PARAMS_VER;
         params.inputWidth = init.width;
         params.inputHeight = init.height;
@@ -778,7 +780,7 @@ impl Session {
         // the buffer releases neither before the output is read or the
         // session is flushed.
         let status = time(Stage::Encode, || unsafe {
-            encode(self.encoder.as_ptr(), &mut *params)
+            encode(self.encoder.as_ptr(), &mut params)
         });
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
