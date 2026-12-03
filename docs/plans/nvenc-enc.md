@@ -1,12 +1,12 @@
 # NVENC encoder in pure Rust (`rusty_nvenc`)
 
 Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
-memory, capability queries, H.264 at constant QP; Linux), and the HEVC half of B7 (HEVC Main
-and Main 10 at constant QP). The rest of B6 and B7 (AV1) and B8 onward are not started.
-Section 10 lists what B0 to B2 found that differs from this plan as first written, section
-11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of
-B6 that is built (decode timestamps), section 14 what HEVC found; the census is
-`nvenc-abi-census.md`.
+memory, capability queries, H.264 at constant QP; Linux), and B7 (HEVC Main and Main 10, and
+AV1 8- and 10-bit, at constant QP; AV1 2026-12-03). The rest of B6, and B8 onward, are not
+started. Section 10 lists what B0 to B2 found that differs from this plan as first written,
+section 11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part
+of B6 that is built (decode timestamps), section 14 what HEVC found, section 15 what AV1 found;
+the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -925,3 +925,180 @@ P1 run, 4.1 s, is 440 fps). No hunt was made, by instruction.
 - **B8**: 10-bit is already in for HEVC; it is AV1 and rate control that remain.
 - **B9**: the `rff` wrapper maps `-pix_fmt p010le` to `PixelFormat::P010` and `-profile:v
   main10` to `Profile::HevcMain10` (an 8-bit Main 10 stream for NV12 input, as FFmpeg).
+
+## 15. B7 AV1 (2026-12-03)
+
+AV1 Main, 8-bit from NV12 and 10-bit from P010, at constant QP, on the same machine as
+sections 11 to 14 (RTX 4060 Laptop, driver 616.64, WSL 2, FFmpeg 8.0.1). With it B7 is done.
+
+### 15.1 What had to be built
+
+B1 had written `NV_ENC_CONFIG_AV1`, `NV_ENC_PIC_PARAMS_AV1`, the film grain struct, the codec
+and profile GUIDs and every bitfield, and `abi::layout` proves each field's offset and size and
+each bitfield's position against both dumps of the header. Checked again before starting: every
+field of the two Rust structs has its `f!`/`b!` line, sizes 1552 and 1552. No ABI was added.
+What was added:
+
+- `Config::av1(w, h)`: preset P4, high-quality tuning, AV1 Main, constant quantizer index
+  `Config::DEFAULT_AV1_QP` (100) for every picture type, the preset's GOP and B-frames.
+  AV1's QP is the quantizer index, 0 to 255 (FFmpeg's `-qp` range for `av1_nvenc` too);
+  `Config::max_qp()` says which range applies. 100 was chosen by measuring: at H.264's QP 23
+  PSNR, the matching index was about 102 (`small` 322x242), 113 (`life` 640x360) and 80
+  (`cell` 854x480).
+- `Av1Options` (`#[non_exhaustive]`, every field an `Option` that leaves the preset's choice):
+  `tile_columns`, `tile_rows` (FFmpeg's `-tile-columns`/`-tile-rows`), `timing_info`
+  (`-timing-info`), `high_bit_depth` (`-highbitdepth`: a 10-bit stream from NV12), and
+  `color: Option<Av1Color>` (primaries, transfer, matrix, full range, the H.273 numbers).
+  HEVC's picture timing SEI, slices and access unit delimiters have no AV1 meaning; tiles
+  are the nearest thing to slices. `Config::stream_bit_depth()` gives 8 or 10.
+- `Config::apply_av1`: IDR period = GOP, `repeatSeqHdr = 1`, `disableSeqHdr = 0`,
+  `outputAnnexBFormat = 0`, `chromaFormatIDC = 1`, `inputPixelBitDepthMinus8` from the input
+  and `pixelBitDepthMinus8` from the stream depth (API 12.1 has both for AV1, unlike HEVC),
+  then the options. `Profile::Auto` becomes `Profile::Av1Main` (FFmpeg sets it the same way).
+- Each picture's `NV_ENC_PIC_PARAMS_AV1` repeats the configuration's tile columns and rows, as
+  FFmpeg's `nvenc_codec_specific_pic_params` does (0 and 0 unless tiles are set).
+- `Encoder::with_session` checks that the GPU lists the codec at all: AV1 is RTX 40 series and
+  later, and an older GPU gets `UnsupportedConfig` ("this GPU does not encode AV1 (NVENC AV1
+  needs an RTX 40 series GPU or later)") before any capability query. The check is a pure
+  function; it could not be run against an older GPU, which this machine does not have.
+- `CodecCapabilities::max_b_frames_flat_gop()` caps AV1 at 7 (11.7 item 1) and the encoder uses
+  it; `supports_size` has the measured AV1 minimum (15.4).
+- `Packet`: for AV1 the data is one temporal unit of low-overhead OBUs, and `keyframe` is set on
+  shown key frames (the driver reports them as `NV_ENC_PIC_TYPE_IDR`). `parameter_sets()`
+  returns the sequence header OBU.
+
+`PixelFormat::P010`, the generic `Frame<S>`, the surfaces, the upload, the output delay, the
+decode timestamps and the teardown order are the HEVC half's, unchanged. H.264 and HEVC paths and
+defaults are unchanged.
+
+### 15.2 The byte-identity recipe for AV1
+
+The first AV1 stream was byte-identical to `ffmpeg -c:v av1_nvenc` with no setting beyond the
+HEVC recipe minus its HEVC-only parts:
+
+`-c:v av1_nvenc -preset pN -tune hq -rc constqp -qp Q -i_qfactor 1 -i_qoffset 0 -b_qfactor 1
+-b_qoffset 0 -b:v 0 -g G -bf B -f obu` (and `-g 0` for intra-only), against `Config::av1` with
+the same preset, QP, GOP and B-frames and no option set.
+
+What FFmpeg's `nvenc_setup_av1_config` (FFmpeg 8.0.1) writes, and why each needs nothing on our
+side:
+
+| FFmpeg sets | Value for `nv12`/`p010le` input | The driver's P4 preset (dumped) | Effect |
+|---|---|---|---|
+| `colorPrimaries`, `transferCharacteristics`, `matrixCoefficients`, `colorRange` | 2, 2, 2, 0 (unspecified, limited) | 2, 2, 2, 0 | none |
+| `level`, `tier` | 24 (auto), 0 | 24, 0 | none |
+| `numTileColumns`, `numTileRows` | preset's (`-1` default) | 0, 0 | none |
+| `maxNumRefFramesInDPB` | 0 (`dpb_size` default) | 0 | none |
+| `numFwdRefs`, `numBwdRefs` | 0 (`refs` default) | 0, 0 | none |
+| `useBFramesAsRef` | preset's (`-1` default) | 2 (middle) | none |
+| `enableTimingInfo` | 0 | 0 | none |
+| `repeatSeqHdr`, `disableSeqHdr` | 1, 0 | **0**, 0 | **set by us**: headers only |
+| `outputAnnexBFormat`, `chromaFormatIDC` | 0, 1 | 0, 1 | none |
+| `inputPixelBitDepthMinus8`, `pixelBitDepthMinus8` | 0/0 or 2/2 (`outputBitDepth` in API 13) | 0, 0 | set by us from the input |
+
+The one field that differs from the preset is `repeatSeqHdr`. A missing-element probe with it
+off (`tools/nvenc/obucmp.py`): every frame, frame header and tile group OBU identical, and the
+second key frame's temporal unit lacking its sequence header. As for HEVC's picture timing SEI,
+headers only. The gate example also fails that stream ("IDR without its parameter sets").
+
+Framing: the driver's output, one packet per picture, is a temporal unit with a temporal
+delimiter first and the sequence header before every key frame. FFmpeg's `-f obu` muxer runs
+`av1_metadata=td=insert`, which inserts a delimiter only where one is missing; since every packet
+has one, FFmpeg's `.obu` file is the packets concatenated, and ours concatenated is the same file
+byte for byte. `-f data` cannot be used for the comparison (FFmpeg refuses a video stream there).
+
+With B-frames the driver encodes the future P picture as a hidden frame (`show_frame = 0`) in the
+temporal unit of the frame shown with it, and shows it later with a `show_existing_frame` frame
+header: still one packet per input frame and exactly one shown frame per packet, which the gate
+example now checks. So AV1 packets come out **in input order** even with B-frames (the first
+hardware run of the B-frame test failed on exactly that: it asserted H.264's reordering). The
+first build also shifted AV1's decode timestamps back by the B-frame count, as section 13 does
+for H.264 and HEVC. FFmpeg does not: `nvenc_set_timestamp` gives `dts = pts` for a codec without
+`AV_CODEC_PROP_REORDER`, and AV1's descriptor has none. Checked with `-f framecrc` (2 B-frames,
+8 frames): dts 0 to 7, equal to pts, and the `show_existing_frame` packets 5 bytes each. So for
+AV1 `Packet::dts` is `pts` (the encoder builds its `DecodeTimestamps` with a shift of 0), and the
+gate example and the hardware tests check exactly that, and input order.
+
+### 15.3 Gates
+
+GATE_TABLE
+
+### 15.4 Capabilities: the AV1 minimum size, resolved
+
+11.7 left it open: the driver reports 192x128 and FFmpeg encoded smaller. Through FFmpeg, 2
+frames of `testsrc2` each, NV12 and P010 alike:
+
+| Width at height 128 | 128, 129: refused | 130 to 144, 192: encoded |
+|---|---|---|
+| **Height at width 192** | **64, 65: refused** | **66 to 80, 128: encoded** |
+
+The refusals are the HEVC/H.264 message, "Frame dimensions are less than the minimum supported
+value". Corners: 130x66 and 131x67 encoded; 129x66, 130x65, 129x65 refused; 8192x66 and 130x8192
+encoded, 8194 refused. At 130x66 every configuration tried encodes and decodes in libaom: P7 with
+3 B-frames, P1 low latency, P4 ultra low latency, 2x2 tiles, `-highbitdepth` with 7 B-frames,
+P010 at P6 with 2 B-frames.
+
+So the driver's real AV1 minimum is 130x66: 129x65 exclusive, the same shape as HEVC's 129x33
+and H.264's 145x49 (14.4), while the reported value (192x128) is neither. `supports_size` now
+takes, for AV1, the smaller of the reported minimum and 130x66, inclusive; `min_width()` and
+`min_height()` still return the reported values. Unit test
+`av1_size_limits_use_the_measured_minimum_under_the_reported_one`, hardware test
+`av1_configurations_refused_are_typed_errors` (130x66 encodes, 128x66 and 130x64 are
+`UnsupportedConfig`, 8- and 10-bit), and two byte-identity cells at 130x66.
+
+The other two AV1 capability notes of 11.7:
+
+1. **B-frames: 7 with a flat GOP.** Through FFmpeg and through our encoder, 7 encodes and 8 is
+   refused ("For non-Hierarchical-GOP, number of B-frames must be <= 7"); this crate does not
+   configure hierarchical GOPs, so `max_b_frames_flat_gop()` is the limit it applies
+   (`UnsupportedConfig` before the driver is asked).
+2. **`SUPPORT_BFRAME_REF_MODE` = 7.** Through our encoder with `useBFramesAsRef` forced (a
+   temporary probe, not in the API): modes 0 (disabled), 1 (each), 2 (middle, the preset's), 4
+   encoded three different valid streams (every gate, `rusty_av1d` decode); modes 3 and 7 gave
+   exactly mode 0's bytes. Mode 0 equals FFmpeg's `-b_ref_mode disabled`, mode 2 its `middle`;
+   FFmpeg refuses `each` for AV1 on this GPU ("No capable devices found", its equality test of
+   11.7), so mode 1 has no FFmpeg stream to compare with. Not exposed: the B-frame reference mode
+   is not in the API for any codec yet.
+
+### 15.5 Negative controls
+
+| Mistake | Result |
+|---|---|
+| An HEVC profile on an AV1 config, HEVC or H.264 options on AV1, AV1 options on HEVC, 65 tile rows | `InvalidConfig`, before any driver call |
+| Sizes under 130x66, 8 B-frames | `UnsupportedConfig` (15.4) |
+| Initialise-params version 0, config version without bit 31, picture-params revision bit flipped, AV1 8- and 10-bit | `NV_ENC_ERR_INVALID_VERSION` from the named call |
+NEG_ROWS
+| An 8-bit frame sent to a 10-bit AV1 encoder, and the reverse | `InvalidFrame`, nothing sent, no frame counted |
+
+`Fault::Av1InputBitDepthMinus8` is the new fault behind the input-depth rows.
+
+### 15.6 Hardware suite and teardown
+
+SUITE_ROWS
+
+### 15.7 Speed sanity check (not a hunt)
+
+SPEED_ROWS
+
+### 15.8 Traps met
+
+1. **Windows Python writes the files it patches in the code page unless told otherwise**, and
+   three of the repository's documents are CRLF in the index while the rest are LF. Patching
+   scripts read and write UTF-8 and keep each file's line endings.
+2. **A detached run started from `wsl.exe` died with it** until the launcher waited a moment
+   and checked the process was there before returning; the empty log looked like a run that had
+   not started yet.
+3. **A test that shadows the `clip` helper with a local named `clip`** cannot call the helper
+   again in the same function; `self::clip` reaches it.
+
+### 15.9 Changes to the plan from this
+
+- **B7** is done: H.264, HEVC and AV1 each pass section 5.2's gates, byte-identical to FFmpeg.
+- **11.7**'s three AV1 notes are closed by 15.4: the real minimum is 130x66, the flat-GOP
+  B-frame limit is 7 and is applied, and the B-frame reference mode 7 is a mask the driver
+  takes more of than FFmpeg does.
+- **B8**: 10-bit is in for HEVC and AV1; rate control remains. AV1's QP range is 0 to 255.
+- **B9**: the `rff` wrapper maps `-c:v av1_nvenc` to `Config::av1`, `-tile-columns`,
+  `-tile-rows`, `-timing-info` and `-highbitdepth` to `Av1Options`, and writes AV1 packets to
+  MP4/Matroska as they are (one temporal unit each, the sequence header in `av1C` from
+  `parameter_sets()`).

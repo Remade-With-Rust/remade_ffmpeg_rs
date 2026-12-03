@@ -9,8 +9,9 @@
 //!
 //! # Status
 //!
-//! Early: a Linux-only H.264 and HEVC encode path, validated at constant
-//! QP. The API is unstable.
+//! Early: a Linux-only H.264, HEVC and AV1 encode path, validated at
+//! constant QP, each byte-identical to FFmpeg's NVENC encoders at matched
+//! settings. The API is unstable.
 //!
 //! - [`abi`]: the NVENC API 12.1 structs, enums, GUIDs and version constants,
 //!   each checked at compile time against the real header's layout.
@@ -20,11 +21,11 @@
 //!   frames are uploaded to.
 //! - `Session`: an encode session, and what the GPU's encoder can do
 //!   ([`CodecCapabilities`]).
-//! - [`Encoder`]: H.264 and HEVC at constant QP, from 8-bit NV12 frames, or
-//!   for HEVC Main 10 from 10-bit P010 frames ([`P010Frame`]).
+//! - [`Encoder`]: H.264, HEVC and AV1 at constant QP, from 8-bit NV12
+//!   frames, or for HEVC Main 10 and 10-bit AV1 from 10-bit P010 frames
+//!   ([`P010Frame`]). AV1 needs an RTX 40 series GPU or later.
 //!
-//! Not here yet: AV1 encoding (its definitions and capability queries are
-//! present), bitrate rate control, 4:4:4 and lossless, and Windows (the
+//! Not here yet: bitrate rate control, 4:4:4 and lossless, and Windows (the
 //! loader is a stub there).
 //!
 //! # Platforms
@@ -79,6 +80,26 @@
 //! let mut encoder = Encoder::new(&config)?;
 //! let p010 = vec![512u16 << 6; (width * height * 3 / 2) as usize];
 //! let frame = Frame::from_p010(&p010, width, height, 0)?;
+//! let _ = encoder.encode(&frame)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! AV1 is [`Config::av1`], with [`Av1Options`] on `config.av1`. Its QP is
+//! AV1's quantizer index (0 to 255), and each packet is one temporal unit of
+//! low-overhead OBUs, the sequence header in front of every key frame:
+//!
+//! ```no_run
+//! use rusty_nvenc::{Config, Encoder, Frame, RateControl};
+//!
+//! # fn main() -> Result<(), rusty_nvenc::Error> {
+//! let (width, height) = (1280, 720);
+//! let mut config = Config::av1(width, height);
+//! config.rate_control = RateControl::const_qp(120);
+//! // Error::UnsupportedConfig on a GPU older than the RTX 40 series.
+//! let mut encoder = Encoder::new(&config)?;
+//! let nv12 = vec![128u8; (width * height * 3 / 2) as usize];
+//! let frame = Frame::from_nv12(&nv12, width, height, 0)?;
 //! let _ = encoder.encode(&frame)?;
 //! # Ok(())
 //! # }
@@ -147,8 +168,8 @@ pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 #[cfg(feature = "fault-injection")]
 pub use config::Fault;
 pub use config::{
-    Config, EntropyCoding, Frame, H264Options, HevcOptions, P010Frame, Packet, PictureType,
-    PixelFormat, RateControl, Sample,
+    Av1Color, Av1Options, Config, EntropyCoding, Frame, H264Options, HevcOptions, P010Frame,
+    Packet, PictureType, PixelFormat, RateControl, Sample,
 };
 pub use error::{Error, Status};
 pub use loader::Driver;

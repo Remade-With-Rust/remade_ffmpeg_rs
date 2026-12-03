@@ -3,22 +3,25 @@
 A pure-Rust front end to NVIDIA's NVENC hardware video encoder: no C headers, no `bindgen`,
 no `-sys` crate, no C toolchain in the build.
 
-## What 0.1.0 is
+## What it is
 
-- **A Linux-only H.264 and HEVC encode path, validated at constant QP.** NV12 frames in
-  (or, for HEVC Main 10, 10-bit P010 frames), an Annex B stream out. Linux x86-64 only.
+- **A Linux-only H.264, HEVC and AV1 encode path, validated at constant QP.** NV12 frames
+  in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out for
+  H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
+  byte-identical to FFmpeg's `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` at matched settings.
+  Linux x86-64 only.
 - **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
   **530.41.03 or newer on Linux**. Without them every entry point returns a typed error;
   nothing falls back to software.
 - **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
   closed driver library. This crate replaces the C layer above the driver, not the driver.
-- **AV1 definitions are present but not gated yet.** Its structs, GUIDs and capability
-  queries are here and proven against the header; nothing has encoded with them.
+- **AV1 needs an RTX 40 series GPU or later.** On an older GPU the encoder refuses an AV1
+  configuration with `Error::UnsupportedConfig`.
 - **The Windows loader is a stub.** The crate builds on Windows and the ABI is proven for it,
   but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: bitrate rate control (VBR, CBR), 4:4:4 input, lossless, AV1,
-  reconfiguration.
+- Not here yet: bitrate rate control (VBR, CBR), 4:4:4 input, lossless, reconfiguration,
+  AV1 hierarchical GOPs and film grain.
 
 ## What "pure Rust" means for a hardware encoder
 
@@ -78,6 +81,36 @@ fn encode_10bit(p010: &[u16], width: u32, height: u32) -> Result<(), rusty_nvenc
 }
 ```
 
+AV1 is `Config::av1(width, height)`, plus `config.av1` (`Av1Options`: tiles, timing
+information, a 10-bit stream from 8-bit input, the colour description). Its QP is AV1's
+quantizer index, 0 to 255; `Config::av1` starts at 100, about the PSNR of H.264 at QP 23. P010
+frames give a 10-bit Main stream. Each packet is one temporal unit of low-overhead OBUs (a
+temporal delimiter first, the sequence header in front of every key frame), what an `.obu`
+file, MP4 and Matroska carry; `parameter_sets()` returns the sequence header OBU:
+
+```rust,no_run
+use rusty_nvenc::{Config, Encoder, Frame, RateControl};
+
+fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_nvenc::Error> {
+    let mut config = Config::av1(width, height);
+    config.rate_control = RateControl::const_qp(120); // quantizer index, 0 to 255
+    config.b_frames = Some(2);
+    let mut encoder = Encoder::new(&config)?; // UnsupportedConfig before RTX 40
+    let mut obu = Vec::new();
+    for (i, nv12) in frames.iter().enumerate() {
+        let frame = Frame::from_nv12(nv12, width, height, i as u64)?;
+        if let Some(packet) = encoder.encode(&frame)? {
+            obu.extend_from_slice(&packet.data); // one temporal unit
+        }
+    }
+    encoder.finish()?;
+    while let Some(packet) = encoder.receive_packet()? {
+        obu.extend_from_slice(&packet.data);
+    }
+    Ok(obu)
+}
+```
+
 - `Encoder::new(&Config)` loads the driver, creates a CUDA context and opens a session.
   `Encoder::with_session(session, &config)` starts one on a session the caller opened, so
   several encoders can share one driver and one context.
@@ -94,9 +127,11 @@ fn encode_10bit(p010: &[u16], width: u32, height: u32) -> Result<(), rusty_nvenc
   refused with `Error::InvalidFrame`.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from
-  input order only with B-frames.
-- `Packet::dts` is the decode timestamp a container needs: equal to `pts` without B-frames;
-  with them, the frames' timestamps in input order shifted back by the B-frame count (so
+  input order only with B-frames, and then only for H.264 and HEVC: AV1 codes the future
+  frame hidden inside an earlier temporal unit and shows it later, so its packets stay in
+  input order.
+- `Packet::dts` is the decode timestamp a container needs: equal to `pts` without B-frames
+  and always for AV1 (as FFmpeg's `av1_nvenc`); with B-frames in H.264 and HEVC, the frames' timestamps in input order shifted back by the B-frame count (so
   negative at the start of a stream that begins at 0), rising and never after `pts`.
 - When every input surface is in use, `send_frame` returns `Error::QueueFull` and takes
   nothing: collect packets and send the frame again.
@@ -129,6 +164,7 @@ On the development machine (RTX 4060 Laptop, driver 616.64, under WSL 2):
 | Profiles | baseline, main, high, high 4:4:4, stereo | main, main10, rext | main |
 | Presets | P1 to P7 | P1 to P7 | P1 to P7 |
 | Frame size, as reported | 145x49 to 4096x4096 | 129x33 to 8192x8192 | 192x128 to 8192x8192 |
+| Frame size, as the driver takes it | 146x50 to 4096x4096 | 130x34 to 8192x8192 | 130x66 to 8192x8192 |
 | B-frames, at most | 7 | 5 | 31 (7 without a hierarchical GOP) |
 | 10-bit | no | yes | yes |
 | 4:4:4 | yes | yes | no |
@@ -138,9 +174,13 @@ On the development machine (RTX 4060 Laptop, driver 616.64, under WSL 2):
 | Interlaced | no | no | no |
 
 These are what the driver reports, not what this crate encodes, which is H.264 8-bit 4:2:0
-and HEVC 8-bit and 10-bit 4:2:0. For H.264 and HEVC the reported minimum size is exclusive:
-the driver refuses 145x49 (H.264) and 129x33 (HEVC) themselves and takes one pixel more on
-each axis; `CodecCapabilities::supports_size` and the encoder apply that.
+and HEVC and AV1 8-bit and 10-bit 4:2:0. For H.264 and HEVC the reported minimum size is
+exclusive: the driver refuses 145x49 (H.264) and 129x33 (HEVC) themselves and takes one pixel
+more on each axis. For AV1 the reported minimum is too high: the driver refuses 129 wide and
+65 high and encodes 130x66, with every preset, tuning, B-frame count and bit depth tried.
+`CodecCapabilities::supports_size` and the encoder apply both. AV1's 31 B-frames need a
+hierarchical GOP; with the flat GOP this crate configures the driver stops at 7, and so does
+`CodecCapabilities::max_b_frames_flat_gop`.
 
 ## Evidence
 
@@ -190,6 +230,27 @@ For HEVC FFmpeg's hidden settings are fewer: the same `-qp` and `-b:v 0` caveats
 picture timing SEI (which changes only the SPS), and no VUI bitstream restriction. A
 mismatched bit depth sent on purpose ends in a typed error from the driver.
 
+AV1, on the same machine, FFmpeg's `av1_nvenc` as the reference, our own `rusty_av1d` as
+the decoder and FFmpeg's libaom decoder (independent of `rusty_av1d`'s dav1d lineage) as the
+second one. 52 streams: presets P1, P4, P6 and P7 with 0 to 3 B-frames, 8-bit and 10-bit,
+four clips from 322x242 to 1920x1080, QP (quantizer index) 60 to 200, GOP 1 to 250, output
+delays 0, 2 and 5 and late collection; then 5 and 7 B-frames (the flat-GOP limit), a padded
+stride, the smallest size the driver takes (130x66), 2x2 tiles, timing information, 1080p at
+P1 and P4, and a 10-bit stream from 8-bit input:
+
+| Check | Result |
+|---|---|
+| `rusty_av1d` decodes every picture, at 10 bits for every 10-bit stream | AV1_MATRIX |
+| FFmpeg (libaom) decodes each stream to the same frames, byte for byte | AV1_MATRIX |
+| PSNR against the source at the stream's bit depth, above the floor | AV1_MATRIX |
+| Frame accounting, one shown frame per packet, key frames with the sequence header, decode timestamps | AV1_MATRIX |
+| **Byte-identical to `ffmpeg -c:v av1_nvenc -f obu` at matched settings** | **AV1_MATRIX** |
+
+AV1 needs no hidden setting beyond the `-qp` and `-b:v 0` caveats: the driver's preset already
+carries what FFmpeg writes (colour description unspecified, level and tiles automatic), and
+the one field FFmpeg changes that matters, repeating the sequence header on every key frame,
+is what this crate sets too. Without it only the sequence headers differ, never a picture.
+
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 
 | Each iteration | Resident memory | GPU memory in use | File descriptors |
@@ -226,6 +287,8 @@ times FFmpeg's wall time: the thread then waits for each picture before it uploa
 frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time is the upload
 (about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
 calls.
+
+AV1_SPEED
 
 HEVC, the same method (two arms in ABBA order) with `hevc_nvenc`, 1080p, on a machine
 loaded by other work, so only the direction is worth reading: wall 0.93 (P1, Main, no

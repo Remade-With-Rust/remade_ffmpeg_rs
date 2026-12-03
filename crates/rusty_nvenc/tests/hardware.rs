@@ -346,6 +346,17 @@ fn capabilities_describe_this_gpu() {
         assert!(!caps.supports_size(w, h + 1) && !caps.supports_size(w + 1, h));
         assert!(caps.supports_size(w + 1, h + 1));
     }
+    // AV1 is RTX 40 series and later; this dev GPU (RTX 4060) has it.
+    if codecs.contains(&Codec::Av1) {
+        let av1 = session.capabilities(Codec::Av1).expect("AV1");
+        assert!(av1.profiles.contains(&Profile::Av1Main));
+        assert!(av1.supports_10bit());
+        // The driver takes 130x66, whatever minimum it reports (plan 15.4).
+        assert!(av1.min_width() >= 130 && av1.min_height() >= 66);
+        assert!(av1.supports_size(130, 66));
+        assert!(!av1.supports_size(129, 66) && !av1.supports_size(130, 65));
+        assert!(av1.max_b_frames_flat_gop() <= 7);
+    }
 }
 
 #[test]
@@ -733,7 +744,13 @@ fn a_full_queue_is_an_error_not_a_loss() {
 fn dropping_with_frames_held_by_the_driver() {
     let clip8 = clip(6);
     let clip10 = clip10(6);
-    for base in [config(), hevc_config(), main10_config()] {
+    for base in [
+        config(),
+        hevc_config(),
+        main10_config(),
+        av1_config(),
+        av1_10bit_config(),
+    ] {
         for (b_frames, frames) in [(2, 2), (2, 3), (3, 4), (4, 6), (1, 2)] {
             let mut c = base.clone();
             c.b_frames = Some(b_frames);
@@ -782,18 +799,32 @@ fn dropping_at_random_points_never_crashes() {
         )
         .expect("HEVC reference"),
     );
+    let mut av1_held = av1_10bit_config();
+    av1_held.b_frames = Some(3);
+    av1_held.gop_length = Some(30);
+    let av1_reference = stream(
+        &encode_any(&mut Encoder::new(&av1_held).expect("encoder"), &clip10)
+            .expect("AV1 reference"),
+    );
     let mut seed = 0x9E37_79B9u32;
     let mut next = |bound: u32| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 16) % bound
     };
     let mut held_drops = 0;
-    let mut per_kind = [0u32; 3];
+    let mut per_kind = [0u32; 5];
     for round in 0..rounds {
-        // H.264, HEVC Main or HEVC Main 10, at random.
-        let kind = next(3) as usize;
+        // H.264, HEVC Main, HEVC Main 10, AV1 8-bit or AV1 10-bit, at random.
+        let kind = next(5) as usize;
         per_kind[kind] += 1;
-        let mut c = [config(), hevc_config(), main10_config()][kind].clone();
+        let mut c = [
+            config(),
+            hevc_config(),
+            main10_config(),
+            av1_config(),
+            av1_10bit_config(),
+        ][kind]
+            .clone();
         let b_frames = next(5);
         c.b_frames = Some(b_frames);
         // The driver wants a GOP longer than one P distance.
@@ -807,7 +838,7 @@ fn dropping_at_random_points_never_crashes() {
         let (mut sent, mut received) = (0u32, 0u32);
         for i in 0..frames {
             let force_keyframe = next(9) == 0;
-            let result = if kind == 2 {
+            let result = if c.pixel_format == PixelFormat::P010 {
                 let mut frame = frame_of(&clip10[i], u64::from(sent));
                 frame.force_keyframe = force_keyframe;
                 encoder.send_frame(&frame)
@@ -846,11 +877,16 @@ fn dropping_at_random_points_never_crashes() {
                 stream(&encode_any(&mut after, &clip10).expect("after drops")) == hevc_reference,
                 "round {round}: the HEVC encoder after the drops differs"
             );
+            let mut after = Encoder::new(&av1_held).expect("encoder");
+            assert!(
+                stream(&encode_any(&mut after, &clip10).expect("after drops")) == av1_reference,
+                "round {round}: the AV1 encoder after the drops differs"
+            );
         }
     }
     println!(
-        "{rounds} rounds ({} H.264, {} HEVC Main, {} HEVC Main 10), {held_drops} dropped with frames not yet received",
-        per_kind[0], per_kind[1], per_kind[2]
+        "{rounds} rounds ({} H.264, {} HEVC Main, {} HEVC Main 10, {} AV1 8-bit, {} AV1 10-bit), {held_drops} dropped with frames not yet received",
+        per_kind[0], per_kind[1], per_kind[2], per_kind[3], per_kind[4]
     );
     assert!(
         held_drops > rounds / 4,
@@ -866,10 +902,10 @@ fn dropping_mid_stream_releases_everything() {
     let clip = clip(FRAMES);
     let reference = stream(&encode(&config(), &clip).expect("reference"));
     for round in 0..20 {
-        let mut c = if round % 3 == 2 {
-            hevc_config()
-        } else {
-            config()
+        let mut c = match round % 3 {
+            2 => hevc_config(),
+            1 => av1_config(),
+            _ => config(),
         };
         c.b_frames = Some(if round % 2 == 0 { 2 } else { 0 });
         let mut encoder = Encoder::new(&c).expect("encoder");
@@ -1209,6 +1245,91 @@ mod negative_controls {
                     println!("{what}: encoded; decoded {n} pictures at {depth2} bits, PSNR {luma:.2} / {chroma:.2} dB");
                     assert!(
                         depth2 != want || luma < FLOOR_DB || chroma < FLOOR_DB,
+                        "{what}: passed the gates"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The struct version checks hold for an AV1 session, 8-bit and 10-bit.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and driver"]
+    fn a_wrong_struct_version_is_a_typed_error_for_av1() {
+        let clip8 = clip(6);
+        let clip10 = clip10(6);
+        for base in [av1_config(), av1_10bit_config()] {
+            for (fault, call) in [
+                (Fault::InitializeParamsVersion(0), "nvEncInitializeEncoder"),
+                (
+                    Fault::ConfigVersion(abi::NV_ENC_CONFIG_VER & !(1 << 31)),
+                    "nvEncInitializeEncoder",
+                ),
+                (
+                    Fault::PicParamsVersion(abi::NV_ENC_PIC_PARAMS_VER ^ 1),
+                    "nvEncEncodePicture",
+                ),
+            ] {
+                let mut c = base.clone();
+                c.fault = Some(fault);
+                let result = Encoder::new(&c).and_then(|mut e| {
+                    if c.pixel_format == PixelFormat::P010 {
+                        encode_any(&mut e, &clip10)
+                    } else {
+                        encode_any(&mut e, &clip8)
+                    }
+                });
+                match result {
+                    Err(e) => {
+                        println!("AV1 {:?} {fault:?}: {e}", c.pixel_format);
+                        assert!(is_invalid_version(&e, call), "{fault:?}: {e:?}");
+                    }
+                    Ok(_) => panic!("AV1 {:?} {fault:?} was not refused", c.pixel_format),
+                }
+            }
+        }
+    }
+
+    /// An input bit depth in the AV1 configuration that is not the
+    /// surfaces': each one ends in a typed error or a stream the quality
+    /// gate fails, never in a stream that passes. Recorded per case.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and driver"]
+    fn a_wrong_av1_input_bit_depth_cannot_pass() {
+        let clip8 = clip(6);
+        let clip10 = clip10(6);
+        for (ten, depth_minus_8) in [(true, 0), (false, 2), (true, 1), (true, 4), (false, 7)] {
+            let mut c = if ten {
+                av1_10bit_config()
+            } else {
+                av1_config()
+            };
+            c.fault = Some(Fault::Av1InputBitDepthMinus8(depth_minus_8));
+            let result = Encoder::new(&c).and_then(|mut e| {
+                if ten {
+                    encode_any(&mut e, &clip10)
+                } else {
+                    encode_any(&mut e, &clip8)
+                }
+            });
+            let what = format!(
+                "AV1 {}-bit input, inputPixelBitDepthMinus8 {depth_minus_8}",
+                if ten { 10 } else { 8 }
+            );
+            match result {
+                Err(e) => println!("{what}: typed error: {e}"),
+                Ok(packets) => {
+                    let source = if ten {
+                        ten_bits(&clip10)
+                    } else {
+                        widen(&clip8)
+                    };
+                    let r = std::panic::catch_unwind(|| av1_decode_and_score(&packets, &source));
+                    let (n, depth, luma, chroma) = r.unwrap_or((0, 0, 0.0, 0.0));
+                    let want = if ten { 10 } else { 8 };
+                    println!("{what}: encoded; decoded {n} pictures at {depth} bits, PSNR {luma:.2} / {chroma:.2} dB");
+                    assert!(
+                        n != 6 || depth != want || luma < FLOOR_DB || chroma < FLOOR_DB,
                         "{what}: passed the gates"
                     );
                 }
@@ -1646,4 +1767,644 @@ fn hevc_configurations_refused_are_typed_errors() {
     let (decoded, depth, luma, _) = hevc_decode_and_score(&data, &widen(&clip));
     assert_eq!((decoded, depth), (4, 8));
     assert!(luma >= FLOOR_DB);
+}
+
+// ---- AV1 ---------------------------------------------------------------
+
+/// The quantizer index of the AV1 tests: about the quality of QP 22 for
+/// H.264 and HEVC on this clip.
+const AV1_QP: u8 = 90;
+
+/// AV1 at the test size, the settings of [`config`] otherwise.
+fn av1_config() -> Config {
+    let mut c = Config::av1(WIDTH, HEIGHT);
+    c.rate_control = RateControl::const_qp(AV1_QP);
+    c.gop_length = Some(10);
+    c.b_frames = Some(0);
+    c
+}
+
+/// AV1 from P010 frames: a 10-bit stream.
+fn av1_10bit_config() -> Config {
+    let mut c = av1_config();
+    c.pixel_format = PixelFormat::P010;
+    c
+}
+
+/// AV1 OBU types used below.
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
+
+/// The OBUs of a low-overhead AV1 buffer: (type, whole OBU). Every OBU must
+/// carry its size.
+fn av1_obus(data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let start = i;
+        let header = data[i];
+        assert_eq!(header & 0x80, 0, "forbidden bit");
+        assert_ne!(header & 0x02, 0, "every OBU has a size field");
+        i += 1 + usize::from(header & 0x04 != 0);
+        let (mut size, mut shift) = (0usize, 0);
+        loop {
+            let b = data[i];
+            i += 1;
+            size |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        out.push(((header >> 3) & 0x0f, &data[start..i + size]));
+        i += size;
+    }
+    assert_eq!(i, data.len(), "the last OBU ends with the buffer");
+    out
+}
+
+/// The payload of a whole OBU (after its header, extension and size).
+fn obu_payload(obu: &[u8]) -> &[u8] {
+    let mut i = 1 + usize::from(obu[0] & 0x04 != 0);
+    while obu[i] & 0x80 != 0 {
+        i += 1;
+    }
+    &obu[i + 1..]
+}
+
+/// What one AV1 packet shows: (frames shown, whether one is a key frame).
+/// A temporal unit shows exactly one frame. The first header bits are
+/// `show_existing_frame`, `frame_type` (0 key), `show_frame`.
+fn av1_shown(data: &[u8]) -> (usize, bool) {
+    let (mut shown, mut key) = (0, false);
+    for (kind, obu) in av1_obus(data) {
+        if kind == OBU_FRAME || kind == OBU_FRAME_HEADER {
+            let b = obu_payload(obu)[0];
+            if b & 0x80 != 0 {
+                shown += 1;
+            } else if b & 0x10 != 0 {
+                shown += 1;
+                key |= (b >> 5) & 3 == 0;
+            }
+        }
+    }
+    (shown, key)
+}
+
+fn av1_has(data: &[u8], kind: u8) -> bool {
+    av1_obus(data).iter().any(|(k, _)| *k == kind)
+}
+
+/// Decodes AV1 packets (one temporal unit each) with `rusty_av1d`, strict,
+/// and returns the number of pictures, their bit depth, and the worst
+/// per-frame PSNR against the source (plain sample values at the stream's
+/// bit depth, NV12 layout) for luma and chroma.
+fn av1_decode_and_score(packets: &[Packet], source: &[Vec<u16>]) -> (usize, u8, f64, f64) {
+    use rusty_av1d::{PlanarImageComponent as C, Rav1dError};
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let mut settings = rusty_av1d::Settings::new();
+    settings.set_n_threads(1);
+    settings.set_max_frame_delay(1);
+    settings.set_strict_std_compliance(true);
+    let mut decoder = rusty_av1d::Decoder::with_settings(&settings).expect("rusty_av1d");
+    let (mut n, mut depth) = (0usize, 0u8);
+    let (mut luma, mut chroma) = (f64::INFINITY, f64::INFINITY);
+    let mut score = |decoder: &mut rusty_av1d::Decoder| -> bool {
+        let picture = match decoder.get_picture() {
+            Ok(p) => p,
+            Err(Rav1dError::TryAgain) => return false,
+            Err(e) => panic!("rusty_av1d: picture {n}: {e:?}"),
+        };
+        assert_eq!(
+            (picture.width() as usize, picture.height() as usize),
+            (w, h)
+        );
+        depth = picture.bits_per_component().expect("bit depth").0;
+        let bits = u32::from(depth);
+        let plane = |c: C, pw: usize, ph: usize| -> Vec<u16> {
+            let (data, stride) = (picture.plane(c), picture.stride(c) as usize);
+            (0..ph)
+                .flat_map(|y| {
+                    let row = &data[y * stride..];
+                    (0..pw).map(move |x| {
+                        if bits > 8 {
+                            u16::from_le_bytes([row[2 * x], row[2 * x + 1]])
+                        } else {
+                            u16::from(row[x])
+                        }
+                    })
+                })
+                .collect()
+        };
+        let src = &source[n];
+        luma = luma.min(psnr_bits(&src[..w * h], &plane(C::Y, w, h), bits));
+        let (u, v): (Vec<u16>, Vec<u16>) =
+            src[w * h..].chunks_exact(2).map(|q| (q[0], q[1])).unzip();
+        chroma = chroma
+            .min(psnr_bits(&u, &plane(C::U, w / 2, h / 2), bits))
+            .min(psnr_bits(&v, &plane(C::V, w / 2, h / 2), bits));
+        n += 1;
+        true
+    };
+    for (k, p) in packets.iter().enumerate() {
+        let mut sent = decoder.send_data(p.data.clone().into_boxed_slice(), None, None, None);
+        loop {
+            while score(&mut decoder) {}
+            match sent {
+                Ok(()) => break,
+                Err(Rav1dError::TryAgain) => sent = decoder.send_pending_data(),
+                Err(e) => panic!("rusty_av1d: packet {k}: {e:?}"),
+            }
+        }
+    }
+    while score(&mut decoder) {}
+    (n, depth, luma, chroma)
+}
+
+/// AV1 from NV12: frame accounting, key frames with the sequence header in
+/// front, one shown frame per packet, and our own AV1 decoder reads it.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_encodes_a_stream_our_decoder_reads() {
+    let clip = clip(FRAMES);
+    let packets = encode(&av1_config(), &clip).expect("encode");
+    assert_eq!(packets.len(), FRAMES);
+    for (i, p) in packets.iter().enumerate() {
+        let kinds: Vec<u8> = av1_obus(&p.data).iter().map(|(k, _)| *k).collect();
+        let (shown, key) = av1_shown(&p.data);
+        assert_eq!(p.frame_index as usize, i, "decode order is input order");
+        assert_eq!((p.pts, p.duration), (100 + i as u64, 1));
+        assert_eq!(p.dts, p.pts as i64);
+        assert_eq!(kinds[0], OBU_TEMPORAL_DELIMITER, "frame {i}: {kinds:?}");
+        assert_eq!(shown, 1, "frame {i}: a temporal unit shows one frame");
+        assert_eq!(p.keyframe, i % 10 == 0, "frame {i}: a key frame every 10");
+        assert_eq!(p.keyframe, p.picture_type == PictureType::Idr);
+        assert_eq!(p.keyframe, key, "frame {i}: {kinds:?}");
+        assert_eq!(
+            p.keyframe,
+            kinds.contains(&OBU_SEQUENCE_HEADER),
+            "frame {i}: the sequence header rides on key frames only"
+        );
+    }
+    let (decoded, depth, luma, chroma) = av1_decode_and_score(&packets, &widen(&clip));
+    println!("AV1: decoded {decoded} {depth}-bit frames, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB, average QP {:?}",
+        packets.iter().map(|p| p.average_qp).collect::<Vec<_>>());
+    assert_eq!((decoded, depth), (FRAMES, 8));
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+    // Deterministic, and not the HEVC stream.
+    let data = stream(&packets);
+    assert!(stream(&encode(&av1_config(), &clip).expect("again")) == data);
+    assert!(stream(&encode(&hevc_config(), &clip).expect("HEVC")) != data);
+}
+
+/// AV1 at 10 bits, from P010 and (high bit depth) from NV12: decoded as
+/// 10-bit, the ten bits survive; frames of the wrong sample type are
+/// refused before anything is sent; a padded stride changes nothing.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_10bit_decodes_as_10_bit() {
+    let clip = clip10(FRAMES);
+    let mut encoder = Encoder::new(&av1_10bit_config()).expect("encoder");
+    assert_eq!(encoder.pixel_format(), PixelFormat::P010);
+    assert!(encoder.input_pitch() >= 2 * WIDTH, "two bytes a sample");
+    let eight = clip_nv12_frame();
+    assert!(matches!(
+        encoder.send_frame(&Frame::from_nv12(&eight, WIDTH, HEIGHT, 0).expect("frame")),
+        Err(Error::InvalidFrame { .. })
+    ));
+    assert_eq!(encoder.frames_sent(), 0);
+    let packets = encode_any(&mut encoder, &clip).expect("encode");
+    let data = stream(&packets);
+    let (decoded, depth, luma, chroma) = av1_decode_and_score(&packets, &ten_bits(&clip));
+    println!("AV1 10-bit: decoded {decoded} {depth}-bit frames, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB (10-bit peak)");
+    assert_eq!((decoded, depth), (FRAMES, 10));
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+
+    let mut eight_bit = Encoder::new(&av1_config()).expect("8-bit encoder");
+    assert!(matches!(
+        eight_bit.send_frame(&frame_of(&clip[0], 0)),
+        Err(Error::InvalidFrame { .. })
+    ));
+
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let stride = w + 24;
+    let mut encoder = Encoder::new(&av1_10bit_config()).expect("encoder");
+    let mut padded_out = Vec::new();
+    for (i, data) in clip.iter().enumerate() {
+        let mut padded = vec![0xA5A5u16; stride * (h + h / 2)];
+        for row in 0..h + h / 2 {
+            padded[row * stride..row * stride + w].copy_from_slice(&data[row * w..(row + 1) * w]);
+        }
+        let frame = Frame {
+            y: &padded[..stride * h],
+            y_stride: stride,
+            uv: &padded[stride * h..],
+            uv_stride: stride,
+            pts: 100 + i as u64,
+            duration: 1,
+            force_keyframe: false,
+        };
+        padded_out.extend(encoder.encode(&frame).expect("encode"));
+    }
+    encoder.finish().expect("finish");
+    while let Some(p) = encoder.receive_packet().expect("drain") {
+        padded_out.push(p);
+    }
+    assert!(
+        stream(&padded_out) == data,
+        "padding leaked into the picture"
+    );
+
+    // A 10-bit stream from 8-bit frames (FFmpeg's -highbitdepth).
+    let clip8 = self::clip(FRAMES);
+    let mut high = av1_config();
+    high.av1.high_bit_depth = Some(true);
+    let mut encoder = Encoder::new(&high).expect("high bit depth");
+    assert_eq!(encoder.pixel_format(), PixelFormat::Nv12);
+    let packets = encode_with(&mut encoder, &clip8).expect("encode");
+    let scaled: Vec<Vec<u16>> = widen(&clip8)
+        .into_iter()
+        .map(|f| f.into_iter().map(|v| v << 2).collect())
+        .collect();
+    let (decoded, depth, luma, chroma) = av1_decode_and_score(&packets, &scaled);
+    println!(
+        "AV1 high bit depth from NV12: {decoded} {depth}-bit frames, {luma:.2} / {chroma:.2} dB"
+    );
+    assert_eq!((decoded, depth), (FRAMES, 10));
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+}
+
+/// AV1 with B-frames (hidden frames shown later): every packet still shows
+/// exactly one frame, packets come in input order, and decode timestamps
+/// equal presentation timestamps (FFmpeg's `av1_nvenc` too). 7 is the
+/// flat-GOP limit.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_b_frames_hide_frames_and_account() {
+    let clip8 = clip(FRAMES);
+    let clip10 = clip10(FRAMES);
+    for (ten, b_frames) in [(false, 2), (false, 7), (true, 3), (true, 1)] {
+        let mut c = if ten {
+            av1_10bit_config()
+        } else {
+            av1_config()
+        };
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(30);
+        let what = format!("AV1 {}-bit, {b_frames} B-frames", if ten { 10 } else { 8 });
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        assert_eq!(encoder.b_frames(), b_frames);
+        let packets = if ten {
+            encode_any(&mut encoder, &clip10)
+        } else {
+            encode_any(&mut encoder, &clip8)
+        }
+        .expect("encode");
+        assert_eq!(packets.len(), FRAMES, "{what}");
+        // Unlike H.264 and HEVC, AV1 packets come out in input order: the
+        // future frame is coded hidden inside an earlier temporal unit and
+        // shown later by a `show_existing_frame` header.
+        let order: Vec<u32> = packets.iter().map(|p| p.frame_index).collect();
+        assert_eq!(order, (0..FRAMES as u32).collect::<Vec<_>>(), "{what}");
+        let (mut hidden, mut existing) = (0, 0);
+        for p in &packets {
+            for (kind, obu) in av1_obus(&p.data) {
+                if kind == OBU_FRAME || kind == OBU_FRAME_HEADER {
+                    let b = obu_payload(obu)[0];
+                    existing += usize::from(b & 0x80 != 0);
+                    hidden += usize::from(b & 0x80 == 0 && b & 0x10 == 0);
+                }
+            }
+        }
+        assert!(
+            hidden > 0 && existing > 0,
+            "{what}: {hidden} hidden, {existing} shown later"
+        );
+        for (k, p) in packets.iter().enumerate() {
+            assert_eq!(p.pts, 100 + u64::from(p.frame_index), "{what}");
+            // In input order, so decoded when shown (FFmpeg's `av1_nvenc`
+            // gives the same: its framecrc has dts = pts with B-frames).
+            assert_eq!(p.dts, p.pts as i64, "{what}: packet {k}");
+            assert_eq!(p.dts, 100 + k as i64, "{what}: packet {k}");
+            assert_eq!(av1_shown(&p.data).0, 1, "{what}: packet {k}");
+            assert_eq!(p.keyframe, av1_shown(&p.data).1, "{what}: packet {k}");
+        }
+        assert!(
+            packets.iter().any(|p| p.picture_type == PictureType::B),
+            "{what}"
+        );
+        let source = if ten {
+            ten_bits(&clip10)
+        } else {
+            widen(&clip8)
+        };
+        let (decoded, depth, luma, chroma) = av1_decode_and_score(&packets, &source);
+        println!("{what}: decoded {decoded}, worst PSNR luma {luma:.2} dB, chroma {chroma:.2} dB");
+        assert_eq!(
+            (decoded, depth),
+            (FRAMES, if ten { 10 } else { 8 }),
+            "{what}"
+        );
+        assert!(
+            luma >= FLOOR_DB && chroma >= FLOOR_DB,
+            "{what}: {luma} {chroma}"
+        );
+    }
+}
+
+/// AV1 with the lookahead presets, with and without B-frames: collecting
+/// every packet as early as possible gives every frame once, the decode
+/// timestamps of the rule, and the same stream as collecting late.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_lookahead_presets_hand_out_only_finished_pictures() {
+    const N: usize = 75;
+    let clip8 = clip(N);
+    let clip10 = clip10(N);
+    for preset in [Preset::P6, Preset::P7] {
+        for b_frames in [0, 1, 2, 3] {
+            let ten = (b_frames % 2 == 1) == (preset == Preset::P6);
+            let mut c = if ten {
+                av1_10bit_config()
+            } else {
+                av1_config()
+            };
+            c.preset = preset;
+            c.b_frames = Some(b_frames);
+            c.gop_length = Some(17);
+            let what = format!(
+                "AV1 {} {}-bit with {b_frames} B-frames",
+                preset.name(),
+                if ten { 10 } else { 8 }
+            );
+            let run = |c: &Config, eager: bool| -> Vec<Packet> {
+                let mut encoder = Encoder::new(c).expect("encoder");
+                let mut out = Vec::new();
+                for i in 0..N {
+                    let sent = if ten {
+                        encoder.send_frame(&frame_of(&clip10[i], i as u64))
+                    } else {
+                        encoder.send_frame(&frame_of(&clip8[i], i as u64))
+                    };
+                    sent.unwrap_or_else(|e| panic!("{what}: send {i}: {e}"));
+                    while eager || encoder.free_slots() == 0 {
+                        match encoder
+                            .receive_packet()
+                            .unwrap_or_else(|e| panic!("{what}: receive after {i}: {e}"))
+                        {
+                            Some(p) => out.push(p),
+                            None => break,
+                        }
+                    }
+                }
+                encoder.finish().expect("finish");
+                while let Some(p) = encoder.receive_packet().expect("drain") {
+                    out.push(p);
+                }
+                out
+            };
+            c.output_delay = Some(0);
+            let eager = run(&c, true);
+            let mut order: Vec<u32> = eager.iter().map(|p| p.frame_index).collect();
+            order.sort_unstable();
+            assert_eq!(order, (0..N as u32).collect::<Vec<_>>(), "{what}");
+            for (k, p) in eager.iter().enumerate() {
+                assert_eq!(p.frame_index as usize, k, "{what}: input order");
+                assert_eq!(p.dts, p.pts as i64, "{what}: packet {k}");
+                assert_eq!(av1_shown(&p.data).0, 1, "{what}: packet {k}");
+            }
+            c.output_delay = None;
+            let late = run(&c, false);
+            assert!(stream(&eager) == stream(&late), "{what}");
+            let source = if ten {
+                ten_bits(&clip10)
+            } else {
+                widen(&clip8)
+            };
+            let (decoded, _, luma, chroma) = av1_decode_and_score(&eager, &source);
+            assert_eq!(decoded, N, "{what}");
+            assert!(
+                luma >= FLOOR_DB && chroma >= FLOOR_DB,
+                "{what}: {luma} {chroma}"
+            );
+        }
+    }
+}
+
+/// For AV1 too, the output delay moves packets and not bytes.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_output_delay_moves_packets_not_bytes() {
+    let clip8 = clip(FRAMES);
+    let clip10 = clip10(FRAMES);
+    for (ten, preset, b_frames) in [
+        (false, Preset::P1, 0),
+        (true, Preset::P4, 2),
+        (false, Preset::P7, 3),
+        (true, Preset::P6, 1),
+    ] {
+        let mut c = if ten {
+            av1_10bit_config()
+        } else {
+            av1_config()
+        };
+        c.preset = preset;
+        c.b_frames = Some(b_frames);
+        c.gop_length = Some(17);
+        let run = |c: &Config| -> Vec<Packet> {
+            let mut encoder = Encoder::new(c).expect("encoder");
+            if ten {
+                encode_any(&mut encoder, &clip10)
+            } else {
+                encode_any(&mut encoder, &clip8)
+            }
+            .expect("encode")
+        };
+        let key = |p: &Packet| {
+            (
+                p.frame_index,
+                p.pts,
+                p.dts,
+                p.keyframe,
+                p.picture_type,
+                p.data.clone(),
+            )
+        };
+        c.output_delay = Some(0);
+        let reference: Vec<_> = run(&c).iter().map(key).collect();
+        for delay in [1, 5, Config::MAX_OUTPUT_DELAY] {
+            c.output_delay = Some(delay);
+            let got: Vec<_> = run(&c).iter().map(key).collect();
+            assert!(
+                got == reference,
+                "AV1 {} {ten} {b_frames} B-frames, delay {delay}",
+                preset.name()
+            );
+        }
+    }
+}
+
+/// The sequence header `parameter_sets` returns is the one in the stream,
+/// whole, and a forced key frame carries it too.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_parameter_sets_and_forced_key_frames() {
+    for c in [av1_config(), av1_10bit_config()] {
+        let mut encoder = Encoder::new(&c).expect("encoder");
+        let header = encoder.parameter_sets().expect("sequence header");
+        let obus = av1_obus(&header);
+        assert_eq!(obus.len(), 1, "one OBU");
+        assert_eq!(obus[0].0, OBU_SEQUENCE_HEADER);
+        // seq_profile 0: Main.
+        assert_eq!(obu_payload(obus[0].1)[0] >> 5, 0);
+        let packets = if c.pixel_format == PixelFormat::P010 {
+            encode_any(&mut encoder, &clip10(2))
+        } else {
+            encode_any(&mut encoder, &clip(2))
+        }
+        .expect("encode");
+        let in_stream: Vec<&[u8]> = av1_obus(&packets[0].data)
+            .into_iter()
+            .filter(|(k, _)| *k == OBU_SEQUENCE_HEADER)
+            .map(|(_, o)| o)
+            .collect();
+        assert_eq!(in_stream, [header.as_slice()]);
+    }
+    let clip = clip(8);
+    let mut encoder = Encoder::new(&av1_config()).expect("encoder");
+    let mut packets = Vec::new();
+    for (i, data) in clip.iter().enumerate() {
+        let mut frame = Frame::from_nv12(data, WIDTH, HEIGHT, i as u64).expect("frame");
+        frame.force_keyframe = i == 5;
+        packets.extend(encoder.encode(&frame).expect("encode"));
+    }
+    encoder.finish().expect("finish");
+    while let Some(p) = encoder.receive_packet().expect("drain") {
+        packets.push(p);
+    }
+    let keys: Vec<usize> = (0..packets.len())
+        .filter(|&i| packets[i].keyframe)
+        .collect();
+    assert_eq!(keys, [0, 5]);
+    assert!(av1_shown(&packets[5].data).1 && av1_has(&packets[5].data, OBU_SEQUENCE_HEADER));
+}
+
+/// The AV1 options reach the stream: tiles change the pictures and still
+/// decode; timing information and a colour description change the
+/// sequence header only.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_options_reach_the_stream() {
+    use rusty_nvenc::Av1Color;
+    let clip = clip(6);
+    let header = |packets: &[Packet]| -> Vec<u8> {
+        av1_obus(&packets[0].data)
+            .into_iter()
+            .find(|(k, _)| *k == OBU_SEQUENCE_HEADER)
+            .map(|(_, o)| o.to_vec())
+            .expect("sequence header")
+    };
+    let pictures = |packets: &[Packet]| -> Vec<u8> {
+        packets
+            .iter()
+            .flat_map(|p| {
+                av1_obus(&p.data)
+                    .into_iter()
+                    .filter(|(k, _)| *k != OBU_SEQUENCE_HEADER)
+                    .flat_map(|(_, o)| o.to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let base = encode(&av1_config(), &clip).expect("base");
+    // The preset's colour description is FFmpeg's: unspecified, limited.
+    let mut c = av1_config();
+    c.av1.color = Some(Av1Color::UNSPECIFIED);
+    assert!(stream(&encode(&c, &clip).expect("unspecified")) == stream(&base));
+
+    let mut tiles = av1_config();
+    (tiles.av1.tile_columns, tiles.av1.tile_rows) = (Some(2), Some(2));
+    let tiled = encode(&tiles, &clip).expect("tiles");
+    assert!(
+        stream(&tiled) != stream(&base),
+        "2x2 tiles change the stream"
+    );
+    let (decoded, _, luma, chroma) = av1_decode_and_score(&tiled, &widen(&clip));
+    assert_eq!(decoded, 6);
+    assert!(luma >= FLOOR_DB && chroma >= FLOOR_DB, "{luma} {chroma}");
+
+    for (what, change) in [
+        (
+            "timing info",
+            (|c: &mut Config| c.av1.timing_info = Some(true)) as fn(&mut Config),
+        ),
+        ("BT.709 colour", |c: &mut Config| {
+            c.av1.color = Some(Av1Color::new(1, 1, 1, false))
+        }),
+        ("full range", |c: &mut Config| {
+            c.av1.color = Some(Av1Color::new(2, 2, 2, true))
+        }),
+    ] {
+        let mut c = av1_config();
+        change(&mut c);
+        let got = encode(&c, &clip).expect(what);
+        assert!(
+            header(&got) != header(&base),
+            "{what}: the sequence header changes"
+        );
+        if what != "timing info" {
+            assert!(
+                pictures(&got) == pictures(&base),
+                "{what}: and nothing else"
+            );
+        }
+        let (decoded, _, luma, _) = av1_decode_and_score(&got, &widen(&clip));
+        assert_eq!(decoded, 6, "{what}");
+        assert!(luma >= FLOOR_DB, "{what}");
+    }
+}
+
+/// Configurations no GPU takes, and ones this GPU does not, for AV1.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn av1_configurations_refused_are_typed_errors() {
+    let invalid = |c: &Config| matches!(Encoder::new(c), Err(Error::InvalidConfig { .. }));
+    let unsupported = |c: &Config| matches!(Encoder::new(c), Err(Error::UnsupportedConfig { .. }));
+    let mut c = av1_config();
+    c.profile = Profile::HevcMain;
+    assert!(invalid(&c));
+    let mut c = av1_config();
+    c.hevc.slices = Some(1);
+    assert!(invalid(&c));
+    let mut c = hevc_config();
+    c.av1.tile_columns = Some(2);
+    assert!(invalid(&c));
+    let mut c = av1_config();
+    c.av1.tile_rows = Some(65);
+    assert!(invalid(&c));
+    // The whole quantizer index range is AV1's.
+    let mut c = av1_config();
+    c.rate_control = RateControl::const_qp(255);
+    let packets = encode(&c, &clip(2)).expect("QP 255");
+    assert_eq!(packets.len(), 2);
+    // The driver's real minimum (130x66, under the 192x128 it reports), at
+    // the limit and one step past, 8- and 10-bit; and the flat-GOP B-frame
+    // limit of 7, under the 31 it reports.
+    for base in [av1_config(), av1_10bit_config()] {
+        let mut tiny = base.clone();
+        (tiny.width, tiny.height) = (130, 66);
+        Encoder::new(&tiny).expect("the smallest size this driver takes");
+        (tiny.width, tiny.height) = (128, 66);
+        assert!(unsupported(&tiny));
+        (tiny.width, tiny.height) = (130, 64);
+        assert!(unsupported(&tiny));
+        let mut many_b = base.clone();
+        many_b.gop_length = Some(60);
+        many_b.b_frames = Some(7);
+        Encoder::new(&many_b).expect("seven B-frames");
+        many_b.b_frames = Some(8);
+        assert!(unsupported(&many_b));
+    }
 }

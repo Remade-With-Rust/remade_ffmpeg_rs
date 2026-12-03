@@ -41,7 +41,7 @@ struct Slot<'s> {
     output: BitstreamBuffer<'s>,
 }
 
-/// A hardware H.264 or HEVC encoder.
+/// A hardware H.264, HEVC or AV1 encoder.
 ///
 /// ```no_run
 /// use rusty_nvenc::{Config, Encoder, Frame};
@@ -152,13 +152,19 @@ impl Encoder {
     /// As [`Encoder::new`], minus the loading errors.
     pub fn with_session(mut session: Session, config: &Config) -> Result<Self, Error> {
         config.validate()?;
+        // AV1 is RTX 40 series and later: an older GPU does not list it, and
+        // asking for its capabilities would only end in a driver error.
+        check_codec_listed(&session.codecs()?, config.codec)?;
         let caps = session.capabilities(config.codec)?;
         if !caps.supports_size(config.width, config.height) {
             return Err(Error::UnsupportedConfig {
                 reason: "the frame size is outside what this GPU encodes for the codec",
             });
         }
-        if config.b_frames.is_some_and(|b| b > caps.max_b_frames()) {
+        if config
+            .b_frames
+            .is_some_and(|b| b > caps.max_b_frames_flat_gop())
+        {
             return Err(Error::UnsupportedConfig {
                 reason: "more B-frames than this GPU supports for the codec",
             });
@@ -169,11 +175,13 @@ impl Encoder {
                 reason: "this GPU does not offer the profile for the codec",
             });
         }
-        if config.pixel_format == PixelFormat::P010 {
+        if config.stream_bit_depth() == 10 {
             let format = BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
-            if !caps.supports_10bit() || !caps.input_formats.contains(&format) {
+            let format_ok =
+                config.pixel_format != PixelFormat::P010 || caps.input_formats.contains(&format);
+            if !caps.supports_10bit() || !format_ok {
                 return Err(Error::UnsupportedConfig {
-                    reason: "this GPU does not encode 10-bit input for the codec",
+                    reason: "this GPU does not encode 10-bit for the codec",
                 });
             }
         }
@@ -196,7 +204,14 @@ impl Encoder {
             submitted: 0,
             lookahead: u64::from(init.lookahead),
             in_flight: Vec::with_capacity(slot_count),
-            timestamps: DecodeTimestamps::new(init.b_frames),
+            // AV1 packets stay in input order (a future frame travels hidden
+            // in an earlier temporal unit), so their decode timestamps are
+            // their presentation timestamps, as FFmpeg's `av1_nvenc` gives.
+            timestamps: DecodeTimestamps::new(if config.codec == crate::Codec::Av1 {
+                0
+            } else {
+                init.b_frames
+            }),
             slots: Vec::with_capacity(slot_count),
             session,
             width: init.width,
@@ -295,8 +310,8 @@ impl Encoder {
     }
 
     /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
-    /// for HEVC; in Annex B form), as a container's codec configuration
-    /// needs them.
+    /// for HEVC; in Annex B form), or for AV1 the sequence header OBU, as a
+    /// container's codec configuration needs them.
     ///
     /// # Errors
     ///
@@ -564,6 +579,23 @@ impl Encoder {
     }
 }
 
+/// [`Error::UnsupportedConfig`] unless `codec` is among the codecs the GPU
+/// lists.
+fn check_codec_listed(listed: &[crate::Codec], codec: crate::Codec) -> Result<(), Error> {
+    if listed.contains(&codec) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedConfig {
+            reason: match codec {
+                crate::Codec::Av1 => {
+                    "this GPU does not encode AV1 (NVENC AV1 needs an RTX 40 series GPU or later)"
+                }
+                _ => "this GPU does not encode the codec",
+            },
+        })
+    }
+}
+
 impl Drop for Encoder {
     fn drop(&mut self) {
         // Order matters. First tell the driver the stream is over, so that
@@ -592,5 +624,31 @@ impl core::fmt::Debug for Encoder {
             .field("packets_received", &self.packets_out)
             .field("finished", &self.finished)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Codec;
+
+    /// A GPU without AV1 (anything before the RTX 40 series) gets a typed
+    /// refusal that says why, before any capability query.
+    #[test]
+    fn a_codec_the_gpu_does_not_list_is_unsupported() {
+        let pre_ada = [Codec::H264, Codec::Hevc];
+        assert_eq!(check_codec_listed(&pre_ada, Codec::Hevc), Ok(()));
+        match check_codec_listed(&pre_ada, Codec::Av1) {
+            Err(Error::UnsupportedConfig { reason }) => assert!(reason.contains("RTX 40")),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            check_codec_listed(&[Codec::H264], Codec::Hevc),
+            Err(Error::UnsupportedConfig { .. })
+        ));
+        assert_eq!(
+            check_codec_listed(&[Codec::H264, Codec::Hevc, Codec::Av1], Codec::Av1),
+            Ok(())
+        );
     }
 }

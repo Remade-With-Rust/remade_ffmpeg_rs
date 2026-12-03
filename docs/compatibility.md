@@ -160,15 +160,35 @@ transcode, keyframe-cut on `-c copy`, sample-accurate for audio), `-r`, `-s`,
 `-b` (bitrate), `-crf`, `-qp`, `-preset` are plumbed to the encoders via
 `Encoder::configure` (applied today by the AVIF/rav1e encoder).
 
-## Hardware acceleration — a decision, not an omission
+## Hardware acceleration
 
-There is **no hwaccel seam** (`-hwaccel`, VAAPI/NVENC/QSV/D3D11) and none is
-planned for launch. Every hardware path is a vendor C/C++ driver stack behind
-FFI, which breaks the project's 100%-Rust, memory-safe contract; the
-performance story here is CPU SIMD (hand-written AVX2/NEON kernels and
-`rusty_h264`'s NASM kernels) plus the codec-campaign work that keeps the
-pure-Rust encoders competitive. If a memory-safe GPU story emerges (e.g.
-wgpu-compute filters), it will be revisited as its own design.
+The CLI has **no hwaccel seam yet**: no `-hwaccel`, no VAAPI, QSV or D3D11
+decode, and `-c:v h264_nvenc` and its siblings are not accepted. The CPU story
+is unchanged: hand-written AVX2/NEON kernels, `rusty_h264`'s NASM kernels, and
+the codec-campaign work that keeps the pure-Rust encoders competitive.
+
+Hardware *encoding* has started, as a standalone crate:
+[`rusty_nvenc`](https://crates.io/crates/rusty_nvenc), a pure-Rust front end to
+NVIDIA's NVENC. NVENC is silicon, reached only through NVIDIA's closed driver,
+which stays; what the crate replaces is the C layer above it (the
+`nvEncodeAPI.h` header, `bindgen`, the `-sys` crate and the C loader). The
+driver is opened at run time, so the build needs no C toolchain, and the FFI
+`unsafe` is fenced in four private modules behind a safe API, with the struct
+layouts proven at compile time against the real header. What it does today, on
+Linux x86-64 with an NVIDIA GPU and driver, at constant QP:
+
+| FFmpeg encoder | `rusty_nvenc` | Inputs | Byte-identical to FFmpeg at matched settings |
+|---|---|---|---|
+| `h264_nvenc` | `Config::h264` | 8-bit NV12 | 42 of 42 streams (presets P1, P4, P6, P7 with 0 to 3 B-frames, four clips) |
+| `hevc_nvenc` | `Config::hevc` | Main from NV12, Main 10 from P010 | 46 of 46 streams |
+| `av1_nvenc` | `Config::av1` | 8-bit NV12, 10-bit P010 (RTX 40 series and later) | AV1_N streams |
+
+Measured on one machine (RTX 4060 Laptop, driver 616.64, WSL 2, FFmpeg 8.0.1);
+every stream also decodes in our own decoder (`rusty_h264`, `rusty_h265`,
+`rusty_av1d`) to the same frames as FFmpeg's decoder. It is **not yet wired
+into the `rff` CLI**, and bitrate rate control (VBR, CBR), Windows, AMD AMF and
+Intel QSV are not there yet. Without an NVIDIA GPU it returns a typed error and
+never falls back to software.
 
 ## Planned / not yet implemented
 
@@ -178,7 +198,7 @@ near-term items and their current state:
 | Feature | Status |
 |---------|--------|
 | AV1 *video* encode wiring (multi-frame; the rav1e fork is ready) | **next up** — adapter is still-picture-only today |
-| HEVC/H.265 encode | **not implemented** — decode shipped 2026-09-05 (`rusty_h265`, 147/147 conformance); an encoder is a separate mission |
+| HEVC/H.265 encode | **software: not implemented** — decode shipped 2026-09-05 (`rusty_h265`, 147/147 conformance); a software encoder is a separate mission. **Hardware: `rusty_nvenc`** (crate only, NVIDIA GPU, Linux): Main and Main 10 at constant QP, byte-identical to `hevc_nvenc` at matched settings; not yet in the CLI |
 | `filter_complex` `concat` and arbitrary graphs | **planned** (only `overlay` today) |
 | Two-pass rate control (execution) | `-pass` is **parsed but runs single-pass** (warns) |
 | HLS live/event playlists, fMP4 (`EXT-X-MAP`) input | **planned** (HLS is VOD + TS today; `-hls_list_size` warns) |

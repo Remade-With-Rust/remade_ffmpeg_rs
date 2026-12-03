@@ -215,6 +215,9 @@ pub(crate) struct Initialized {
     pub(crate) lookahead: u32,
     /// The layout of the input frames.
     pub(crate) pixel_format: PixelFormat,
+    /// For AV1, the tile columns and rows of the final configuration, which
+    /// every picture's parameters repeat; `None` for the other codecs.
+    pub(crate) av1_tiles: Option<(u32, u32)>,
     #[cfg(feature = "fault-injection")]
     fault: Option<crate::config::Fault>,
 }
@@ -544,16 +547,33 @@ impl Session {
                 config.apply_hevc(&mut encode_config, &mut hevc);
                 encode_config.encodeCodecConfig.hevcConfig = hevc;
             }
-            _ => {
+            Codec::Av1 => {
+                // SAFETY: as above, for the AV1 member and the AV1 codec
+                // GUID. Every field of `NV_ENC_CONFIG_AV1` is an integer, a
+                // transparent `u32` or a raw pointer, so any bytes are a
+                // valid value.
+                let mut av1 = unsafe { encode_config.encodeCodecConfig.av1Config };
+                config.apply_av1(&mut encode_config, &mut av1);
+                encode_config.encodeCodecConfig.av1Config = av1;
+            }
+            Codec::H264 => {
                 // SAFETY: as above, for the H.264 member and the H.264 codec
-                // GUID (`validate` admits no codec but these two). Every
-                // field of `NV_ENC_CONFIG_H264` is an integer, a transparent
-                // `u32` or a raw pointer, so any bytes are a valid value.
+                // GUID. Every field of `NV_ENC_CONFIG_H264` is an integer, a
+                // transparent `u32` or a raw pointer, so any bytes are a
+                // valid value.
                 let mut h264 = unsafe { encode_config.encodeCodecConfig.h264Config };
                 config.apply(&mut encode_config, &mut h264);
                 encode_config.encodeCodecConfig.h264Config = h264;
             }
         }
+        // AV1 pictures restate the tile layout (FFmpeg passes the
+        // configuration's two numbers with every picture as well).
+        let av1_tiles = (config.codec == Codec::Av1).then(|| {
+            // SAFETY: the AV1 member was written just above for the AV1
+            // codec; any bytes are a valid value (see there).
+            let av1 = unsafe { encode_config.encodeCodecConfig.av1Config };
+            (av1.numTileColumns, av1.numTileRows)
+        });
 
         let mut params = Box::new(NV_ENC_INITIALIZE_PARAMS::ZERO);
         params.version = abi::NV_ENC_INITIALIZE_PARAMS_VER;
@@ -600,6 +620,7 @@ impl Session {
             b_frames: interval.saturating_sub(1),
             lookahead,
             pixel_format: config.pixel_format,
+            av1_tiles,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
         });
@@ -607,7 +628,7 @@ impl Session {
     }
 
     /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
-    /// for HEVC), in Annex B form.
+    /// for HEVC), in Annex B form; for AV1, the sequence header OBU.
     pub(crate) fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
         self.initialized()?;
         let get = entry!(self, nvEncGetSequenceParams)?;
@@ -755,6 +776,12 @@ impl Session {
         params.outputBitstream = output.as_ptr();
         params.bufferFmt = input.format;
         params.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
+        if let Some((columns, rows)) = init.av1_tiles {
+            let mut av1 = abi::NV_ENC_PIC_PARAMS_AV1::ZERO;
+            av1.numTileColumns = columns;
+            av1.numTileRows = rows;
+            params.codecPicParams.av1PicParams = av1;
+        }
 
         #[cfg(feature = "fault-injection")]
         match init.fault {
