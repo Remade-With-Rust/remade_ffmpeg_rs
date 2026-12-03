@@ -1091,7 +1091,8 @@ impl<'s> BitstreamBuffer<'s> {
             });
         }
         let lock = entry!(self.session, nvEncLockBitstream)?;
-        let mut params = Box::new(NV_ENC_LOCK_BITSTREAM::ZERO);
+        // On the stack (1,552 bytes), not a heap allocation per frame.
+        let mut params = NV_ENC_LOCK_BITSTREAM::ZERO;
         params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
         params.outputBitstream = self.buffer.as_ptr();
         let _current = self.session.cuda.make_current()?;
@@ -1101,7 +1102,7 @@ impl<'s> BitstreamBuffer<'s> {
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
         let status = time(Stage::Lock, || unsafe {
-            lock(self.session.encoder.as_ptr(), &mut *params)
+            lock(self.session.encoder.as_ptr(), &mut params)
         });
         self.session.check("nvEncLockBitstream", status)?;
         // The picture is out: the driver is done with this buffer and with
