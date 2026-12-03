@@ -471,6 +471,10 @@ impl Encoder {
             return Ok(None);
         };
         let slot = &mut self.slots[index];
+        // One context push for the lock, the unlock and the unmap, instead
+        // of one each. If it fails, each call pushes (and reports) on its
+        // own, as without it.
+        let _current = slot.output.session().cuda().make_current().ok();
         let in_flight = &mut self.in_flight;
         let packet = slot.output.lock().and_then(|locked| {
             // The driver echoes the frame index it was given as a timestamp.

@@ -1063,6 +1063,11 @@ pub(crate) struct BitstreamBuffer<'s> {
 }
 
 impl<'s> BitstreamBuffer<'s> {
+    /// The session the buffer belongs to.
+    pub(crate) fn session(&self) -> &'s Session {
+        self.session
+    }
+
     /// Submits one mapped picture for encoding into this buffer. The
     /// mapping moves in and stays until the output has been read
     /// ([`BitstreamBuffer::take_input`]).
