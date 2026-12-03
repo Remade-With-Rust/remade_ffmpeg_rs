@@ -423,6 +423,13 @@ pub struct Packet {
     /// The timestamp of the frame this packet encodes, as given on the
     /// [`Frame`].
     pub pts: u64,
+    /// The decode timestamp, in the unit of `pts`: when a container should
+    /// hand the packet to a decoder. Without B-frames it is `pts`. With
+    /// them, packets take the frames' timestamps in input order, shifted
+    /// back by the B-frame count, so it can be negative at the start of a
+    /// stream. For frame timestamps that rise it rises from packet to
+    /// packet and is never after `pts`.
+    pub dts: i64,
     /// The frame's duration, as given on the [`Frame`].
     pub duration: u64,
     /// Whether a decoder can start here (an IDR picture).

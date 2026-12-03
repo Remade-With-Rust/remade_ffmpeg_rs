@@ -18,7 +18,7 @@ no `-sys` crate, no C toolchain in the build.
   but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
 - Not here yet: bitrate rate control (VBR, CBR), 10-bit and 4:4:4 input, lossless,
-  reconfiguration, decode timestamps for B-frame streams.
+  reconfiguration.
 
 ## What "pure Rust" means for a hardware encoder
 
@@ -74,6 +74,9 @@ fn encode(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, rusty_
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from
   input order only with B-frames.
+- `Packet::dts` is the decode timestamp a container needs: equal to `pts` without B-frames;
+  with them, the frames' timestamps in input order shifted back by the B-frame count (so
+  negative at the start of a stream that begins at 0), rising and never after `pts`.
 - When every input surface is in use, `send_frame` returns `Error::QueueFull` and takes
   nothing: collect packets and send the frame again.
 - Dropping an encoder at any point is safe, including with frames still inside the driver.

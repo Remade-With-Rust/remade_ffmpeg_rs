@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::config::{Config, Frame, Packet, PictureType};
 use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
+use crate::timestamps::DecodeTimestamps;
 use crate::{CudaContext, Driver, Error};
 
 /// Input surfaces kept beyond what the driver can hold at once, so that a
@@ -94,6 +95,8 @@ pub struct Encoder {
     /// its timestamp and hands it back with the encoded picture, which is
     /// how a packet finds its frame again after B-frame reordering.
     in_flight: Vec<(u32, u64, u64)>,
+    /// The decode timestamps of the packets still to come out.
+    timestamps: DecodeTimestamps,
     /// The pool. The `'static` is not real: every slot borrows `*session`.
     /// Declared before `session` and emptied first in `drop`.
     slots: Vec<Slot<'static>>,
@@ -176,6 +179,7 @@ impl Encoder {
             submitted: 0,
             lookahead: u64::from(init.lookahead),
             in_flight: Vec::with_capacity(slot_count),
+            timestamps: DecodeTimestamps::new(init.b_frames),
             slots: Vec::with_capacity(slot_count),
             session,
             width: init.width,
@@ -332,6 +336,7 @@ impl Encoder {
             Ok(output_ready) => {
                 self.in_flight
                     .push((self.frames_sent, frame.pts, frame.duration));
+                self.timestamps.push(frame.pts, frame.duration);
                 self.frames_sent = self.frames_sent.wrapping_add(1);
                 let number = self.submitted;
                 self.submitted += 1;
@@ -401,8 +406,9 @@ impl Encoder {
     ///
     /// Packets come in decode order. `Ok(None)` means nothing is due yet:
     /// the driver has announced no more than [`Config::output_delay`]
-    /// pictures that have not been handed out. Send more frames, or call
-    /// [`finish`](Encoder::finish) to drain.
+    /// pictures that have not been handed out (or, with B-frames, only one
+    /// frame has been sent: the first decode timestamp needs the second).
+    /// Send more frames, or call [`finish`](Encoder::finish) to drain.
     ///
     /// # Errors
     ///
@@ -414,6 +420,11 @@ impl Encoder {
         // `output_delay` of them back lets the two overlap. At the end of
         // the stream nothing newer is coming, so everything goes out.
         if !self.finished && self.ready.len() <= self.output_delay {
+            return Ok(None);
+        }
+        // With B-frames the first decode timestamps count back from the
+        // first frame by the distance to the second.
+        if !self.timestamps.ready(self.finished) {
             return Ok(None);
         }
         let Some(index) = self.ready.pop_front() else {
@@ -438,6 +449,8 @@ impl Encoder {
             Ok(Packet {
                 data: time(Stage::PacketCopy, || locked.data().to_vec()),
                 pts,
+                // Set below, once the lock is known to have worked.
+                dts: 0,
                 duration,
                 keyframe: locked.picture_type == PictureType::Idr,
                 picture_type: locked.picture_type,
@@ -453,7 +466,8 @@ impl Encoder {
         if slot.idle.is_some() {
             self.free.push(index);
         }
-        let packet = packet?;
+        let mut packet = packet?;
+        packet.dts = self.timestamps.next();
         self.packets_out = self.packets_out.wrapping_add(1);
         Ok(Some(packet))
     }

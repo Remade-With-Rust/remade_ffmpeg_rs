@@ -476,6 +476,20 @@ fn main() -> ExitCode {
     gates.check(seen.iter().all(|&c| c == 1), || {
         "some frame index is missing or repeated in the output".to_owned()
     });
+    // Decode timestamps: the frames' timestamps in input order, shifted
+    // back by the B-frame count; so rising, and never after presentation.
+    for (k, p) in packets.iter().enumerate() {
+        let expected = 1000 + 40 * (k as i64 - i64::from(b_frames));
+        gates.check(
+            p.dts == expected && u64::try_from(p.dts).is_ok_and(|dts| dts <= p.pts),
+            || {
+                format!(
+                    "packet {k} (frame {}) has dts {} with pts {}; expected dts {expected}",
+                    p.frame_index, p.dts, p.pts
+                )
+            },
+        );
+    }
     if b_frames == 0 {
         gates.check(
             packets

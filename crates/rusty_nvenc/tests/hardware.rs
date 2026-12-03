@@ -192,6 +192,7 @@ fn encodes_a_stream_our_decoder_reads() {
     for (i, p) in packets.iter().enumerate() {
         assert_eq!(p.frame_index as usize, i, "decode order is input order");
         assert_eq!((p.pts, p.duration), (100 + i as u64, 1));
+        assert_eq!(p.dts, p.pts as i64, "no B-frames: decoded when shown");
         assert_eq!(p.keyframe, i % 10 == 0, "frame {i}: an IDR every 10 frames");
         assert_eq!(p.keyframe, p.picture_type == PictureType::Idr);
         assert_eq!(
@@ -335,8 +336,14 @@ fn b_frames_reorder_and_account() {
         order.windows(2).any(|w| w[0] > w[1]),
         "nothing was reordered: {order:?}"
     );
-    for p in &packets {
+    for (k, p) in packets.iter().enumerate() {
         assert_eq!(p.pts, 100 + u64::from(p.frame_index));
+        // Decode timestamps: the input timestamps, two frames back.
+        assert_eq!(p.dts, 100 + k as i64 - 2, "packet {k}");
+        assert!(
+            p.dts <= p.pts as i64,
+            "packet {k}: decoded after it is shown"
+        );
     }
     order.sort_unstable();
     assert_eq!(order, (0..FRAMES as u32).collect::<Vec<_>>());
@@ -392,6 +399,12 @@ fn lookahead_presets_hand_out_only_finished_pictures() {
             let mut order: Vec<u32> = eager.iter().map(|p| p.frame_index).collect();
             order.sort_unstable();
             assert_eq!(order, (0..N as u32).collect::<Vec<_>>(), "{what}");
+            // Decode timestamps rise by one frame per packet and are never
+            // after presentation, whatever the lookahead reorders or cuts.
+            for (k, p) in eager.iter().enumerate() {
+                assert_eq!(p.dts, k as i64 - i64::from(b_frames), "{what}: packet {k}");
+                assert!(p.dts <= p.pts as i64, "{what}: packet {k} pts {}", p.pts);
+            }
 
             // One packet per frame sent, the rest at the end, with the
             // default output delay.
@@ -416,13 +429,14 @@ fn lookahead_presets_hand_out_only_finished_pictures() {
 #[ignore = "needs an NVIDIA GPU and driver"]
 fn the_output_delay_moves_packets_not_bytes() {
     let clip = clip(FRAMES);
-    let describe = |packets: &[Packet]| -> Vec<(u32, u64, u64, bool, PictureType, u32)> {
+    let describe = |packets: &[Packet]| -> Vec<(u32, u64, i64, u64, bool, PictureType, u32)> {
         packets
             .iter()
             .map(|p| {
                 (
                     p.frame_index,
                     p.pts,
+                    p.dts,
                     p.duration,
                     p.keyframe,
                     p.picture_type,

@@ -122,6 +122,8 @@ mod encoder_stub;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 mod session;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod timestamps;
 
 pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 #[cfg(feature = "fault-injection")]
