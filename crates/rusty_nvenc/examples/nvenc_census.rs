@@ -301,6 +301,7 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
     while let Some(p) = encoder.receive_packet().unwrap() {
         stream.push(p);
     }
+    #[allow(clippy::drop_non_drop)] // the stub of other targets has no `Drop`
     drop(encoder);
 
     let total: usize = stream.iter().map(|p| p.data.len()).sum();
