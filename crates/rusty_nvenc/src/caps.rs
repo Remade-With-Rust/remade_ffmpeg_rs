@@ -365,6 +365,15 @@ pub(crate) const CAP_NAMES: [(NV_ENC_CAPS, &str); 55] = [
     (abi::NV_ENC_CAPS_OUTPUT_ROW_STATS, "OUTPUT_ROW_STATS"),
 ];
 
+/// The driver's B-frame limit for AV1 without a hierarchical GOP.
+const AV1_MAX_FLAT_GOP_B_FRAMES: u32 = 7;
+
+/// The smallest AV1 frame the driver encodes (measured on driver 616.64; it
+/// reports 192x128 and refuses 129 wide or 65 high).
+const AV1_MIN_WIDTH: u32 = 130;
+/// See [`AV1_MIN_WIDTH`].
+const AV1_MIN_HEIGHT: u32 = 66;
+
 /// What the GPU's encoder supports for one codec.
 ///
 /// Built by `Session::capabilities`. The named accessors cover the limits a
@@ -431,7 +440,8 @@ impl CodecCapabilities {
     /// (`NV_ENC_CAPS_WIDTH_MIN`). For H.264 and HEVC the driver refuses
     /// this width itself and takes everything above it (measured on driver
     /// 616.64: H.264 reports 145 and takes 146, HEVC reports 129 and takes
-    /// 130); [`CodecCapabilities::supports_size`] applies that.
+    /// 130); [`CodecCapabilities::supports_size`] applies that. For AV1 the
+    /// driver reports 192 and takes 130.
     #[must_use]
     pub fn min_width(&self) -> u32 {
         self.size(abi::NV_ENC_CAPS_WIDTH_MIN)
@@ -440,7 +450,7 @@ impl CodecCapabilities {
     /// Smallest frame height, in pixels, as the driver reports it
     /// (`NV_ENC_CAPS_HEIGHT_MIN`); exclusive for H.264 and HEVC, as for
     /// [`CodecCapabilities::min_width`] (H.264 reports 49 and takes 50,
-    /// HEVC reports 33 and takes 34).
+    /// HEVC reports 33 and takes 34; AV1 reports 128 and takes 66).
     #[must_use]
     pub fn min_height(&self) -> u32 {
         self.size(abi::NV_ENC_CAPS_HEIGHT_MIN)
@@ -450,6 +460,20 @@ impl CodecCapabilities {
     #[must_use]
     pub fn max_b_frames(&self) -> u32 {
         self.size(abi::NV_ENC_CAPS_NUM_MAX_BFRAMES)
+    }
+
+    /// Most consecutive B-frames in the flat (non-hierarchical) GOP this
+    /// crate configures: [`CodecCapabilities::max_b_frames`], except that
+    /// AV1 stops at 7 whatever the capability says. The capability (31 for
+    /// AV1 on driver 616.64) counts hierarchical GOPs; with a flat one the
+    /// driver refuses more than 7 ("For non-Hierarchical-GOP, number of
+    /// B-frames must be <= 7").
+    #[must_use]
+    pub fn max_b_frames_flat_gop(&self) -> u32 {
+        match self.codec {
+            Codec::Av1 => self.max_b_frames().min(AV1_MAX_FLAT_GOP_B_FRAMES),
+            _ => self.max_b_frames(),
+        }
     }
 
     /// Whether 10-bit encoding is supported.
@@ -520,15 +544,25 @@ impl CodecCapabilities {
     /// HEVC: at the reported minimum width or height the driver refuses the
     /// encoder ("Frame dimensions are less than the minimum supported
     /// value"), one pixel more on that axis it accepts, odd sizes included.
-    /// For AV1 they are kept inclusive: there the reported minimum is above
-    /// what the driver takes (`docs/plans/nvenc-enc.md`, 11.7 and 14).
+    ///
+    /// AV1 reports a minimum (192x128 on driver 616.64) that is above what
+    /// the driver takes: it refuses 129 wide and 65 high with the same
+    /// message and encodes 130x66 and everything above, with every preset,
+    /// tuning, B-frame count and bit depth tried. For AV1 the minimum is
+    /// therefore the smaller of the reported one and 130x66, inclusive
+    /// (`docs/plans/nvenc-enc.md`, 15.4).
     #[must_use]
     pub fn supports_size(&self, width: u32, height: u32) -> bool {
-        let exclusive = u32::from(matches!(self.codec, Codec::H264 | Codec::Hevc));
-        let (min_w, min_h) = (
-            self.min_width().saturating_add(exclusive),
-            self.min_height().saturating_add(exclusive),
-        );
+        let (min_w, min_h) = match self.codec {
+            Codec::Av1 => (
+                self.min_width().min(AV1_MIN_WIDTH),
+                self.min_height().min(AV1_MIN_HEIGHT),
+            ),
+            _ => (
+                self.min_width().saturating_add(1),
+                self.min_height().saturating_add(1),
+            ),
+        };
         (min_w..=self.max_width()).contains(&width) && (min_h..=self.max_height()).contains(&height)
     }
 }
@@ -606,11 +640,73 @@ mod tests {
             assert!(!caps.supports_size(4097, 1080), "{codec}");
             assert!(!caps.supports_size(1920, 4097), "{codec}");
         }
-        // AV1 keeps the reported minimum inclusive.
+        // AV1 takes, per axis, the smaller of the reported minimum and the
+        // measured 130x66, inclusive: here 130 wide (measured) and 49 high
+        // (reported).
         caps.codec = Codec::Av1;
-        assert!(caps.supports_size(145, 49));
-        assert!(!caps.supports_size(144, 49));
-        assert!(!caps.supports_size(145, 48));
+        assert!(caps.supports_size(130, 49));
+        assert!(!caps.supports_size(129, 49));
+        assert!(!caps.supports_size(130, 48));
+    }
+
+    /// AV1 on the dev machine (section 15.4 of the plan): the driver
+    /// reports 192x128, refuses 129 wide or 65 high, encodes 130x66.
+    #[test]
+    fn av1_size_limits_use_the_measured_minimum_under_the_reported_one() {
+        let mut caps = caps_with(&[
+            (abi::NV_ENC_CAPS_WIDTH_MIN, 192),
+            (abi::NV_ENC_CAPS_HEIGHT_MIN, 128),
+            (abi::NV_ENC_CAPS_WIDTH_MAX, 8192),
+            (abi::NV_ENC_CAPS_HEIGHT_MAX, 8192),
+        ]);
+        caps.codec = Codec::Av1;
+        assert_eq!(
+            (caps.min_width(), caps.min_height()),
+            (192, 128),
+            "as reported"
+        );
+        for (w, h) in [
+            (130, 66),
+            (131, 67),
+            (144, 128),
+            (192, 80),
+            (192, 128),
+            (8192, 66),
+        ] {
+            assert!(caps.supports_size(w, h), "{w}x{h}");
+        }
+        for (w, h) in [
+            (129, 66),
+            (130, 65),
+            (129, 65),
+            (128, 128),
+            (192, 64),
+            (8194, 66),
+        ] {
+            assert!(!caps.supports_size(w, h), "{w}x{h}");
+        }
+        // The same minimum for H.264 would be exclusive and far higher.
+        caps.codec = Codec::Hevc;
+        assert!(!caps.supports_size(192, 128));
+        assert!(caps.supports_size(193, 129));
+    }
+
+    /// AV1's flat-GOP B-frame cap: the capability's 31 counts hierarchical
+    /// GOPs, the driver refuses more than 7 without one.
+    #[test]
+    fn av1_b_frames_stop_at_7_with_a_flat_gop() {
+        let mut caps = caps_with(&[(abi::NV_ENC_CAPS_NUM_MAX_BFRAMES, 31)]);
+        caps.codec = Codec::Av1;
+        assert_eq!((caps.max_b_frames(), caps.max_b_frames_flat_gop()), (31, 7));
+        let mut caps = caps_with(&[(abi::NV_ENC_CAPS_NUM_MAX_BFRAMES, 4)]);
+        caps.codec = Codec::Av1;
+        assert_eq!(caps.max_b_frames_flat_gop(), 4, "a lower capability wins");
+        caps.codec = Codec::Hevc;
+        let caps = CodecCapabilities {
+            values: caps_with(&[(abi::NV_ENC_CAPS_NUM_MAX_BFRAMES, 5)]).values,
+            ..caps
+        };
+        assert_eq!(caps.max_b_frames_flat_gop(), 5, "HEVC is not capped");
     }
 
     /// An unanswered capability reads as "not supported" and as size 0, so

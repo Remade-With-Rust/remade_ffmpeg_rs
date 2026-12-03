@@ -5,6 +5,8 @@
 //!     clip.nv12 1280 720 out/clip --qp 23 --gop 30 --bf 0
 //! cargo run --release -p rusty_nvenc --example nvenc_gate -- \
 //!     clip.p010 1280 720 out/clip --codec hevc --p010 --qp 23
+//! cargo run --release -p rusty_nvenc --example nvenc_gate -- \
+//!     clip.nv12 1280 720 out/clip --codec av1 --qp 100
 //! ```
 //!
 //! It encodes a raw NV12 file (or, with `--p010`, a raw little-endian P010
@@ -12,14 +14,16 @@
 //!
 //! - **frame accounting**: one packet per frame, every frame index exactly
 //!   once, timestamps carried through, the keyframe flag set exactly on the
-//!   packets that hold an IDR slice, and (without B-frames) an IDR exactly
-//!   every `gop` frames;
-//! - **our decoder accepts the stream**: `rusty_h264` or `rusty_h265`
-//!   decodes every picture, at the input's bit depth;
+//!   packets that hold an IDR slice (AV1: a shown key frame), and (without
+//!   B-frames) an IDR exactly every `gop` frames; for AV1 also exactly one
+//!   shown frame per packet (a temporal unit);
+//! - **our decoder accepts the stream**: `rusty_h264`, `rusty_h265` or
+//!   `rusty_av1d` decodes every picture, at the stream's bit depth;
 //! - **quality**: PSNR of the decoded pictures against the source, per plane,
 //!   against a floor.
 //!
-//! It writes `<prefix>.h264` or `<prefix>.hevc` (the stream) and
+//! It writes `<prefix>.h264`, `<prefix>.hevc` or `<prefix>.obu` (the stream;
+//! AV1 as low-overhead OBUs, one temporal unit per packet) and
 //! `<prefix>.dec.yuv` (what our decoder made of it, planar 4:2:0: bytes for
 //! 8-bit, little-endian 16-bit samples for 10-bit, FFmpeg's `yuv420p` and
 //! `yuv420p10le`), so that a script can hand the same stream to FFmpeg and
@@ -33,15 +37,17 @@
 //! ```sh
 //! nvenc_gate decode <in.h264> <out.yuv>             # rusty_h264, planar 4:2:0 out
 //! nvenc_gate decode-hevc <in.hevc> <out.yuv>        # rusty_h265, planar 4:2:0 out
+//! nvenc_gate decode-av1 <in.obu> <out.yuv>          # rusty_av1d, planar 4:2:0 out
 //! nvenc_gate psnr <src.nv12> <width> <height> <decoded.yuv>
 //! nvenc_gate psnr10 <src.p010> <width> <height> <decoded.yuv>
+//! nvenc_gate psnr8to10 <src.nv12> <width> <height> <decoded10.yuv>
 //! ```
 
 use std::process::ExitCode;
 
 use rusty_nvenc::{
-    Codec, Config, Encoder, EntropyCoding, Error, Frame, Packet, PictureType, PixelFormat, Preset,
-    Profile, RateControl, Sample, Tuning,
+    Av1Color, Config, Encoder, EntropyCoding, Error, Frame, Packet, PictureType, PixelFormat,
+    Preset, Profile, RateControl, Sample, Tuning,
 };
 
 // Project convention: every binary that carries an encoder runs under
@@ -53,6 +59,8 @@ struct Args {
     input: String,
     /// HEVC rather than H.264.
     hevc: bool,
+    /// AV1 rather than H.264.
+    av1: bool,
     /// The input file is P010 (16-bit little-endian samples), not NV12.
     p010: bool,
     width: u32,
@@ -74,8 +82,10 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nvenc_gate <in.nv12|in.p010> <width> <height> <out-prefix> [--codec h264|hevc] \
+        "usage: nvenc_gate <in.nv12|in.p010> <width> <height> <out-prefix> [--codec h264|hevc|av1] \
          [--p010] [--qp N] [--preset p1..p7] \
+         [--timing-info on|off] [--highbitdepth on|off] \
+         [--color unspecified|P,T,M,FULL] \
          [--tune hq|ll|ull] [--gop N] [--bf N] [--profile baseline|main|high|main10|auto] \
          [--aud on|off] \
          [--entropy cabac|cavlc] [--t8x8 on|off] [--pic-timing on|off] \
@@ -99,9 +109,12 @@ fn parse_args() -> Args {
     // else is written over, so they are read first.
     let rest: Vec<String> = it.collect();
     let hevc = rest.windows(2).any(|w| w[0] == "--codec" && w[1] == "hevc");
+    let av1 = rest.windows(2).any(|w| w[0] == "--codec" && w[1] == "av1");
     let p010 = rest.iter().any(|a| a == "--p010");
     let mut config = if hevc {
         Config::hevc(width, height)
+    } else if av1 {
+        Config::av1(width, height)
     } else {
         Config::h264(width, height)
     };
@@ -112,6 +125,7 @@ fn parse_args() -> Args {
     let mut args = Args {
         input,
         hevc,
+        av1,
         p010,
         width,
         height,
@@ -150,20 +164,21 @@ fn parse_args() -> Args {
                 };
             }
             "--codec" => {
-                if !matches!(value.as_str(), "h264" | "hevc") {
+                if !matches!(value.as_str(), "h264" | "hevc" | "av1") {
                     usage()
                 }
             }
             "--gop" => args.config.gop_length = Some(number()),
             "--bf" => args.config.b_frames = Some(number()),
             "--profile" => {
-                args.config.profile = match (value.as_str(), args.hevc) {
-                    ("baseline", false) => Profile::H264Baseline,
-                    ("main", false) => Profile::H264Main,
-                    ("high", false) => Profile::H264High,
-                    ("main", true) => Profile::HevcMain,
-                    ("main10", true) => Profile::HevcMain10,
-                    ("auto", _) => Profile::Auto,
+                args.config.profile = match (value.as_str(), args.hevc, args.av1) {
+                    ("main", _, true) => Profile::Av1Main,
+                    ("baseline", false, false) => Profile::H264Baseline,
+                    ("main", false, false) => Profile::H264Main,
+                    ("high", false, false) => Profile::H264High,
+                    ("main", true, _) => Profile::HevcMain,
+                    ("main10", true, _) => Profile::HevcMain10,
+                    ("auto", _, _) => Profile::Auto,
                     _ => usage(),
                 };
             }
@@ -186,6 +201,20 @@ fn parse_args() -> Args {
             "--slices" if args.hevc => args.config.hevc.slices = Some(number()),
             "--slices" => args.config.h264.slices = Some(number()),
             "--fps" => args.config.frame_rate = (number(), 1),
+            "--timing-info" => args.config.av1.timing_info = Some(value == "on"),
+            "--highbitdepth" => args.config.av1.high_bit_depth = Some(value == "on"),
+            "--color" => {
+                args.config.av1.color = Some(if value == "unspecified" {
+                    Av1Color::UNSPECIFIED
+                } else {
+                    let v: Vec<u32> = value
+                        .split(',')
+                        .map(|t| t.parse().unwrap_or_else(|_| usage()))
+                        .collect();
+                    let [p, t, m, r] = v[..] else { usage() };
+                    Av1Color::new(p, t, m, r != 0)
+                });
+            }
             "--output-delay" => args.config.output_delay = Some(number()),
             "--frames" => args.frames = Some(number() as usize),
             "--min-psnr" => args.min_psnr = value.parse().unwrap_or_else(|_| usage()),
@@ -218,6 +247,7 @@ fn set_fault(config: &mut Config, spec: &str) {
         "pic-pitch" => Fault::PicParamsPitch(n),
         "register-iyuv" => Fault::RegisterAsIyuv,
         "hevc-depth" => Fault::HevcBitDepthMinus8(n),
+        "av1-input-depth" => Fault::Av1InputBitDepthMinus8(n),
         _ => usage(),
     });
 }
@@ -324,6 +354,207 @@ fn nal_payloads(data: &[u8], wanted: u8, hevc: bool) -> Vec<&[u8]> {
         }
     }
     out
+}
+
+/// AV1 OBU types that matter here (AV1 specification, 6.2.2).
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
+
+/// One OBU of a low-overhead AV1 stream.
+struct Obu<'a> {
+    kind: u8,
+    /// The whole OBU: header, size field and payload.
+    bytes: &'a [u8],
+    payload: &'a [u8],
+}
+
+/// The OBUs of a low-overhead AV1 buffer, in order. Every OBU must carry a
+/// size field (NVENC's and FFmpeg's framing); anything else is an error.
+fn obus(data: &[u8]) -> Result<Vec<Obu<'_>>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let start = i;
+        let header = data[i];
+        i += 1;
+        if header & 0x80 != 0 {
+            return Err(format!("OBU at byte {start}: forbidden bit set"));
+        }
+        let kind = (header >> 3) & 0x0f;
+        if header & 0x04 != 0 {
+            i += 1; // the extension byte
+        }
+        if header & 0x02 == 0 {
+            return Err(format!("OBU at byte {start}: no size field"));
+        }
+        let (mut size, mut shift) = (0usize, 0u32);
+        loop {
+            let Some(&b) = data.get(i) else {
+                return Err(format!("OBU at byte {start}: size field cut short"));
+            };
+            i += 1;
+            size |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+            if shift > 56 {
+                return Err(format!("OBU at byte {start}: size field too long"));
+            }
+        }
+        let Some(end) = i.checked_add(size).filter(|&e| e <= data.len()) else {
+            return Err(format!("OBU at byte {start}: runs past the end"));
+        };
+        out.push(Obu {
+            kind,
+            bytes: &data[start..end],
+            payload: &data[i..end],
+        });
+        i = end;
+    }
+    Ok(out)
+}
+
+/// What one AV1 packet holds.
+struct Av1Unit {
+    kinds: Vec<u8>,
+    /// Frames shown by this temporal unit (a frame with `show_frame`, or a
+    /// `show_existing_frame` header). A temporal unit shows exactly one.
+    shown: usize,
+    /// Frame headers (in frame and frame-header OBUs).
+    frames: usize,
+    /// A shown key frame.
+    key: bool,
+    starts_with_td: bool,
+}
+
+/// The frame headers of one AV1 packet. The first bits of an uncompressed
+/// header are `show_existing_frame`, then `frame_type` (0 is a key frame)
+/// and `show_frame`; that holds whenever the sequence header does not use
+/// `reduced_still_picture_header`, which NVENC never sets.
+fn av1_unit(data: &[u8]) -> Result<Av1Unit, String> {
+    let units = obus(data)?;
+    let mut unit = Av1Unit {
+        kinds: units.iter().map(|o| o.kind).collect(),
+        shown: 0,
+        frames: 0,
+        key: false,
+        starts_with_td: units
+            .first()
+            .is_some_and(|o| o.kind == OBU_TEMPORAL_DELIMITER),
+    };
+    for o in units
+        .iter()
+        .filter(|o| matches!(o.kind, OBU_FRAME | OBU_FRAME_HEADER))
+    {
+        let Some(&b) = o.payload.first() else {
+            return Err("empty frame header".to_owned());
+        };
+        unit.frames += 1;
+        if b & 0x80 != 0 {
+            unit.shown += 1; // show_existing_frame
+        } else if b & 0x10 != 0 {
+            unit.shown += 1;
+            unit.key |= (b >> 5) & 0x03 == 0;
+        }
+    }
+    Ok(unit)
+}
+
+/// The sequence header OBUs of an AV1 buffer, whole.
+fn sequence_headers(data: &[u8]) -> Vec<&[u8]> {
+    obus(data)
+        .map(|v| {
+            v.into_iter()
+                .filter(|o| o.kind == OBU_SEQUENCE_HEADER)
+                .map(|o| o.bytes)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A raw low-overhead AV1 stream cut into temporal units, each starting at
+/// a temporal delimiter. A stream without delimiters is one unit.
+fn temporal_units(data: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let units = obus(data)?;
+    let mut cuts: Vec<usize> = units
+        .iter()
+        .filter(|o| o.kind == OBU_TEMPORAL_DELIMITER)
+        .map(|o| o.bytes.as_ptr() as usize - data.as_ptr() as usize)
+        .collect();
+    if cuts.first() != Some(&0) {
+        cuts.insert(0, 0);
+    }
+    cuts.push(data.len());
+    Ok(cuts
+        .windows(2)
+        .map(|w| &data[w[0]..w[1]])
+        .filter(|u| !u.is_empty())
+        .collect())
+}
+
+/// Decodes AV1 temporal units with `rusty_av1d` (strict, one thread, no
+/// frame delay): the pictures as planar 4:2:0 (bytes for 8-bit,
+/// little-endian 16-bit samples above), their number, and the bit depth of
+/// the first. Any decoder error is a failure.
+fn decode_av1(units: &[&[u8]]) -> Result<(Vec<u8>, usize, u8), String> {
+    use rusty_av1d::{PlanarImageComponent as C, Rav1dError};
+    let mut settings = rusty_av1d::Settings::new();
+    settings.set_n_threads(1);
+    settings.set_max_frame_delay(1);
+    settings.set_strict_std_compliance(true);
+    let mut decoder =
+        rusty_av1d::Decoder::with_settings(&settings).map_err(|e| format!("open: {e:?}"))?;
+    let (mut yuv, mut frames, mut depth) = (Vec::new(), 0usize, 0u8);
+    let mut take = |decoder: &mut rusty_av1d::Decoder| -> Result<bool, String> {
+        let picture = match decoder.get_picture() {
+            Ok(p) => p,
+            Err(Rav1dError::TryAgain) => return Ok(false),
+            Err(e) => return Err(format!("picture {frames}: {e:?}")),
+        };
+        let bits = picture.bits_per_component().map_or(0, |b| b.0);
+        if frames == 0 {
+            depth = bits;
+        } else if bits != depth {
+            return Err(format!(
+                "picture {frames} has bit depth {bits} after {depth}"
+            ));
+        }
+        let bytes = if bits > 8 { 2 } else { 1 };
+        let (w, h) = (picture.width() as usize, picture.height() as usize);
+        for (c, cw, ch) in [
+            (C::Y, w, h),
+            (C::U, w.div_ceil(2), h.div_ceil(2)),
+            (C::V, w.div_ceil(2), h.div_ceil(2)),
+        ] {
+            let stride = picture.stride(c) as usize;
+            let plane = picture.plane(c);
+            for row in 0..ch {
+                yuv.extend_from_slice(&plane[row * stride..row * stride + cw * bytes]);
+            }
+        }
+        frames += 1;
+        Ok(true)
+    };
+    for (k, unit) in units.iter().enumerate() {
+        let mut sent = decoder.send_data(unit.to_vec().into_boxed_slice(), None, None, None);
+        let mut rounds = 0;
+        loop {
+            while take(&mut decoder)? {}
+            match sent {
+                Ok(()) => break,
+                Err(Rav1dError::TryAgain) if rounds < 64 => {
+                    rounds += 1;
+                    sent = decoder.send_pending_data();
+                }
+                Err(e) => return Err(format!("temporal unit {k}: {e:?}")),
+            }
+        }
+    }
+    while take(&mut decoder)? {}
+    Ok((yuv, frames, depth))
 }
 
 /// PSNR in dB of two equally long planes of `bits`-bit samples; infinite for
@@ -448,16 +679,22 @@ fn samples(data: &[u8], ten_bit: bool, p010: bool) -> Vec<u16> {
 }
 
 /// Mean and worst-frame PSNR of planar 4:2:0 pictures against an NV12 (or,
-/// with `ten_bit`, P010) source, per plane, over the frames both hold.
+/// with `source_ten_bit`, P010) source, per plane, over the frames both
+/// hold. The pictures are 10-bit with `ten_bit`; an 8-bit source is then
+/// scaled up to 10 bits (an AV1 high-bit-depth stream from NV12 input).
 fn psnr_report(
     source: &[u8],
     decoded: &[u8],
     w: usize,
     h: usize,
+    source_ten_bit: bool,
     ten_bit: bool,
 ) -> ([f64; 3], [f64; 3], usize, usize) {
     let bits = if ten_bit { 10 } else { 8 };
-    let source = samples(source, ten_bit, true);
+    let mut source = samples(source, source_ten_bit, true);
+    if ten_bit && !source_ten_bit {
+        source.iter_mut().for_each(|s| *s <<= 2);
+    }
     let decoded = samples(decoded, ten_bit, false);
     let frame_samples = w * h * 3 / 2;
     let n = (source.len() / frame_samples).min(decoded.len() / frame_samples);
@@ -568,12 +805,37 @@ fn helper_mode(mode: &str, rest: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        ("psnr" | "psnr10", [source, w, h, decoded]) => {
+        ("decode-av1", [input, output]) => {
+            let stream = read(input);
+            let decoded = temporal_units(&stream).and_then(|units| decode_av1(&units));
+            match decoded {
+                Ok((yuv, frames, depth)) => {
+                    if let Err(e) = std::fs::write(output, &yuv) {
+                        eprintln!("cannot write {output}: {e}");
+                        return ExitCode::from(2);
+                    }
+                    println!("decoded={frames}");
+                    println!("bit_depth={depth}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("rusty_av1d_error={e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ("psnr" | "psnr10" | "psnr8to10", [source, w, h, decoded]) => {
             let (Ok(w), Ok(h)) = (w.parse::<usize>(), h.parse::<usize>()) else {
                 usage()
             };
-            let (mean, worst, worst_frame, n) =
-                psnr_report(&read(source), &read(decoded), w, h, mode == "psnr10");
+            let (mean, worst, worst_frame, n) = psnr_report(
+                &read(source),
+                &read(decoded),
+                w,
+                h,
+                mode == "psnr10",
+                mode != "psnr",
+            );
             println!("frames={n}");
             println!("psnr_y={:.4}", mean[0]);
             println!("psnr_u={:.4}", mean[1]);
@@ -588,10 +850,12 @@ fn helper_mode(mode: &str, rest: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(mode) = raw
-        .first()
-        .filter(|m| matches!(m.as_str(), "decode" | "decode-hevc" | "psnr" | "psnr10"))
-    {
+    if let Some(mode) = raw.first().filter(|m| {
+        matches!(
+            m.as_str(),
+            "decode" | "decode-hevc" | "decode-av1" | "psnr" | "psnr10" | "psnr8to10"
+        )
+    }) {
         return helper_mode(mode, &raw[1..]);
     }
     let args = parse_args();
@@ -636,7 +900,13 @@ fn main() -> ExitCode {
     let (gop, b_frames) = (encoder.gop_length(), encoder.b_frames());
     println!(
         "encoder: {} {w}x{h} {:?}, gop {gop}, {b_frames} B-frames, surface pitch {}, {} frames sent, {} packets",
-        if args.hevc { "HEVC" } else { "H.264" },
+        if args.hevc {
+            "HEVC"
+        } else if args.av1 {
+            "AV1"
+        } else {
+            "H.264"
+        },
         encoder.pixel_format(),
         encoder.input_pitch(),
         encoder.frames_sent(),
@@ -669,10 +939,15 @@ fn main() -> ExitCode {
     gates.check(seen.iter().all(|&c| c == 1), || {
         "some frame index is missing or repeated in the output".to_owned()
     });
+    // AV1 packets stay in input order even with B-frames: the future frame
+    // travels hidden inside an earlier temporal unit.
+    let in_order = b_frames == 0 || args.av1;
     // Decode timestamps: the frames' timestamps in input order, shifted
-    // back by the B-frame count; so rising, and never after presentation.
+    // back by the B-frame count (H.264, HEVC; AV1 not at all, as FFmpeg's
+    // `av1_nvenc`); so rising, and never after presentation.
+    let shift = if args.av1 { 0 } else { i64::from(b_frames) };
     for (k, p) in packets.iter().enumerate() {
-        let expected = 1000 + 40 * (k as i64 - i64::from(b_frames));
+        let expected = 1000 + 40 * (k as i64 - shift);
         gates.check(
             p.dts == expected && u64::try_from(p.dts).is_ok_and(|dts| dts <= p.pts),
             || {
@@ -683,21 +958,45 @@ fn main() -> ExitCode {
             },
         );
     }
-    if b_frames == 0 {
+    if in_order {
         gates.check(
             packets
                 .windows(2)
                 .all(|p| p[0].frame_index + 1 == p[1].frame_index),
-            || "without B-frames the packets must come out in input order".to_owned(),
+            || "without B-frames, and for AV1, the packets must come out in input order".to_owned(),
         );
     }
     let mut last_keyframe: Option<u32> = None;
     let mut idr_packets = 0usize;
     let mut types = [0usize; 4];
+    let mut td_packets = 0usize;
     for p in &packets {
-        let nals = nal_types(&p.data, hevc);
-        let has_idr = nals.iter().any(|t| kinds.idr.contains(t));
-        let slices = nals.iter().filter(|&&t| kinds.is_slice(t)).count();
+        let (nals, has_idr, slices, has_sets) = if args.av1 {
+            match av1_unit(&p.data) {
+                Ok(u) => {
+                    gates.check(u.shown == 1, || {
+                        format!(
+                            "frame {}: packet shows {} frames, a temporal unit shows one (OBU types {:?})",
+                            p.frame_index, u.shown, u.kinds
+                        )
+                    });
+                    td_packets += usize::from(u.starts_with_td);
+                    let seq = u.kinds.contains(&OBU_SEQUENCE_HEADER);
+                    (u.kinds, u.key, u.frames, seq)
+                }
+                Err(e) => {
+                    gates.check(false, || format!("frame {}: bad OBUs: {e}", p.frame_index));
+                    (Vec::new(), false, 0, false)
+                }
+            }
+        } else {
+            let nals = nal_types(&p.data, hevc);
+            let has_idr = nals.iter().any(|t| kinds.idr.contains(t));
+            let slices = nals.iter().filter(|&&t| kinds.is_slice(t)).count();
+            let vps = kinds.vps.is_none_or(|v| nals.contains(&v));
+            let sets = vps && nals.contains(&kinds.sps) && nals.contains(&kinds.pps);
+            (nals, has_idr, slices, sets)
+        };
         idr_packets += usize::from(has_idr);
         match p.picture_type {
             PictureType::Idr => types[0] += 1,
@@ -719,23 +1018,19 @@ fn main() -> ExitCode {
             )
         });
         if has_idr {
-            let vps = kinds.vps.is_none_or(|v| nals.contains(&v));
-            gates.check(
-                vps && nals.contains(&kinds.sps) && nals.contains(&kinds.pps),
-                || {
-                    format!(
-                        "frame {}: IDR without its parameter sets ({nals:?})",
-                        p.frame_index
-                    )
-                },
-            );
+            gates.check(has_sets, || {
+                format!(
+                    "frame {}: IDR without its parameter sets ({nals:?})",
+                    p.frame_index
+                )
+            });
         }
         // The keyframe distance is an upper bound, not a schedule: with
         // lookahead (presets P6 and P7) the driver adds keyframes of its own
         // at scene changes, and FFmpeg's stream has the same ones. Without
-        // B-frames the packets are in frame order, so the gap can be
-        // measured here.
-        if b_frames == 0 && gop != u32::MAX {
+        // B-frames (and always for AV1) the packets are in frame order, so
+        // the gap can be measured here.
+        if in_order && gop != u32::MAX {
             if p.keyframe {
                 last_keyframe = Some(p.frame_index);
             }
@@ -758,81 +1053,134 @@ fn main() -> ExitCode {
         .iter()
         .flat_map(|p| p.data.iter().copied())
         .collect();
-    let stream_path = format!("{}.{}", args.prefix, if hevc { "hevc" } else { "h264" });
+    let ext = if hevc {
+        "hevc"
+    } else if args.av1 {
+        "obu"
+    } else {
+        "h264"
+    };
+    let stream_path = format!("{}.{ext}", args.prefix);
     if let Err(e) = std::fs::write(&stream_path, &stream) {
         eprintln!("cannot write {stream_path}: {e}");
         return ExitCode::from(2);
     }
 
     // The parameter sets the encoder reports are the ones in the stream.
-    let (sps, pps) = (
-        nal_payloads(&stream, kinds.sps, hevc),
-        nal_payloads(&stream, kinds.pps, hevc),
-    );
-    let vps = kinds.vps.map(|v| nal_payloads(&stream, v, hevc));
-    match encoder.parameter_sets() {
-        Ok(sets) => {
-            let (set_sps, set_pps) = (
-                nal_payloads(&sets, kinds.sps, hevc),
-                nal_payloads(&sets, kinds.pps, hevc),
-            );
-            let set_vps = kinds.vps.map(|v| nal_payloads(&sets, v, hevc));
-            let vps_ok = match (&vps, &set_vps) {
-                (Some(a), Some(b)) => b.len() == 1 && a.first() == b.first(),
-                _ => true,
-            };
-            gates.check(
-                vps_ok
-                    && set_sps.len() == 1
-                    && set_pps.len() == 1
-                    && sps.first() == set_sps.first()
-                    && pps.first() == set_pps.first(),
-                || "parameter_sets() differs from the parameter sets in the stream".to_owned(),
-            );
+    let (profile_idc, cabac) = if args.av1 {
+        // Every sequence header in the stream is the same, and it is what
+        // `parameter_sets()` returns.
+        let headers = sequence_headers(&stream);
+        gates.check(
+            !headers.is_empty() && headers.iter().all(|h| *h == headers[0]),
+            || format!("{} sequence headers, not all the same", headers.len()),
+        );
+        match encoder.parameter_sets() {
+            Ok(sets) => gates.check(headers.first().is_some_and(|h| **h == sets[..]), || {
+                "parameter_sets() differs from the sequence header in the stream".to_owned()
+            }),
+            Err(e) => gates.check(false, || format!("parameter_sets() failed: {e}")),
         }
-        Err(e) => gates.check(false, || format!("parameter_sets() failed: {e}")),
-    }
-    // profile_idc: H.264, the byte after the NAL header; HEVC, the low five
-    // bits of the first profile_tier_level byte, after the two-byte header
-    // and the VPS id / sub-layer byte.
-    let profile_idc = sps.first().map_or(0, |s| {
-        if hevc {
-            s.get(3).map_or(0, |b| b & 0x1f)
-        } else {
-            s.get(1).copied().unwrap_or(0)
-        }
-    });
-    // pps_id and sps_id are both 0 here (one bit each as ue(v)), so the
-    // entropy_coding_mode_flag is the third bit of the PPS payload.
-    let cabac = hevc
-        || pps
+        // seq_profile: the first three bits of the sequence header payload.
+        let profile = headers
             .first()
-            .and_then(|p| p.get(1))
-            .is_some_and(|b| b & 0xC0 == 0xC0 && b & 0x20 != 0);
+            .and_then(|h| obus(h).ok())
+            .and_then(|o| o.first().and_then(|o| o.payload.first().copied()))
+            .map_or(0, |b| b >> 5);
+        (profile, false)
+    } else {
+        let (sps, pps) = (
+            nal_payloads(&stream, kinds.sps, hevc),
+            nal_payloads(&stream, kinds.pps, hevc),
+        );
+        let vps = kinds.vps.map(|v| nal_payloads(&stream, v, hevc));
+        match encoder.parameter_sets() {
+            Ok(sets) => {
+                let (set_sps, set_pps) = (
+                    nal_payloads(&sets, kinds.sps, hevc),
+                    nal_payloads(&sets, kinds.pps, hevc),
+                );
+                let set_vps = kinds.vps.map(|v| nal_payloads(&sets, v, hevc));
+                let vps_ok = match (&vps, &set_vps) {
+                    (Some(a), Some(b)) => b.len() == 1 && a.first() == b.first(),
+                    _ => true,
+                };
+                gates.check(
+                    vps_ok
+                        && set_sps.len() == 1
+                        && set_pps.len() == 1
+                        && sps.first() == set_sps.first()
+                        && pps.first() == set_pps.first(),
+                    || "parameter_sets() differs from the parameter sets in the stream".to_owned(),
+                );
+            }
+            Err(e) => gates.check(false, || format!("parameter_sets() failed: {e}")),
+        }
+        // profile_idc: H.264, the byte after the NAL header; HEVC, the low
+        // five bits of the first profile_tier_level byte, after the two-byte
+        // header and the VPS id / sub-layer byte.
+        let profile_idc = sps.first().map_or(0, |s| {
+            if hevc {
+                s.get(3).map_or(0, |b| b & 0x1f)
+            } else {
+                s.get(1).copied().unwrap_or(0)
+            }
+        });
+        // pps_id and sps_id are both 0 here (one bit each as ue(v)), so the
+        // entropy_coding_mode_flag is the third bit of the PPS payload.
+        let cabac = hevc
+            || pps
+                .first()
+                .and_then(|p| p.get(1))
+                .is_some_and(|b| b & 0xC0 == 0xC0 && b & 0x20 != 0);
+        (profile_idc, cabac)
+    };
     println!(
-        "stream: {} bytes, profile_idc {profile_idc}, {}, {} IDR / {} I / {} P / {} B",
+        "stream: {} bytes, profile_idc {profile_idc}, {}, {} IDR / {} I / {} P / {} B{}",
         stream.len(),
-        if cabac { "CABAC" } else { "CAVLC" },
+        if args.av1 {
+            "OBU"
+        } else if cabac {
+            "CABAC"
+        } else {
+            "CAVLC"
+        },
         types[0],
         types[1],
         types[2],
-        types[3]
+        types[3],
+        if args.av1 {
+            format!(
+                ", {td_packets} of {} packets start with a temporal delimiter",
+                packets.len()
+            )
+        } else {
+            String::new()
+        }
     );
 
     // ---- Gate 1: our decoder accepts the stream ------------------------
-    let ten_bit = args.p010;
-    let (yuv, decoded_frames) = if hevc {
-        match decode_hevc(&stream) {
+    let source_ten_bit = args.p010;
+    let ten_bit = args.config.stream_bit_depth() == 10;
+    let decoded_bytes = if ten_bit { 2 } else { 1 } * frame_samples;
+    let (yuv, decoded_frames) = if hevc || args.av1 {
+        let (name, decoded) = if hevc {
+            ("rusty_h265", decode_hevc(&stream))
+        } else {
+            let units: Vec<&[u8]> = packets.iter().map(|p| &p.data[..]).collect();
+            ("rusty_av1d", decode_av1(&units))
+        };
+        match decoded {
             Ok((yuv, frames, depth)) => {
                 let want = if ten_bit { 10 } else { 8 };
                 gates.check(depth == want, || {
-                    format!("rusty_h265 decoded {depth}-bit pictures, expected {want}-bit")
+                    format!("{name} decoded {depth}-bit pictures, expected {want}-bit")
                 });
                 (yuv, frames)
             }
             Err(e) => {
-                println!("GATE FAIL: rusty_h265 refused the stream: {e}");
-                println!("rusty_h265_error={e}");
+                println!("GATE FAIL: {name} refused the stream: {e}");
+                println!("{name}_error={e}");
                 println!("gates=FAIL");
                 return ExitCode::from(1);
             }
@@ -862,11 +1210,11 @@ fn main() -> ExitCode {
     gates.check(decoded_frames == n, || {
         format!("our decoder decoded {decoded_frames} pictures from {n} frames")
     });
-    gates.check(yuv.len() == n * frame_bytes, || {
+    gates.check(yuv.len() == n * decoded_bytes, || {
         format!(
             "our decoder's pictures hold {} bytes, {n} frames of {w}x{h} hold {}",
             yuv.len(),
-            n * frame_bytes
+            n * decoded_bytes
         )
     });
     let dec_path = format!("{}.dec.yuv", args.prefix);
@@ -876,7 +1224,7 @@ fn main() -> ExitCode {
     }
 
     // ---- Gate 3: PSNR against the source -------------------------------
-    let (mean, worst, worst_frame, _) = psnr_report(&source, &yuv, w, h, ten_bit);
+    let (mean, worst, worst_frame, _) = psnr_report(&source, &yuv, w, h, source_ten_bit, ten_bit);
     println!(
         "psnr: mean Y {:.3} U {:.3} V {:.3} dB; worst frame Y {:.3} (frame {worst_frame}) U {:.3} V {:.3}; floor {:.1}",
         mean[0], mean[1], mean[2], worst[0], worst[1], worst[2], args.min_psnr
@@ -895,7 +1243,7 @@ fn main() -> ExitCode {
         )
     });
 
-    println!("codec={}", if hevc { Codec::Hevc } else { Codec::H264 });
+    println!("codec={}", args.config.codec);
     println!("bit_depth={}", if ten_bit { 10 } else { 8 });
     println!("stream_path={stream_path}");
     println!("frames={n}");

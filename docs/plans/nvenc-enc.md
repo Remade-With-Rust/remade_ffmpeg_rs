@@ -1,12 +1,12 @@
 # NVENC encoder in pure Rust (`rusty_nvenc`)
 
 Status: B0 to B5 built, 2026-12-02 (`crates/rusty_nvenc`: ABI, driver loader, CUDA device
-memory, capability queries, H.264 at constant QP; Linux), and the HEVC half of B7 (HEVC Main
-and Main 10 at constant QP). The rest of B6 and B7 (AV1) and B8 onward are not started.
-Section 10 lists what B0 to B2 found that differs from this plan as first written, section
-11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part of
-B6 that is built (decode timestamps), section 14 what HEVC found; the census is
-`nvenc-abi-census.md`.
+memory, capability queries, H.264 at constant QP; Linux), and B7 (HEVC Main and Main 10, and
+AV1 8- and 10-bit, at constant QP; AV1 2026-12-03). The rest of B6, and B8 onward, are not
+started. Section 10 lists what B0 to B2 found that differs from this plan as first written,
+section 11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part
+of B6 that is built (decode timestamps), section 14 what HEVC found, section 15 what AV1 found;
+the census is `nvenc-abi-census.md`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -925,3 +925,368 @@ P1 run, 4.1 s, is 440 fps). No hunt was made, by instruction.
 - **B8**: 10-bit is already in for HEVC; it is AV1 and rate control that remain.
 - **B9**: the `rff` wrapper maps `-pix_fmt p010le` to `PixelFormat::P010` and `-profile:v
   main10` to `Profile::HevcMain10` (an 8-bit Main 10 stream for NV12 input, as FFmpeg).
+
+## 15. B7 AV1 (2026-12-03)
+
+AV1 Main, 8-bit from NV12 and 10-bit from P010, at constant QP, on the same machine as
+sections 11 to 14 (RTX 4060 Laptop, driver 616.64, WSL 2, FFmpeg 8.0.1). With it B7 is done.
+
+### 15.1 What had to be built
+
+B1 had written `NV_ENC_CONFIG_AV1`, `NV_ENC_PIC_PARAMS_AV1`, the film grain struct, the codec
+and profile GUIDs and every bitfield, and `abi::layout` proves each field's offset and size and
+each bitfield's position against both dumps of the header. Checked again before starting: every
+field of the two Rust structs has its `f!`/`b!` line, sizes 1552 and 1552. No ABI was added.
+What was added:
+
+- `Config::av1(w, h)`: preset P4, high-quality tuning, AV1 Main, constant quantizer index
+  `Config::DEFAULT_AV1_QP` (100) for every picture type, the preset's GOP and B-frames.
+  AV1's QP is the quantizer index, 0 to 255 (FFmpeg's `-qp` range for `av1_nvenc` too);
+  `Config::max_qp()` says which range applies. 100 was chosen by measuring: at H.264's QP 23
+  PSNR, the matching index was about 102 (`small` 322x242), 113 (`life` 640x360) and 80
+  (`cell` 854x480).
+- `Av1Options` (`#[non_exhaustive]`, every field an `Option` that leaves the preset's choice):
+  `timing_info` (`-timing-info`), `high_bit_depth` (`-highbitdepth`: a 10-bit stream from
+  NV12), and `color: Option<Av1Color>` (primaries, transfer, matrix, full range, the H.273
+  numbers). HEVC's picture timing SEI, slices and access unit delimiters have no AV1 meaning.
+  Tiles (`-tile-columns`/`-tile-rows`, the nearest thing to slices) were built and then
+  withdrawn: with more than one tile the stream is not FFmpeg's (15.2a).
+  `Config::stream_bit_depth()` gives 8 or 10.
+- `Config::apply_av1`: IDR period = GOP, `repeatSeqHdr = 1`, `disableSeqHdr = 0`,
+  `outputAnnexBFormat = 0`, `chromaFormatIDC = 1`, `inputPixelBitDepthMinus8` from the input
+  and `pixelBitDepthMinus8` from the stream depth (API 12.1 has both for AV1, unlike HEVC),
+  then the options. `Profile::Auto` becomes `Profile::Av1Main` (FFmpeg sets it the same way).
+- Each picture's `NV_ENC_PIC_PARAMS_AV1` repeats the configuration's tile columns and rows
+  (read after `nvEncInitializeEncoder`, which may write into the configuration), as FFmpeg's
+  `nvenc_codec_specific_pic_params` does; 0 and 0 with the preset, and the driver ignores them
+  without `tileConfigUpdate` (15.2a).
+- `Encoder::with_session` checks that the GPU lists the codec at all: AV1 is RTX 40 series and
+  later, and an older GPU gets `UnsupportedConfig` ("this GPU does not encode AV1 (NVENC AV1
+  needs an RTX 40 series GPU or later)") before any capability query. The check is a pure
+  function; it could not be run against an older GPU, which this machine does not have.
+- `CodecCapabilities::max_b_frames_flat_gop()` caps AV1 at 7 (11.7 item 1) and the encoder uses
+  it; `supports_size` has the measured AV1 minimum (15.4).
+- `Packet`: for AV1 the data is one temporal unit of low-overhead OBUs, and `keyframe` is set on
+  shown key frames (the driver reports them as `NV_ENC_PIC_TYPE_IDR`). `parameter_sets()`
+  returns the sequence header OBU.
+
+`PixelFormat::P010`, the generic `Frame<S>`, the surfaces, the upload, the output delay, the
+decode timestamps and the teardown order are the HEVC half's, unchanged. H.264 and HEVC paths and
+defaults are unchanged.
+
+### 15.2 The byte-identity recipe for AV1
+
+The first AV1 stream was byte-identical to `ffmpeg -c:v av1_nvenc` with no setting beyond the
+HEVC recipe minus its HEVC-only parts:
+
+`-c:v av1_nvenc -preset pN -tune hq -rc constqp -qp Q -i_qfactor 1 -i_qoffset 0 -b_qfactor 1
+-b_qoffset 0 -b:v 0 -g G -bf B -f obu` (and `-g 0` for intra-only), against `Config::av1` with
+the same preset, QP, GOP and B-frames and no option set.
+
+What FFmpeg's `nvenc_setup_av1_config` (FFmpeg 8.0.1) writes, and why each needs nothing on our
+side:
+
+| FFmpeg sets | Value for `nv12`/`p010le` input | The driver's P4 preset (dumped) | Effect |
+|---|---|---|---|
+| `colorPrimaries`, `transferCharacteristics`, `matrixCoefficients`, `colorRange` | 2, 2, 2, 0 (unspecified, limited) | 2, 2, 2, 0 | none |
+| `level`, `tier` | 24 (auto), 0 | 24, 0 | none |
+| `numTileColumns`, `numTileRows` | preset's (`-1` default) | 0, 0 | none |
+| `maxNumRefFramesInDPB` | 0 (`dpb_size` default) | 0 | none |
+| `numFwdRefs`, `numBwdRefs` | 0 (`refs` default) | 0, 0 | none |
+| `useBFramesAsRef` | preset's (`-1` default) | 2 (middle) | none |
+| `enableTimingInfo` | 0 | 0 | none |
+| `repeatSeqHdr`, `disableSeqHdr` | 1, 0 | **0**, 0 | **set by us**: headers only |
+| `outputAnnexBFormat`, `chromaFormatIDC` | 0, 1 | 0, 1 | none |
+| `inputPixelBitDepthMinus8`, `pixelBitDepthMinus8` | 0/0 or 2/2 (`outputBitDepth` in API 13) | 0, 0 | set by us from the input |
+
+The one field that differs from the preset is `repeatSeqHdr`. A missing-element probe with it
+off (`tools/nvenc/obucmp.py`): every frame, frame header and tile group OBU identical, and the
+second key frame's temporal unit lacking its sequence header. As for HEVC's picture timing SEI,
+headers only. The gate example also fails that stream ("IDR without its parameter sets").
+
+Framing: the driver's output, one packet per picture, is a temporal unit with a temporal
+delimiter first and the sequence header before every key frame. FFmpeg's `-f obu` muxer runs
+`av1_metadata=td=insert`, which inserts a delimiter only where one is missing; since every packet
+has one, FFmpeg's `.obu` file is the packets concatenated, and ours concatenated is the same file
+byte for byte. `-f data` cannot be used for the comparison (FFmpeg refuses a video stream there).
+
+With B-frames the driver encodes the future P picture as a hidden frame (`show_frame = 0`) in the
+temporal unit of the frame shown with it, and shows it later with a `show_existing_frame` frame
+header: still one packet per input frame and exactly one shown frame per packet, which the gate
+example now checks. So AV1 packets come out **in input order** even with B-frames (the first
+hardware run of the B-frame test failed on exactly that: it asserted H.264's reordering). The
+first build also shifted AV1's decode timestamps back by the B-frame count, as section 13 does
+for H.264 and HEVC. FFmpeg does not: `nvenc_set_timestamp` gives `dts = pts` for a codec without
+`AV_CODEC_PROP_REORDER`, and AV1's descriptor has none. Checked with `-f framecrc` (2 B-frames,
+8 frames): dts 0 to 7, equal to pts, and the `show_existing_frame` packets 5 bytes each. So for
+AV1 `Packet::dts` is `pts` (the encoder builds its `DecodeTimestamps` with a shift of 0), and the
+gate example and the hardware tests check exactly that, and input order.
+
+### 15.2a Open: more than one tile is not byte-identical
+
+With `numTileColumns`/`numTileRows` set (FFmpeg `-tile-columns C -tile-rows R`), the two streams
+differ whenever there is more than one tile, and match at 1x1 and at the preset's automatic 0x0.
+854x480, QP 100, P4, 2 B-frames, 75 frames, `obucmp.py`:
+
+| Tiles | Ours, bytes | FFmpeg, bytes |
+|---|---:|---:|
+| 1x1, 0x0 | identical | identical |
+| 2x1 (and 4x1, which the driver makes the same stream) | 512,035 | 511,848 |
+| 1x2 | 514,001 | 513,813 |
+| 2x2 (8-bit) | 515,852 | 515,665 |
+| 2x2 (10-bit) | 450,126 | 449,978 |
+| 2x2, 832x448 (64-aligned crop) | 470,690 | 470,501 |
+
+At the OBU level: the sequence headers are identical, every frame header is identical (so the
+tile layout signalled is the same), the temporal delimiters are identical, and the first
+difference is byte 3 of the first key frame's tile group OBU (248,427 bytes against 248,426);
+ours is 187 to 189 bytes larger over the 75 frames in every case. Both sides are deterministic
+(three runs each, identical).
+
+Refuted, one probe each: (1) the per-picture tile fields: forcing ours to 0x0, 1x1, 2x1, 4x1,
+2x2 or 8x8 changes no byte, so the driver ignores them without `tileConfigUpdate`; (2) the
+driver writing its own tile counts back into the configuration on initialisation: it leaves 2x1
+as 2x1 (we now read them after initialisation anyway, as FFmpeg does); (3) the input buffer:
+FFmpeg fed CUDA frames (`-init_hw_device cuda -vf hwupload`, a registered CUDA surface like
+ours) gives the same bytes as FFmpeg fed system memory; (4) frame padding: a 64-aligned 832x448
+crop differs the same way; (5) the client API version: our structs sent as API 13.0 (FFmpeg
+8.0.1's) give our 12.1 bytes. FFmpeg's `nvenc_setup_av1_config` and `nvenc_setup_encoder` set
+nothing else tile-specific. Not yet tried: a field-by-field dump of FFmpeg's final
+`NV_ENC_CONFIG` and `NV_ENC_INITIALIZE_PARAMS` (an `LD_PRELOAD` shim on
+`nvEncInitializeEncoder`) against ours, which is the next step.
+
+So `Av1Options` has no tile fields in this release; the streams it can make are all
+byte-identical to FFmpeg's. The two tile cells were in the first matrix run (both differ, as
+above) and were replaced.
+
+### 15.3 Gates
+
+**Byte identity** (a `cell.sh` per cell on the dev machine: our gate example, then FFmpeg with
+the recipe of 15.2, `cmp` of the two `.obu` streams, and FFmpeg's libaom decode of our stream
+against `rusty_av1d`'s). **53 of 53 cells byte-identical to `ffmpeg -c:v av1_nvenc -f obu`**,
+with every gate of 5.2 passing in each, run on the final code (1aa80500):
+
+- presets P1, P4, P6 and P7, each with 0, 1, 2 and 3 B-frames, each 8-bit (NV12) and 10-bit
+  (P010) (32 cells), the lookahead presets P6 and P7 always included with B-frames;
+- clips 322x242, 640x360, 854x480 and 1920x1080 rotating; QP (quantizer index) 60, 90, 120,
+  160 and 200 (the noise clip `plasma` at 120 or more, see below); GOP 17, 30, 45, 60 and 250;
+  output delay default (2), 0, 5 and late collection, rotating;
+- extra cells, each 8- and 10-bit: intra-only (FFmpeg `-g 0`), 5 B-frames, 7 B-frames (the
+  flat-GOP limit) at P7, a stride 40 samples wider than the frame, the smallest size the driver
+  takes (130x66, P6), GOP 250 at 1080p with P7 and late collection, timing information on both
+  sides (`-timing-info 1`), and the two speed cells (1080p P1 without B-frames, P4 with 2 and
+  delay 5); a 10-bit stream from NV12 on both sides (`-highbitdepth 1`, 2 cells); QP 255.
+
+The first run of this matrix (on 96c95cb4) had 49 of 52: the two 2x2-tile cells (15.2a, tiles
+withdrawn and replaced) and the cell below.
+
+**The output buffer at QP 60 on noise (`bufprobe`).** `plasma` 1920x1080 at QP 60, P7, 3
+B-frames, 45 frames: the driver reports `NV_ENC_ERR_NOT_ENOUGH_BUFFER` from
+`nvEncLockBitstream` to both encoders. Ours returns it as `Error::Driver` and the gate example,
+which writes its stream only after a clean finish, writes nothing. FFmpeg logs "Failed locking
+bitstream buffer: not enough buffer (14)" and "Error encoding a frame: Buffer too small", exits
+with status 190, and leaves a 1,859,097-byte file. That file is one complete temporal unit (a
+temporal delimiter, the sequence header and one frame OBU, the first key frame; no OBU cut
+short); libaom decodes it to 1 frame of the 45 without an error. So neither encoder produces
+the stream: FFmpeg's file is the packet it had written before the failure, not a truncated or
+partial encode of the clip. With our `Encoder`, packets collected before the error stay with
+the caller (which picture failed on our side was not recorded); the gate example drops them on
+an error. This cell is kept
+outside the count, and the matrix holds the noise clip at QP 120 or more.
+
+**Decoder oracle.** Every cell: `rusty_av1d` 1.3.0 (pure-Rust build, strict, one thread)
+decoded every picture, at 10 bits for every P010 and `-highbitdepth` stream and 8 bits
+otherwise, and FFmpeg's libaom decode (`-c:v libaom-av1`, `yuv420p` or `yuv420p10le`) is
+byte-identical to it. libaom rather than FFmpeg's default libdav1d, because `rusty_av1d` is a
+dav1d port. PSNR against the source at the stream's bit depth: 20.7 to 49.8 dB luma (the low end
+is `plasma`, a noise clip, at QP 200); floor 28 dB up to QP 90, 24 dB up to 120, 18 dB above.
+`cell` has flat chroma and scores the capped 100 dB there.
+
+**Frame accounting and timestamps** (gate example, every cell): one packet per frame, in input
+order, each frame index once, pts carried through, exactly one shown frame per packet, the
+keyframe flag set exactly on packets with a shown key frame, each key frame with its sequence
+header, every packet starting with a temporal delimiter, `parameter_sets()` equal to the
+stream's sequence header, `dts == pts`, and a key frame within every GOP.
+
+| Preset | B | Bits | Clip | QP | GOP | Extra | Bytes vs `av1_nvenc` | Size | PSNR Y/U/V, dB |
+|---|---|---|---|---|---|---|---|---:|---|
+| P1 | 0 | 8 | small 322x242 | 60 | 30 | - | identical | 25,329 | 45.826 / 47.108 / 46.870 |
+| P1 | 0 | 10 | cell 854x480 | 90 | 60 | --late | identical | 478,794 | 38.460 / 100.000 / 100.000 |
+| P1 | 1 | 8 | life 640x360 | 90 | 250 | --output-delay0 | identical | 2,018,356 | 42.773 / 37.725 / 37.310 |
+| P1 | 1 | 10 | plasma 1920x1080 | 120 | 45 | - | identical | 44,341,871 | 32.503 / 31.936 / 31.932 |
+| P1 | 2 | 8 | cell 854x480 | 120 | 60 | --output-delay5 | identical | 458,636 | 36.522 / 100.000 / 100.000 |
+| P1 | 2 | 10 | small 322x242 | 160 | 17 | --output-delay0 | identical | 9,616 | 39.284 / 37.785 / 36.449 |
+| P1 | 3 | 8 | plasma 1920x1080 | 160 | 45 | --late | identical | 44,735,729 | 26.595 / 25.951 / 25.961 |
+| P1 | 3 | 10 | life 640x360 | 200 | 30 | --output-delay5 | identical | 90,618 | 27.832 / 31.109 / 29.005 |
+| P4 | 0 | 8 | small 322x242 | 200 | 17 | - | identical | 8,315 | 35.292 / 32.229 / 31.148 |
+| P4 | 0 | 10 | cell 854x480 | 60 | 250 | --late | identical | 320,199 | 43.334 / 100.000 / 100.000 |
+| P4 | 1 | 8 | life 640x360 | 60 | 30 | --output-delay0 | identical | 2,567,102 | 46.998 / 41.105 / 40.861 |
+| P4 | 1 | 10 | plasma 1920x1080 | 120 | 60 | - | identical | 44,646,907 | 32.723 / 31.901 / 31.899 |
+| P4 | 2 | 8 | cell 854x480 | 90 | 250 | --output-delay5 | identical | 278,160 | 41.314 / 100.000 / 100.000 |
+| P4 | 2 | 10 | small 322x242 | 120 | 45 | --output-delay0 | identical | 8,552 | 45.242 / 43.323 / 42.159 |
+| P4 | 3 | 8 | plasma 1920x1080 | 120 | 60 | --late | identical | 64,253,000 | 32.828 / 32.021 / 32.049 |
+| P4 | 3 | 10 | life 640x360 | 160 | 17 | --output-delay5 | identical | 370,107 | 32.026 / 33.450 / 30.975 |
+| P6 | 0 | 8 | small 322x242 | 160 | 45 | - | identical | 8,341 | 41.765 / 37.080 / 36.815 |
+| P6 | 0 | 10 | cell 854x480 | 200 | 30 | --late | identical | 242,660 | 25.325 / 100.000 / 100.000 |
+| P6 | 1 | 8 | life 640x360 | 200 | 17 | --output-delay0 | identical | 410,515 | 27.118 / 28.451 / 25.874 |
+| P6 | 1 | 10 | plasma 1920x1080 | 120 | 250 | - | identical | 44,542,113 | 32.736 / 31.923 / 31.924 |
+| P6 | 2 | 8 | cell 854x480 | 60 | 30 | --output-delay5 | identical | 923,509 | 44.319 / 100.000 / 100.000 |
+| P6 | 2 | 10 | small 322x242 | 90 | 60 | --output-delay0 | identical | 10,705 | 47.578 / 46.338 / 45.601 |
+| P6 | 3 | 8 | plasma 1920x1080 | 120 | 250 | --late | identical | 64,282,969 | 32.831 / 32.027 / 32.056 |
+| P6 | 3 | 10 | life 640x360 | 120 | 45 | --output-delay5 | identical | 992,666 | 37.564 / 36.782 / 34.957 |
+| P7 | 0 | 8 | small 322x242 | 120 | 60 | - | identical | 11,936 | 44.915 / 41.887 / 41.996 |
+| P7 | 0 | 10 | cell 854x480 | 160 | 17 | --late | identical | 624,862 | 30.367 / 100.000 / 100.000 |
+| P7 | 1 | 8 | life 640x360 | 160 | 45 | --output-delay0 | identical | 932,136 | 33.641 / 31.426 / 29.017 |
+| P7 | 1 | 10 | plasma 1920x1080 | 200 | 30 | - | identical | 8,837,011 | 20.677 / 24.754 / 24.465 |
+| P7 | 2 | 8 | cell 854x480 | 200 | 17 | --output-delay5 | identical | 590,161 | 25.350 / 100.000 / 100.000 |
+| P7 | 2 | 10 | small 322x242 | 60 | 250 | --output-delay0 | identical | 13,341 | 49.379 / 49.313 / 48.626 |
+| P7 | 3 | 8 | plasma 1920x1080 | 120 | 30 | --late | identical | 64,036,072 | 32.841 / 32.031 / 32.060 |
+| P7 | 3 | 10 | life 640x360 | 90 | 60 | --output-delay5 | identical | 1,524,653 | 41.341 / 39.403 / 38.282 |
+| P4 | 0 | 8 | small 322x242 | 90 | 1 | - | identical | 153,410 | 45.321 / 45.225 / 45.052 |
+| P4 | 5 | 8 | life 640x360 | 120 | 60 | - | identical | 1,628,462 | 39.735 / 34.915 / 33.953 |
+| P7 | 7 | 8 | cell 854x480 | 120 | 60 | - | identical | 452,044 | 37.028 / 100.000 / 100.000 |
+| P4 | 2 | 8 | life 640x360 | 100 | 30 | --stride-pad40 | identical | 1,966,260 | 42.325 / 36.878 / 36.524 |
+| P6 | 2 | 8 | tiny 130x66 | 100 | 30 | - | identical | 30,855 | 40.872 / 38.836 / 38.408 |
+| P7 | 3 | 8 | plasma 1920x1080 | 160 | 250 | --late | identical | 44,904,658 | 26.761 / 25.972 / 25.979 |
+| P4 | 0 | 8 | small 322x242 | 100 | 30 | --timing-infoon | identical | 18,397 | 45.611 / 43.788 / 43.757 |
+| P1 | 0 | 8 | ts2 1920x1080 | 100 | 60 | - | identical | 2,072,043 | 49.380 / 45.255 / 45.987 |
+| P4 | 2 | 8 | ts2 1920x1080 | 100 | 60 | --output-delay5 | identical | 2,012,521 | 49.809 / 45.935 / 47.112 |
+| P4 | 0 | 10 | small 322x242 | 90 | 1 | - | identical | 127,518 | 46.907 / 45.822 / 45.105 |
+| P4 | 5 | 10 | life 640x360 | 120 | 60 | - | identical | 980,495 | 37.476 / 36.785 / 34.981 |
+| P7 | 7 | 10 | cell 854x480 | 120 | 60 | - | identical | 383,047 | 36.028 / 100.000 / 100.000 |
+| P4 | 2 | 10 | life 640x360 | 100 | 30 | --stride-pad40 | identical | 1,348,033 | 40.170 / 38.459 / 37.244 |
+| P6 | 2 | 10 | tiny 130x66 | 100 | 30 | - | identical | 18,026 | 41.482 / 39.704 / 39.344 |
+| P7 | 3 | 10 | plasma 1920x1080 | 160 | 250 | --late | identical | 25,270,914 | 26.482 / 27.386 / 27.249 |
+| P4 | 0 | 10 | small 322x242 | 100 | 30 | --timing-infoon | identical | 15,146 | 46.532 / 44.544 / 43.867 |
+| P1 | 0 | 10 | ts2 1920x1080 | 100 | 60 | - | identical | 1,202,304 | 48.845 / 46.077 / 45.948 |
+| P4 | 2 | 10 | ts2 1920x1080 | 100 | 60 | --output-delay5 | identical | 1,126,878 | 49.092 / 46.516 / 46.165 |
+| P4 | 2 | 8 | life 640x360 | 100 | 60 | --highbitdepthon | identical | 1,940,047 | 42.533 / 36.948 / 36.591 |
+| P7 | 3 | 8 | small 322x242 | 100 | 30 | --highbitdepthon | identical | 12,605 | 45.735 / 45.193 / 44.711 |
+| P4 | 2 | 8 | small 322x242 | 255 | 30 | - | identical | 3,665 | 25.563 / 25.571 / 22.090 |
+
+### 15.4 Capabilities: the AV1 minimum size, resolved
+
+11.7 left it open: the driver reports 192x128 and FFmpeg encoded smaller. Through FFmpeg, 2
+frames of `testsrc2` each, NV12 and P010 alike:
+
+| Width at height 128 | 128, 129: refused | 130 to 144, 192: encoded |
+|---|---|---|
+| **Height at width 192** | **64, 65: refused** | **66 to 80, 128: encoded** |
+
+The refusals are the HEVC/H.264 message, "Frame dimensions are less than the minimum supported
+value". Corners: 130x66 and 131x67 encoded; 129x66, 130x65, 129x65 refused; 8192x66 and 130x8192
+encoded, 8194 refused. At 130x66 every configuration tried encodes and decodes in libaom: P7 with
+3 B-frames, P1 low latency, P4 ultra low latency, 2x2 tiles (FFmpeg only), `-highbitdepth` with 7 B-frames,
+P010 at P6 with 2 B-frames.
+
+So the driver's real AV1 minimum is 130x66: 129x65 exclusive, the same shape as HEVC's 129x33
+and H.264's 145x49 (14.4), while the reported value (192x128) is neither. `supports_size` now
+takes, for AV1, the smaller of the reported minimum and 130x66, inclusive; `min_width()` and
+`min_height()` still return the reported values. Unit test
+`av1_size_limits_use_the_measured_minimum_under_the_reported_one`, hardware test
+`av1_configurations_refused_are_typed_errors` (130x66 encodes, 128x66 and 130x64 are
+`UnsupportedConfig`, 8- and 10-bit), and two byte-identity cells at 130x66.
+
+The other two AV1 capability notes of 11.7:
+
+1. **B-frames: 7 with a flat GOP.** Through FFmpeg and through our encoder, 7 encodes and 8 is
+   refused ("For non-Hierarchical-GOP, number of B-frames must be <= 7"); this crate does not
+   configure hierarchical GOPs, so `max_b_frames_flat_gop()` is the limit it applies
+   (`UnsupportedConfig` before the driver is asked).
+2. **`SUPPORT_BFRAME_REF_MODE` = 7.** Through our encoder with `useBFramesAsRef` forced (a
+   temporary probe, not in the API): modes 0 (disabled), 1 (each), 2 (middle, the preset's), 4
+   encoded three different valid streams (every gate, `rusty_av1d` decode); modes 3 and 7 gave
+   exactly mode 0's bytes. Mode 0 equals FFmpeg's `-b_ref_mode disabled`, mode 2 its `middle`;
+   FFmpeg refuses `each` for AV1 on this GPU ("No capable devices found", its equality test of
+   11.7), so mode 1 has no FFmpeg stream to compare with. Not exposed: the B-frame reference mode
+   is not in the API for any codec yet.
+
+### 15.5 Negative controls
+
+| Mistake | Result |
+|---|---|
+| An HEVC profile on an AV1 config, HEVC or H.264 options on AV1, AV1 options on HEVC | `InvalidConfig`, before any driver call |
+| Sizes under 130x66, 8 B-frames | `UnsupportedConfig` (15.4) |
+| Initialise-params version 0, config version without bit 31, picture-params revision bit flipped, AV1 8- and 10-bit | `NV_ENC_ERR_INVALID_VERSION` from the named call |
+| P010 surfaces with `inputPixelBitDepthMinus8` 0 | `nvEncRegisterResource`: `NV_ENC_ERR_INVALID_PARAM` |
+| NV12 surfaces with `inputPixelBitDepthMinus8` 2 | `nvEncInitializeEncoder`: `NV_ENC_ERR_INVALID_PARAM`, "10 bit to 8 bit internal bit depth conversion is not supported." |
+| `inputPixelBitDepthMinus8` 1 or 4 (P010), 7 (NV12) | `nvEncInitializeEncoder`: `NV_ENC_ERR_INVALID_PARAM`, "Invalid input pixel bit depth." |
+| An 8-bit frame sent to a 10-bit AV1 encoder, and the reverse | `InvalidFrame`, nothing sent, no frame counted |
+
+`Fault::Av1InputBitDepthMinus8` is the new fault behind the input-depth rows.
+
+### 15.6 Hardware suite and teardown
+
+New hardware tests (8, plus 2 negative controls, 30 to 40 in all): AV1 encode/decode/accounting (input order,
+one shown frame and a temporal delimiter per packet, the sequence header on key frames only,
+the reported average QP equal to the quantizer index), 10-bit from P010 and from NV12 with
+`high_bit_depth` (10-bit decode and PSNR, wrong-sample-type refusals, a padded stride), B-frames
+(8-bit with 2 and 7, 10-bit with 1 and 3: hidden frames and `show_existing_frame` present,
+`dts == pts`), the lookahead presets P6/P7 with 0 to 3 B-frames collected eagerly at delay 0 and
+late, the output delay (1, 5, 32) against delay 0 field by field, the sequence header and forced
+key frames, the options reaching the stream (timing information and colour change the sequence
+header; colour changes nothing else; the preset's colour equals `Av1Color::UNSPECIFIED`), the
+refused configurations, and AV1 in the capabilities test. The drop tests cover AV1: the
+held-frames test adds AV1 8-bit and 10-bit with 1 to 4 B-frames, the mid-stream drop test an AV1
+round in three, and the random-drop test picks one of five kinds (H.264, HEVC Main, HEVC Main
+10, AV1 8-bit, AV1 10-bit) per round and checks an AV1 10-bit reference stream with 3 B-frames
+after every 15 drops, besides the H.264 and HEVC ones.
+
+| Check | Result |
+|---|---|
+| Hardware suite, serial (`cargo test --release -p rusty_nvenc --features fault-injection -- --ignored --test-threads 1`), on 1aa80500 | 40 + 3 + 1 pass (was 30 + 3 + 1) |
+| Unit tests and doctests, without features and with `fault-injection,stage-timing` | 46 unit, 8 doctests, both builds |
+| Drop/teardown tests (held frames, mid-stream drops) in 100 fresh processes (`--skip random`) | 100 of 100 |
+| The random-drop test, 150 rounds each (30 H.264, 24 HEVC Main, 29 HEVC Main 10, 31 AV1 8-bit, 36 AV1 10-bit; 105 dropped with frames outstanding), 3 fresh processes | 3 of 3 (the seed is fixed, so the three repeat one sequence) |
+| `fmt --check`, `clippy -D warnings` with and without `fault-injection,stage-timing`, `rustdoc -D warnings` (Linux); Windows clippy of the stub | clean |
+| `tools/nvenc/gate.sh` with `CODEC=av1` (8-bit, 2 B-frames; `BITS=10`, P7, 3 B-frames) | every gate, byte-identical |
+| H.264 and HEVC regression (`gate.sh`, presets P1/P4/P6/P7 with 0, 2 and 3 B-frames, H.264, HEVC Main and Main 10, three clips) | 36 of 36 byte-identical to `h264_nvenc` / `hevc_nvenc`, every gate passing (PSNR floor 25 dB) |
+
+The other GPU user: a second session was running its own `rusty_nvenc` hardware tests on the
+same GPU during the suite and the drop loop (`/root/nvcopies`). Nothing failed from it (no
+`NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY`); the suite took 905 s instead of about 130.
+
+### 15.7 Speed sanity check (not a hunt)
+
+`aab.py` on the dev machine (adapted from 14.7's `hab.py`): whole process, `taskset -c 2`,
+ours and `ffmpeg -c:v av1_nvenc` in ABBA order for 8 rounds plus an FFmpeg-against-FFmpeg pair
+per round as the null arm, wall by `perf_counter`, CPU by `wait4`, output discarded in the timed
+runs, the bench binary (`nvabench`, a scratch example not in the repository: one packet collected
+per frame sent, default output delay) under rusty_alloc. Work parity: our frame, packet and byte
+counts were the same in every run, and the bytes equal FFmpeg's (checked in a warm-up run per
+cell). 1080p is the `testsrc2` clip of section 12, quantizer index 100, GOP 60. No other process
+was using the GPU when the run started or ended (the other session's tests had stopped; checked
+with `nvidia-smi` and `ps`), but single runs still swung widely, as the null arm shows.
+
+| Cell | Wall, ours / FFmpeg (ours faster) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
+|---|---|---|---|---|
+| P1, 8-bit, no B-frames, 1800 frames | 0.70 (8 of 8) | 0.61 (8 of 8) | 0.98 (0.79..2.33) | 289 / 205 |
+| P4, 8-bit, 2 B-frames, 1800 frames | 0.63 (8 of 8) | 0.56 (8 of 8) | 1.02 (0.52..1.13) | 303 / 191 |
+| P4, 10-bit from P010, 2 B-frames, 1200 frames | 0.76 (8 of 8) | 0.71 (8 of 8) | 0.99 (0.92..1.38) | 185 / 139 |
+
+Read it as "not slower than FFmpeg": 8 of 8 is z = 2.83, and the null arm's span (0.52 to 2.33)
+is wider than the differences. The direction matches H.264 (12.2) and HEVC (14.7). No hunt was
+made, by instruction.
+
+### 15.8 Traps met
+
+1. **Windows Python writes the files it patches in the code page unless told otherwise**, and
+   three of the repository's documents are CRLF in the index while the rest are LF. Patching
+   scripts read and write UTF-8 and keep each file's line endings.
+2. **A detached run started from `wsl.exe` died with it** until the launcher waited a moment
+   and checked the process was there before returning; the empty log looked like a run that had
+   not started yet.
+3. **A test that shadows the `clip` helper with a local named `clip`** cannot call the helper
+   again in the same function; `self::clip` reaches it.
+
+### 15.9 Changes to the plan from this
+
+- **B7** is done: H.264, HEVC and AV1 each pass section 5.2's gates, byte-identical to FFmpeg.
+- **11.7**'s three AV1 notes are closed by 15.4: the real minimum is 130x66, the flat-GOP
+  B-frame limit is 7 and is applied, and the B-frame reference mode 7 is a mask the driver
+  takes more of than FFmpeg does.
+- **B8**: 10-bit is in for HEVC and AV1; rate control remains. AV1's QP range is 0 to 255.
+- **B9**: the `rff` wrapper maps `-c:v av1_nvenc` to `Config::av1`, `-timing-info` and
+  `-highbitdepth` to `Av1Options` (`-tile-columns`/`-tile-rows` wait for 15.2a), and writes AV1 packets to
+  MP4/Matroska as they are (one temporal unit each, the sequence header in `av1C` from
+  `parameter_sets()`).
