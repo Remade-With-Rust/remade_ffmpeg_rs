@@ -115,7 +115,7 @@ rff-codec-jxl = { path = "crates/rff-codec-jxl", version = "0.9.8" }
 rff-codec-aac = { path = "crates/rff-codec-aac", version = "1.1.36" }
 rff-codec-vp9 = { path = "crates/rff-codec-vp9", version = "0.9.8" }
 rff-codec-av2 = { path = "crates/rff-codec-av2", version = "0.9.8" }
-rff-codec-mp3 = { path = "crates/rff-codec-mp3", version = "1.1.16" }
+rff-codec-mp3 = { path = "crates/rff-codec-mp3", version = "1.1.17" }
 # Standalone, publishable codec cores (the `rusty_h264` pattern: pure codec
 # crate + thin rff-codec-* adapter). Each carries its OWN version â€” they ship
 # to crates.io on their own cadence, decoupled from the workspace version and
@@ -124,7 +124,7 @@ rusty_vp9 = { path = "crates/rusty_vp9", version = "0.3.0" }
 rusty_h265 = { path = "crates/rusty_h265", version = "0.8.0" }
 rusty_h265-accel = { path = "crates/rusty_h265-accel", version = "0.7.3", default-features = false }
 rusty_flac = { path = "crates/rusty_flac", version = "0.2.2" }
-rusty_mp3 = { path = "crates/rusty_mp3", version = "1.2.2" }
+rusty_mp3 = { path = "crates/rusty_mp3", version = "1.2.3" }
 rusty_aac = { path = "crates/rusty_aac", version = "2.3.0" }
 # exr: our own rusty_exr, pure-Rust OpenEXR decode + encode (wrapped by
 # rff-codec-exr / rff-format-exr).
