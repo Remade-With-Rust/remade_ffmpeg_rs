@@ -249,6 +249,10 @@ pub struct TransformState {
     imdct_overlap: [[f32; GRANULE_LINES]; 2],
     /// Synthesis filterbank FIFO `V[]`, `[channel][1024]`.
     synth_fifo: [[f32; 1024]; 2],
+    /// IMDCT output for the synthesis stage, `[channel][line]`. Scratch, not
+    /// state: `hybrid_into` writes all 576 lines before synthesis reads them, so
+    /// it is reused rather than returned as a fresh zeroed array per granule.
+    time: [[f32; GRANULE_LINES]; 2],
 }
 
 impl Default for TransformState {
@@ -256,6 +260,7 @@ impl Default for TransformState {
         Self {
             imdct_overlap: [[0.0; GRANULE_LINES]; 2],
             synth_fifo: [[0.0; 1024]; 2],
+            time: [[0.0; GRANULE_LINES]; 2],
         }
     }
 }
@@ -277,32 +282,41 @@ impl TransformState {
         channels: usize,
         pcm: &mut Vec<f32>,
     ) {
-        let mut stage1 = |ch: usize, this: &mut Self| {
+        let Self {
+            imdct_overlap,
+            synth_fifo,
+            time,
+        } = self;
+        for ch in 0..channels {
             prof::time(&prof::ANTIALIAS, || {
                 antialias::reduce(&gi[ch], &mut spectrum.lines[ch]);
             });
             prof::time(&prof::IMDCT, || {
-                imdct::hybrid(&gi[ch], &spectrum.lines[ch], &mut this.imdct_overlap[ch])
-            })
-        };
-        let t0 = stage1(0, self);
+                imdct::hybrid_into(
+                    &gi[ch],
+                    &spectrum.lines[ch],
+                    &mut imdct_overlap[ch],
+                    &mut time[ch],
+                );
+            });
+        }
+        let [t0, t1] = &*time;
         if channels == 2 {
             // D12: both channels' synthesis in one pass, written interleaved
             // straight into the frame's PCM (no per-channel copy, no per-sample
             // push).
-            let t1 = stage1(1, self);
             let start = pcm.len();
             pcm.resize(start + 2 * GRANULE_LINES, 0.0);
             let Some(out) = pcm[start..].first_chunk_mut::<{ 2 * GRANULE_LINES }>() else {
                 return; // unreachable: just resized by exactly one stereo granule
             };
-            let [f0, f1] = &mut self.synth_fifo;
+            let [f0, f1] = synth_fifo;
             prof::time(&prof::SYNTH, || {
-                synthesis::polyphase_stereo([&t0, &t1], [f0, f1], out);
+                synthesis::polyphase_stereo([t0, t1], [f0, f1], out);
             });
         } else {
             let p = prof::time(&prof::SYNTH, || {
-                synthesis::polyphase(&t0, &mut self.synth_fifo[0])
+                synthesis::polyphase(t0, &mut synth_fifo[0])
             });
             pcm.extend_from_slice(&p);
         }
@@ -325,6 +339,9 @@ pub struct Mp3Decode {
     /// Every granule of the last frame decoded was silence standing in for
     /// main data that is not there (see [`Self::last_frame_concealed`]).
     last_concealed: bool,
+    /// The granule spectrum the entropy stage writes and the transform reads,
+    /// reused so a granule does not start by zeroing 4.6 KB (see `entropy`).
+    spectrum: GranuleSpectrum,
 }
 
 impl Mp3Decode {
@@ -367,10 +384,12 @@ impl Mp3Decode {
             reservoir,
             transform,
             last_concealed,
+            spectrum,
         } = self;
         *last_concealed = false;
         *last_concealed = entropy(
             reservoir,
+            spectrum,
             header,
             side_info_bytes,
             frame_main_data,
@@ -410,6 +429,7 @@ impl Mp3Decode {
         self.last_concealed = false;
         self.last_concealed = entropy(
             &mut self.reservoir,
+            &mut self.spectrum,
             header,
             side_info_bytes,
             frame_main_data,
@@ -447,6 +467,7 @@ impl Mp3Decode {
 /// `Ok(true)`: every granule was silence standing in for missing main data.
 fn entropy(
     reservoir: &mut reservoir::Reservoir,
+    spectrum: &mut GranuleSpectrum,
     header: &FrameHeader,
     side_info_bytes: &[u8],
     frame_main_data: &[u8],
@@ -495,8 +516,13 @@ fn entropy(
     // reuse.
     let mut scalefac: [[scalefactors::ScaleFactors; 2]; 2] = Default::default();
     for gr in 0..granules {
-        let mut spectrum = GranuleSpectrum::default();
+        // `spectrum` is reused across granules and frames, not rebuilt zeroed
+        // per granule: each coded channel's writer defines all 576 of its lines
+        // (`decode_dequant_long` writes the tail zeros, `requantize::apply`
+        // fills first), and `nonzero[ch]` is set alongside. Channel 1 of a mono
+        // stream is never read. Only a concealed granule must start from zero.
         if missing_bits > 0 {
+            *spectrum = GranuleSpectrum::default();
             // This granule starts in main data that is not there. Reading it
             // from wherever the buffer happens to start decodes garbage (loud:
             // it is Huffman data read out of phase), so it is SILENT instead,
@@ -513,7 +539,7 @@ fn entropy(
             } else {
                 missing_bits -= len;
             }
-            granule(&si.granules[gr], &mut spectrum);
+            granule(&si.granules[gr], spectrum);
             concealed += 1;
             continue;
         }
@@ -566,10 +592,10 @@ fn entropy(
 
         // 7. Joint-stereo (MS / intensity) across the two channels.
         prof::time(&prof::STEREO, || {
-            stereo::process(header, &si.granules[gr], &scalefac[gr][1], &mut spectrum);
+            stereo::process(header, &si.granules[gr], &scalefac[gr][1], spectrum);
         });
 
-        granule(&si.granules[gr], &mut spectrum);
+        granule(&si.granules[gr], spectrum);
     }
     Ok(concealed == granules)
 }

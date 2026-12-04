@@ -336,6 +336,21 @@ pub fn hybrid(
     lines: &[f32; GRANULE_LINES],
     overlap: &mut [f32; GRANULE_LINES],
 ) -> [f32; GRANULE_LINES] {
+    let mut out = [0f32; GRANULE_LINES];
+    hybrid_into(gi, lines, overlap, &mut out);
+    out
+}
+
+/// [`hybrid`] into a caller-owned buffer. Every one of the 576 outputs is
+/// written (each subband writes its 18), so `out` need not be zeroed: the
+/// decoder reuses one buffer per channel instead of zero-filling a fresh array
+/// every granule.
+pub(crate) fn hybrid_into(
+    gi: &GranuleSideInfo,
+    lines: &[f32; GRANULE_LINES],
+    overlap: &mut [f32; GRANULE_LINES],
+    out: &mut [f32; GRANULE_LINES],
+) {
     // Resolved once per granule, not per subband.
     let simd = super::isa::use_simd();
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
@@ -363,9 +378,9 @@ pub fn hybrid(
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        return unsafe { hybrid_avx(gi, lines, overlap) };
+        return unsafe { hybrid_avx(gi, lines, overlap, out) };
     }
-    hybrid_impl(gi, lines, overlap, simd)
+    hybrid_impl(gi, lines, overlap, out, simd);
 }
 
 /// [`hybrid_impl`] compiled with AVX enabled, so the kernel calls inside inline.
@@ -378,8 +393,9 @@ unsafe fn hybrid_avx(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
     overlap: &mut [f32; GRANULE_LINES],
-) -> [f32; GRANULE_LINES] {
-    hybrid_impl(gi, lines, overlap, true)
+    out: &mut [f32; GRANULE_LINES],
+) {
+    hybrid_impl(gi, lines, overlap, out, true);
 }
 
 /// The hybrid IMDCT body; `simd` selects the kernel twin (callers pass a value
@@ -392,10 +408,10 @@ fn hybrid_impl(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
     overlap: &mut [f32; GRANULE_LINES],
+    out: &mut [f32; GRANULE_LINES],
     simd: bool,
-) -> [f32; GRANULE_LINES] {
+) {
     let t = kernels();
-    let mut out = [0f32; GRANULE_LINES];
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
 
     for sb in 0..SUBBANDS {
@@ -503,7 +519,6 @@ fn hybrid_impl(
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -674,7 +689,10 @@ mod tests {
                             (r >> 8) as f32 / (1u32 << 24) as f32 - 0.5
                         };
                     }
-                    let a = hybrid_impl(&gi, &lines, &mut ov_a, simd);
+                    // NaN-filled: `hybrid_into` relies on writing every line, so
+                    // a line it skipped would surface here as a NaN mismatch.
+                    let mut a = [f32::NAN; GRANULE_LINES];
+                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert_eq!(

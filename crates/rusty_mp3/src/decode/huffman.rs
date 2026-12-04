@@ -70,6 +70,20 @@ pub struct HuffBook {
     /// Peek width for the LUT = `min(max_len, LUT_BITS_CAP)`.
     lut_bits: u8,
     lut: OnceLock<Vec<LutSlot>>,
+    /// Second level for the codewords longer than `lut_bits` (see [`LongLut`]).
+    long: OnceLock<LongLut>,
+}
+
+/// The second-level table for codewords longer than a book's `lut_bits`. Each
+/// first-level escape prefix that heads at least one long codeword owns a block
+/// of `2^width` slots (`width = max_len - lut_bits`), indexed by the bits after
+/// the prefix. Replaces a bit-at-a-time scan over the whole book, which cost
+/// ~17,000 instructions per long codeword (`decode_linear`, kept as the oracle).
+struct LongLut {
+    width: u32,
+    /// Per first-level prefix: 1 + its block number, or 0 for no long codeword.
+    block: Vec<u16>,
+    slots: Vec<LutSlot>,
 }
 
 impl HuffBook {
@@ -94,7 +108,49 @@ impl HuffBook {
             max_len: max,
             lut_bits,
             lut: OnceLock::new(),
+            long: OnceLock::new(),
         }
+    }
+
+    /// Build (once) the [`LongLut`]. Prefix-freeness means a long codeword's
+    /// slots are never claimed by another codeword, so each slot is either
+    /// exactly one codeword's `(symbol, length)` or empty (no codeword).
+    // Symbol indices are below 256 and block counts below 2^lut_bits.
+    #[allow(clippy::cast_possible_truncation)]
+    fn long_lut(&self) -> &LongLut {
+        self.long.get_or_init(|| {
+            let lb = u32::from(self.lut_bits);
+            let width = u32::from(self.max_len) - lb;
+            let mut block = vec![0u16; 1usize << lb];
+            let mut slots = Vec::new();
+            for (i, (&code, &len)) in self.codes.iter().zip(self.lens.iter()).enumerate() {
+                let len = u32::from(len);
+                if len <= lb {
+                    continue; // empty, or resolved by the first level
+                }
+                let rest = len - lb;
+                let code = u32::from(code);
+                let prefix = (code >> rest) as usize;
+                if block[prefix] == 0 {
+                    slots.resize(slots.len() + (1usize << width), LutSlot { sym: 0, len: 0 });
+                    block[prefix] = (slots.len() >> width) as u16;
+                }
+                let base = (usize::from(block[prefix]) - 1) << width;
+                let shift = width - rest;
+                let start = base + (((code & ((1 << rest) - 1)) as usize) << shift);
+                for slot in &mut slots[start..start + (1usize << shift)] {
+                    *slot = LutSlot {
+                        sym: i as u16,
+                        len: len as u8,
+                    };
+                }
+            }
+            LongLut {
+                width,
+                block,
+                slots,
+            }
+        })
     }
 
     /// Build (once) the peek table: every `lut_bits`-bit prefix maps to its
@@ -133,19 +189,40 @@ impl HuffBook {
             r.skip(u32::from(slot.len));
             return Some(slot.sym as usize);
         }
-        self.decode_linear(r)
+        self.decode_long(r)
     }
 
-    /// Bit-by-bit fallback: the reference decoder, used only when the peeked
-    /// prefix escapes the LUT (a codeword longer than `lut_bits`).
+    /// The escape path: a codeword longer than `lut_bits`, or none at all.
+    /// Same symbol and same bits consumed as [`decode_linear`](Self::decode_linear):
+    /// the codeword's length on a match, and `max_len` bits on no match (the
+    /// scan reads one bit per length before giving up). Pinned by
+    /// `long_lut_matches_linear_scan`.
+    #[cold]
+    #[inline(never)]
+    fn decode_long(&self, r: &mut BitReader) -> Option<usize> {
+        let t = self.long_lut();
+        let window = r.peek(u32::from(self.max_len));
+        let b = t.block[(window >> t.width) as usize];
+        if b != 0 {
+            let slot = t.slots
+                [((usize::from(b) - 1) << t.width) | (window & ((1 << t.width) - 1)) as usize];
+            if slot.len != 0 {
+                r.skip(u32::from(slot.len));
+                return Some(slot.sym as usize);
+            }
+        }
+        r.skip(u32::from(self.max_len));
+        None
+    }
+
+    /// Bit-by-bit decode over the whole book: the original escape path, kept as
+    /// the oracle [`decode_long`](Self::decode_long) is gated against.
+    #[cfg(test)]
     fn decode_linear(&self, r: &mut BitReader) -> Option<usize> {
         let mut code = 0u32;
         for len in 1..=self.max_len {
             code = (code << 1) | r.read(1);
-            // NOT zipped, deliberately: zipping `lens` with `codes` here removes a
-            // bounds check in this COLD fallback and costs `decode_index` -- the hot
-            // caller it is inlined into -- six instructions. The cold path is not
-            // worth paying for in the stage that is ~42% of decode.
+            // Kept verbatim as the oracle, so it stays an indexed scan.
             for i in 0..self.codes.len() {
                 if self.lens[i] == len && u32::from(self.codes[i]) == code {
                     return Some(i);
@@ -364,7 +441,8 @@ pub fn decode_dequant_long(
     sf: &ScaleFactors,
     out: &mut [f32; GRANULE_LINES],
 ) -> usize {
-    out.fill(0.0);
+    // No up-front fill: `decode_into` writes every line below the rzero count it
+    // returns (empty-book regions included), so only the tail is zeroed, after.
     let pow2q = super::requantize::pow2_quarter_table();
     let gain = i32::from(gi.global_gain) - 210;
     let mut scales = [0f64; 22];
@@ -386,7 +464,9 @@ pub fn decode_dequant_long(
         band: 0,
         band_end: off[1] as usize,
     };
-    decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink)
+    let nz = decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink);
+    sink.out[nz..].fill(0.0);
+    nz
 }
 
 /// Where decoded values go: coefficients ([`IntSink`]) or dequantized lines
@@ -395,6 +475,8 @@ trait LineSink {
     fn put(&mut self, i: usize, v: i32);
     /// Zero `i..i + 4` again (the dropped straddling quad).
     fn clear4(&mut self, i: usize);
+    /// Write zeros to `from..to` (a region coded with the empty book).
+    fn zero(&mut self, from: usize, to: usize);
 }
 
 struct IntSink<'a>(&'a mut [i32; GRANULE_LINES]);
@@ -406,6 +488,9 @@ impl LineSink for IntSink<'_> {
     }
     fn clear4(&mut self, i: usize) {
         self.0[i..i + 4].fill(0);
+    }
+    fn zero(&mut self, from: usize, to: usize) {
+        self.0[from..to].fill(0);
     }
 }
 
@@ -431,6 +516,9 @@ impl LineSink for DeqSink<'_> {
     }
     fn clear4(&mut self, i: usize) {
         self.out[i..i + 4].fill(0.0);
+    }
+    fn zero(&mut self, from: usize, to: usize) {
+        self.out[from..to].fill(0.0);
     }
 }
 
@@ -645,8 +733,11 @@ fn decode_pairs<S: LineSink>(
 ) {
     if fast.bits == 0 {
         // The empty book codes (0, 0) in zero bits: the reference loop walks the
-        // whole region without moving the cursor, and `out` is already zero.
+        // whole region without moving the cursor. The region is written as zeros
+        // like any other decoded line, so every line below the returned rzero
+        // count has been written and a sink need not start zeroed.
         if *i < end && r.pos < part2_3_end {
+            out.zero(*i, end);
             *i = end;
         }
         return;
@@ -851,6 +942,72 @@ mod tests {
             w.write(v, n);
         }
         w.finish()
+    }
+
+    /// The two-level escape path against the whole-book scan it replaced, on
+    /// every book: each codeword followed by random bits, random windows, and
+    /// all-ones windows (prefixes that head no codeword). Same symbol, same bits
+    /// consumed, including the `max_len` bits a no-match consumes.
+    #[test]
+    fn long_lut_matches_linear_scan() {
+        // The ISO books are complete codes, so no window misses them. This one is
+        // not: `0`, then two 14-bit codewords under the `1` prefix and a 15-bit one
+        // under another, leaving most `1...` windows (all-ones included) unmatched,
+        // in both a block that has codewords and prefixes that have none.
+        static GAP_C: [u16; 4] = [
+            0,
+            0b10_0000_0000_0000,
+            0b10_0000_0000_0001,
+            0b110_0000_0000_0000,
+        ];
+        static GAP_L: [u8; 4] = [1, 14, 14, 15];
+        static GAP: HuffBook = HuffBook::new(&GAP_C, &GAP_L);
+        let books = PAIR_TABLES.iter().map(|t| &t.book).chain([
+            &super::super::codebooks::QUAD_A.book,
+            &super::super::codebooks::QUAD_B.book,
+            &GAP,
+        ]);
+        let mut s = 0x6A09_E667u32;
+        let mut rng = move || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            s
+        };
+        let (mut long_hits, mut misses) = (0usize, 0usize);
+        for book in books {
+            if book.codes.is_empty() {
+                continue;
+            }
+            let mut windows: Vec<u32> = (0..4000).map(|_| rng()).collect();
+            windows.push(u32::MAX);
+            for (&code, &len) in book.codes.iter().zip(book.lens) {
+                if len > 0 {
+                    let len = u32::from(len);
+                    windows.push((u32::from(code) << (32 - len)) | (rng() >> len));
+                }
+            }
+            for w in windows {
+                let bytes = [w.to_be_bytes(), rng().to_be_bytes()].concat();
+                let (mut a, mut b) = (BitReader::new(&bytes), BitReader::new(&bytes));
+                // The whole decode (first level, then the escape path), as
+                // production runs it; `decode_long` alone only sees escapes.
+                let fast = book.decode_index(&mut a);
+                let slow = book.decode_linear(&mut b);
+                assert_eq!(fast, slow, "symbol for window {w:#010x}");
+                assert_eq!(
+                    a.bit_pos(),
+                    b.bit_pos(),
+                    "bits consumed for window {w:#010x}"
+                );
+                match fast {
+                    Some(i) if book.lens[i] > book.lut_bits => long_hits += 1,
+                    None => misses += 1,
+                    _ => {}
+                }
+            }
+        }
+        // The fixture must reach both outcomes the escape path exists for.
+        assert!(long_hits > 1000, "{long_hits} long codewords decoded");
+        assert!(misses > 0, "no invalid prefix exercised");
     }
 
     #[test]
