@@ -191,8 +191,19 @@ pub struct Options {
     pub max_nodes: usize,
     /// Maximum element nesting depth, counting `use` indirections (deeper is
     /// an error). Nesting through references (a mask in a mask) is held to
-    /// the same depth: what is deeper is dropped. The default fits a 1 MiB
-    /// stack in a release build; raise it only on a larger one.
+    /// the same depth: what is deeper is dropped. A document embedded as an
+    /// image counts on top of the depth at which it is drawn: an image at
+    /// depth 500 leaves its document 12 levels of a `max_depth` of 512.
+    ///
+    /// This bounds the stack. `rusty_xml` refuses deeper nesting while it
+    /// parses (iteratively, so the parse itself takes no stack per level);
+    /// building, converting, rendering, cloning and writing the tree then
+    /// recurse at most `max_depth` levels, and dropping it takes no stack per
+    /// level. [`Options::stack_size`] is the stack all of that needs on one
+    /// thread. Measured on x86-64 Windows with rustc 1.95, the deepest
+    /// documents took about 0.85 KiB per level in a release build (0.88 MiB
+    /// at the default 1024, which fits a 1 MiB stack) and 1.7 KiB per level
+    /// in a debug build (1.76 MiB at 1024).
     pub max_depth: u32,
     /// Largest embedded image decoded, in pixels.
     pub max_image_pixels: u64,
@@ -219,6 +230,37 @@ pub struct Options {
     /// drew so far stays in the pixmap). The tree keeps it for its renders;
     /// [`Tree::set_interrupt`] replaces it. `None` (the default): never.
     pub interrupt: Option<Interrupt>,
+}
+
+impl Options {
+    /// The stack a thread needs to parse, render, clone, write and drop any
+    /// document under these options: `128 KiB + max_depth x 1 KiB` in a
+    /// release build (1.125 MiB at the default depth), `128 KiB + max_depth x
+    /// 2 KiB` in a build with debug assertions (2.125 MiB). About 20% above
+    /// what the deepest documents measured (see [`Options::max_depth`]); the
+    /// crate's tests run a `max_depth` document of every shape on a thread
+    /// with exactly this stack. Spawn the worker with it:
+    ///
+    /// ```
+    /// let opt = rusty_svgtree::Options::default();
+    /// let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
+    /// let worker = std::thread::Builder::new().stack_size(opt.stack_size());
+    /// let tree = worker
+    ///     .spawn(move || rusty_svgtree::Tree::from_str(svg, &opt).map(|t| t.size()))
+    ///     .unwrap()
+    ///     .join()
+    ///     .unwrap();
+    /// assert!(tree.is_ok());
+    /// ```
+    ///
+    /// Where there are no threads (wasm), keep `max_depth` low enough that
+    /// this fits the stack there is (a wasm32 module's stack is 1 MiB by
+    /// default: `max_depth` 896 in a release build).
+    pub fn stack_size(&self) -> usize {
+        let per_level: usize = if cfg!(debug_assertions) { 2048 } else { 1024 };
+        let depth = usize::try_from(self.max_depth).unwrap_or(usize::MAX);
+        (128usize << 10).saturating_add(depth.saturating_mul(per_level))
+    }
 }
 
 impl Default for Options {
@@ -273,6 +315,9 @@ pub struct Tree {
     skipped: Skipped,
     /// The elements of the document, `use` expanded.
     node_count: usize,
+    /// The deepest conversion depth reached (what the renderer recurses
+    /// through, `use` and references included).
+    pub(crate) depth: u32,
     max_layer_bytes: u64,
     max_image_pixels: u64,
     max_filter_work: u64,
@@ -290,6 +335,7 @@ impl Tree {
     pub fn from_data(data: &[u8], opt: &Options) -> Result<Tree, Error> {
         let mut limits = image::Nested {
             depth: 0,
+            outer_depth: 0,
             nodes_left: opt.max_nodes,
             failed: false,
         };
@@ -316,14 +362,19 @@ impl Tree {
     }
 
     fn parse_xml(data: &[u8], opt: &Options, limits: &mut image::Nested) -> Result<Tree, Error> {
-        let xml = svgtree::parse_xml(data, opt)?;
+        // What the documents around this one left of the depth limit.
+        let max_depth = opt.max_depth.saturating_sub(limits.outer_depth);
+        if max_depth == 0 {
+            return Err(Error::ElementsLimitReached);
+        }
+        let xml = svgtree::parse_xml(data, opt, max_depth)?;
         // The document borrows its attribute values from the XML DOM, which
         // therefore lives until the conversion is done.
         let doc = svgtree::build(
             &xml,
             svgtree::Limits {
                 max_nodes: limits.nodes_left,
-                max_depth: opt.max_depth,
+                max_depth,
             },
         )?;
         let node_count = doc.len();
@@ -344,6 +395,7 @@ impl Tree {
         let resources = tree::Resources::collect(&converted.root);
         Ok(Tree {
             size: s,
+            depth: converted.depth,
             resources,
             interrupt: opt.interrupt.clone(),
             root: converted.root,

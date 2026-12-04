@@ -135,6 +135,22 @@ impl Node {
         }
     }
 
+    /// Whether dropping the node may drop groups (and so recurse).
+    fn holds_groups(&self) -> bool {
+        match self {
+            Node::Group(_) => true,
+            Node::Path(p) => [
+                p.fill.as_ref().map(|f| &f.paint),
+                p.stroke.as_ref().map(|s| &s.paint),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|p| matches!(p, Paint::Pattern(_))),
+            Node::Text(t) => t.flattened.is_some(),
+            Node::Image(_) => false,
+        }
+    }
+
     /// Whether the node is in the tree but has nothing to draw (text that
     /// was not laid out).
     pub(crate) fn is_inert(&self) -> bool {
@@ -310,10 +326,122 @@ pub struct Group {
     pub(crate) clip_path: Option<Arc<ClipPath>>,
     pub(crate) mask: Option<Arc<Mask>>,
     pub(crate) filters: Vec<Arc<Filter>>,
-    pub(crate) children: Vec<Node>,
+    pub(crate) children: Children,
     pub(crate) bounding_box: Option<Rect>,
     pub(crate) stroke_bounding_box: Option<Rect>,
     pub(crate) layer_bounding_box: NonZeroRect,
+}
+
+/// A group's children. Dropping them takes no stack per level of nesting:
+/// the nodes are taken apart on a heap stack, through the groups, text
+/// outlines and the clip paths, masks, patterns and `feImage` contents only
+/// they hold. (An embedded document is a `Tree`, whose root group's children
+/// drop the same way.) Derefs to the `Vec`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Children(pub(crate) Vec<Node>);
+
+impl std::ops::Deref for Children {
+    type Target = Vec<Node>;
+    fn deref(&self) -> &Vec<Node> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Children {
+    fn deref_mut(&mut self) -> &mut Vec<Node> {
+        &mut self.0
+    }
+}
+
+impl From<Vec<Node>> for Children {
+    fn from(v: Vec<Node>) -> Self {
+        Children(v)
+    }
+}
+
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Node;
+    type IntoIter = std::slice::Iter<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Children {
+    type Item = &'a mut Node;
+    type IntoIter = std::slice::IterMut<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        // Leaves only: nothing nested to take apart (the common case).
+        if self.0.iter().all(|n| !n.holds_groups()) {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.0);
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Group(mut g) => {
+                    stack.append(&mut g.children.0);
+                    take_refs(&mut g, &mut stack);
+                    // `g` drops here with nothing nested left in it.
+                }
+                Node::Path(mut p) => {
+                    for paint in [
+                        p.fill.take().map(|f| f.paint),
+                        p.stroke.take().map(|s| s.paint),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if let Paint::Pattern(pat) = paint {
+                            if let Some(mut pat) = Arc::into_inner(pat) {
+                                stack.append(&mut pat.root.children.0);
+                                take_refs(&mut pat.root, &mut stack);
+                            }
+                        }
+                    }
+                }
+                Node::Text(mut t) => {
+                    if let Some(mut f) = t.flattened.take() {
+                        stack.append(&mut f.children.0);
+                        take_refs(&mut f, &mut stack);
+                    }
+                }
+                Node::Image(_) => {}
+            }
+        }
+    }
+}
+
+/// Moves what only `g`'s clip path, mask and filters hold onto `stack`.
+fn take_refs(g: &mut Group, stack: &mut Vec<Node>) {
+    let mut clip = g.clip_path.take();
+    while let Some(c) = clip.and_then(Arc::into_inner) {
+        let mut c = c;
+        stack.append(&mut c.root.children.0);
+        take_refs(&mut c.root, stack);
+        clip = c.clip_path.take();
+    }
+    let mut mask = g.mask.take();
+    while let Some(m) = mask.and_then(Arc::into_inner) {
+        let mut m = m;
+        stack.append(&mut m.root.children.0);
+        take_refs(&mut m.root, stack);
+        mask = m.mask.take();
+    }
+    for f in std::mem::take(&mut g.filters) {
+        if let Some(mut f) = Arc::into_inner(f) {
+            for p in &mut f.primitives {
+                if let crate::filter::Kind::Image(i) = &mut p.kind {
+                    stack.append(&mut i.root.children.0);
+                }
+            }
+        }
+    }
 }
 
 impl Default for Group {
@@ -329,7 +457,7 @@ impl Default for Group {
             clip_path: None,
             mask: None,
             filters: Vec::new(),
-            children: Vec::new(),
+            children: Children::default(),
             bounding_box: None,
             stroke_bounding_box: None,
             layer_bounding_box: unit_rect(),

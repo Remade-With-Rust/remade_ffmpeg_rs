@@ -1003,7 +1003,8 @@ mod tests {
                             Node::Path(p)
                         }
                         other => other,
-                    }],
+                    }]
+                    .into(),
                     ..Group::default()
                 };
                 node = Node::Group(Box::new(g));
@@ -1013,7 +1014,7 @@ mod tests {
                     transform: Transform::identity(),
                     clip_path: None,
                     root: Group {
-                        children: vec![rect_path(1.5, 0.0, 30.0, 25.0, false, true)],
+                        children: vec![rect_path(1.5, 0.0, 30.0, 25.0, false, true)].into(),
                         ..Group::default()
                     },
                 })
@@ -1022,7 +1023,7 @@ mod tests {
                 transform: Transform::identity(),
                 clip_path: inner,
                 root: Group {
-                    children: vec![node],
+                    children: vec![node].into(),
                     ..Group::default()
                 },
             };
@@ -1160,7 +1161,7 @@ mod tests {
                     transform: Transform::identity(),
                     clip_path: None,
                     root: Group {
-                        children: vec![Node::Path(Box::new(p))],
+                        children: vec![Node::Path(Box::new(p))].into(),
                         ..Group::default()
                     },
                 })
@@ -1169,7 +1170,7 @@ mod tests {
                 transform: Transform::from_translate(f(next()), 0.0),
                 clip_path: inner,
                 root: Group {
-                    children: vec![Node::Path(Box::new(path))],
+                    children: vec![Node::Path(Box::new(path))].into(),
                     ..Group::default()
                 },
             };

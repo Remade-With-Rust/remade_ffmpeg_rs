@@ -248,7 +248,7 @@ rusty_svgtree::render(&tree, Transform::identity(), &mut pixmap.as_mut());
 ## Limits
 
 All in `Options`, all with safe defaults: `max_nodes` (500,000 elements after
-`use` expansion), `max_depth` (1024), `max_image_pixels` (64 Mi),
+`use` expansion), `max_depth` (1024, see Stack below), `max_image_pixels` (64 Mi),
 `max_canvas_pixels` (none: a document's size allocates nothing, and `render`
 draws at the size of the caller's pixmap), `max_svgz_bytes` (256 MiB
 decompressed), `max_layer_bytes` (1 GiB held at once by group layers and
@@ -261,6 +261,33 @@ skipped (resvg instead fails the whole document); clip-path, mask and pattern
 cycles are broken. Embedded documents share the limits of the one around them
 and nest 8 deep. By default only `data:` image URIs are loaded: no file or
 network access. `Tree::skipped` says what was left out.
+
+### Stack
+
+`max_depth` bounds the stack. `rusty_xml` refuses deeper nesting while it
+parses (its parse is iterative, so a 70 KB `<g>` bomb costs no stack and is
+refused at once); building, converting, rendering, cloning and writing the
+tree recurse at most `max_depth` levels; dropping a tree takes no stack per
+level. A document embedded as an image counts on top of the depth where it is
+drawn (an image at depth 500 leaves its document 12 levels of 512), also when
+`use` draws it deeper than where it was loaded.
+
+`Options::stack_size()` is the stack one thread needs for all of that:
+`128 KiB + max_depth x 1 KiB` in a release build, `x 2 KiB` with debug
+assertions. Measured on x86-64 Windows with rustc 1.95
+(`examples/stackprobe.rs`, smallest stack that fits, bisected to 8 KiB):
+
+| documents | release, depth 256 / 1024 | debug, depth 256 / 1024 |
+|---|---:|---:|
+| nested groups, isolated groups, clip paths, a mask's or an `feImage`'s content, text | 263 / 903 KiB | 455 / 1735 KiB |
+| a document embedded as an image (half outside, half inside) | 263 / 903 KiB | 455 / 1799 KiB |
+| nested `<svg>`, `<switch>`, `use` chains, clip-path content | at most 135 / 391 KiB | at most 327 / 1095 KiB |
+
+That is about 0.85 KiB per level in release (0.88 MiB at the default 1024,
+inside a 1 MiB stack) and 1.7 KiB in debug. `tests/stack.rs` runs a
+`max_depth` document of every shape (at 512 and 1024) on a thread with
+exactly `stack_size()`. Without threads (wasm), keep `max_depth` low enough
+that `stack_size()` fits the stack there is.
 
 ## Cancelling
 
