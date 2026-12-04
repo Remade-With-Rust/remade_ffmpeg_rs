@@ -107,7 +107,8 @@ fn unknown_field_type_is_skipped() {
     }
 }
 
-/// A duplicate tag keeps its last entry (as the `tiff` crate does): a bit
+/// A duplicate tag whose copies are both in ascending order keeps the last
+/// (as the `tiff` crate does): remade_ffmpeg_rs#133, a bit
 /// flip turning BitsPerSample (258) into 259 leaves Compression = 8 ahead of
 /// the real Compression = 1, and the strip is uncompressed.
 #[test]
@@ -532,5 +533,61 @@ fn damaged_deflate_tile_keeps_the_inflate_message() {
             "{w}x{h}: {msg}"
         );
         assert!(!msg.contains("repeated call"), "{w}x{h}: {msg}");
+    }
+}
+
+/// Freehold's four bit-flipped Pillow files (one flipped bit turns a tag
+/// number into an earlier tag's, ahead of nothing): the out-of-order copy is
+/// ignored, so the real size survives. The tag the flip deleted is handled
+/// as missing, so two of them may still be refused; none may change size.
+#[test]
+fn out_of_order_duplicate_tags_keep_the_real_entry() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dup-tags/");
+    let dims = |name: &str| -> (Decoder<Cursor<Vec<u8>>>, (u32, u32)) {
+        let b = std::fs::read(format!("{dir}{name}")).unwrap();
+        let mut d = Decoder::new(Cursor::new(b)).unwrap();
+        let wh = d.dimensions().unwrap();
+        (d, wh)
+    };
+    for (damaged, clean, dup, must_decode) in [
+        (
+            "0511_003_pngsuite__basi0g16.pil-cmyk-packbits.flip124.tif",
+            "003_pngsuite__basi0g16.pil-cmyk-packbits.tif",
+            258u16,
+            false,
+        ),
+        (
+            "0824_021_pngsuite__s01i3p01.pil-i16-packbits.flip48.tif",
+            "021_pngsuite__s01i3p01.pil-i16-packbits.tif",
+            257,
+            false,
+        ),
+        (
+            "0554_005_pngsuite__basi3p02.pil-p8-raw.flip34.tif",
+            "005_pngsuite__basi3p02.pil-p8-raw.tif",
+            256,
+            false,
+        ),
+        (
+            "0579_007_pngsuite__basi4a16.pil-1-tiff_deflate.flip186.tif",
+            "007_pngsuite__basi4a16.pil-1-tiff_deflate.tif",
+            257,
+            true,
+        ),
+    ] {
+        let (mut c, want) = dims(clean);
+        assert!(c.current_ifd().is_sorted() && c.current_ifd().duplicate_tags().is_empty());
+        c.read_image().unwrap();
+        let (mut d, got) = dims(damaged);
+        assert_eq!(got, want, "{damaged}: size");
+        assert!(!d.current_ifd().is_sorted(), "{damaged}");
+        assert_eq!(d.current_ifd().duplicate_tags(), [dup], "{damaged}");
+        match d.read_image() {
+            Ok(img) if must_decode => {
+                assert_eq!(img.len(), c.read_image().unwrap().len(), "{damaged}")
+            }
+            Ok(_) => {}
+            Err(e) => assert!(!must_decode, "{damaged}: {e}"),
+        }
     }
 }

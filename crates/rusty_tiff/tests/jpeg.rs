@@ -248,3 +248,48 @@ fn jpeg_strips_and_tiles() {
     }
     println!("JPEG-in-TIFF: {}", report.join("; "));
 }
+
+/// `Limits::jpeg_concealment` reaches rusty_jpeg: a strip cut short decodes
+/// as rusty_jpeg decodes the same cut stream under each concealment, and the
+/// two modes fill differently.
+#[test]
+fn jpeg_concealment_is_passed_to_rusty_jpeg() {
+    use rusty_jpeg::decode::Concealment;
+    use rusty_tiff::{Decoder, DecodingResult, JpegConcealment, Limits};
+    let (w, h) = (64u32, 64u32);
+    // Bright and flat at the bottom, so carried DC is far from mid-grey.
+    let src: Vec<u8> = (0..w * h)
+        .map(|i| if i / w < 16 { (i % w * 3) as u8 } else { 220 })
+        .collect();
+    let j = encode_jpeg(&src, w as u16, h as u16, rusty_jpeg::ColorType::Luma);
+    let (tables, abbr) = split(&j);
+    let sos = abbr.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+    let cut = sos + (abbr.len() - sos) * 2 / 5;
+    let chunk = abbr[..cut].to_vec();
+    let file = tiff_with_jpeg(w, h, 1, 1, None, &tables, &[chunk], h);
+    // rusty_jpeg on the same cut stream, as a complete interchange stream.
+    let mut whole = tables[..tables.len() - 2].to_vec();
+    whole.extend_from_slice(&abbr[2..cut]);
+    let reference = |c: Concealment| {
+        let mut d = rusty_jpeg::Decoder::new(whole.as_slice());
+        d.set_concealment(c);
+        d.decode().unwrap()
+    };
+    let ours = |c: JpegConcealment| {
+        let mut l = Limits::default();
+        l.jpeg_concealment = c;
+        let mut d = Decoder::new(std::io::Cursor::new(&file))
+            .unwrap()
+            .with_limits(l);
+        match d.read_image().unwrap() {
+            DecodingResult::U8(v) => v,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let grey = ours(JpegConcealment::Grey);
+    let carry = ours(JpegConcealment::CarryDc);
+    assert_eq!(grey, reference(Concealment::Grey), "grey fill");
+    assert_eq!(carry, reference(Concealment::CarryDc), "carried DC fill");
+    assert_ne!(grey, carry, "the cut must reach the fill");
+    assert_eq!(ours(Default::default()), grey, "the default is grey");
+}
