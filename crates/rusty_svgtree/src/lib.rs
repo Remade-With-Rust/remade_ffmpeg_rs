@@ -73,7 +73,10 @@ pub use tree::{
     Paint, PaintOrder, Path, Pattern, RadialGradient, Stop, Stroke, SubRoot,
 };
 
-pub use image::{ImageLoad, ImageLoader, ImageRequest, ImageSource};
+pub use image::{
+    probe_image, ImageFormat, ImageInfo, ImageLoad, ImageLoader, ImageRequest, ImageSource,
+    SkipReason, SkippedImage,
+};
 pub use writer::WriteOptions;
 
 use std::sync::Arc;
@@ -101,6 +104,10 @@ pub enum Error {
     ImageRefused,
     /// [`Options::interrupt`] fired.
     Interrupted,
+    /// Under [`Options::strict_images`], an image of the document (or of a
+    /// document embedded in it) could not be loaded or decoded, for this
+    /// reason ([`Tree::image_report`] lists them without `strict_images`).
+    ImageFailed(SkipReason),
 }
 
 impl std::fmt::Display for Error {
@@ -113,6 +120,7 @@ impl std::fmt::Display for Error {
             Error::ElementsLimitReached => f.write_str("the SVG exceeds the element limits"),
             Error::ImageRefused => f.write_str("an image of the SVG was refused"),
             Error::Interrupted => f.write_str("parsing was interrupted"),
+            Error::ImageFailed(r) => write!(f, "an image of the SVG could not be read: {r:?}"),
         }
     }
 }
@@ -205,8 +213,25 @@ pub struct Options {
     /// at the default 1024, which fits a 1 MiB stack) and 1.7 KiB per level
     /// in a debug build (1.76 MiB at 1024).
     pub max_depth: u32,
-    /// Largest embedded image decoded, in pixels.
+    /// Largest embedded image decoded, in pixels: an image is charged its
+    /// largest frame ([`ImageInfo::largest_frame`]), read from its headers
+    /// before anything is decoded, and the decoder never allocates a larger
+    /// one.
     pub max_image_pixels: u64,
+    /// Decoded pixels of all the raster images of the document and of every
+    /// document embedded in it together, each charged its largest frame
+    /// once (per distinct reference) while parsing, before anything is
+    /// decoded. An image past what is left is left out
+    /// ([`SkipReason::OverBudget`]). Default 256 Mi.
+    pub max_total_image_pixels: u64,
+    /// Fail the parse with [`Error::ImageFailed`] when any image of the
+    /// document (or of a document in it) cannot be loaded or decoded, for
+    /// any reason but [`SkipReason::Refused`] (the loader's choice, or a
+    /// reference that is not a `data:` URI without a loader; a loader that
+    /// wants those to fail answers [`ImageLoad::Fail`]). Raster images are
+    /// then decoded once while parsing to find out, and the pixels dropped.
+    /// Default `false`: what is left out is in [`Tree::image_report`].
+    pub strict_images: bool,
     /// Largest document `width x height` accepted, in pixels; by default any
     /// (a parsed document allocates nothing for its size, and `render` draws
     /// at the size of the caller's pixmap). Set it to reject documents too
@@ -216,7 +241,11 @@ pub struct Options {
     pub max_svgz_bytes: u64,
     /// Cap on bytes held at once by group layers, clip, mask and filter
     /// scratch buffers while rendering. A group that would exceed it is
-    /// skipped.
+    /// skipped. An SVG document embedded as an image is drawn through a
+    /// scratch pixmap the size of the layer it is drawn into, counted here
+    /// while it is alive (one per level of documents in documents, all alive
+    /// at once); an `feImage` draws into one of its filter's results, which
+    /// are counted here at the layer's size when the filter starts.
     pub max_layer_bytes: u64,
     /// Cap on filter work per `render` call, in pixel operations (a blur
     /// costs about 10 per pixel, a convolution its kernel's size, a
@@ -277,6 +306,8 @@ impl Default for Options {
             max_nodes: 500_000,
             max_depth: 1024,
             max_image_pixels: 64 * 1024 * 1024,
+            max_total_image_pixels: 256 * 1024 * 1024,
+            strict_images: false,
             max_canvas_pixels: u64::MAX,
             max_svgz_bytes: 1 << 28,
             max_layer_bytes: 1 << 30,
@@ -294,7 +325,8 @@ pub struct Skipped {
     /// was reached. (They are in the tree.)
     pub text: usize,
     /// `<image>` and `feImage` references that were not loaded: not a
-    /// `data:` URI, not a supported format, broken, or past a limit.
+    /// `data:` URI, not a supported format, broken, or past a limit (one per
+    /// use; [`Tree::image_report`] says which and why).
     pub images: usize,
     /// Elements dropped because a conversion limit was reached.
     pub over_limit: usize,
@@ -318,6 +350,8 @@ pub struct Tree {
     /// The deepest conversion depth reached (what the renderer recurses
     /// through, `use` and references included).
     pub(crate) depth: u32,
+    /// The images left out, nested documents' included.
+    image_report: Vec<SkippedImage>,
     max_layer_bytes: u64,
     max_image_pixels: u64,
     max_filter_work: u64,
@@ -338,6 +372,8 @@ impl Tree {
             outer_depth: 0,
             nodes_left: opt.max_nodes,
             failed: false,
+            pixels_left: opt.max_total_image_pixels,
+            strict_failure: None,
         };
         Tree::parse(data, opt, &mut limits)
     }
@@ -383,6 +419,9 @@ impl Tree {
         if limits.failed {
             return Err(Error::ImageRefused);
         }
+        if let Some(r) = limits.strict_failure {
+            return Err(Error::ImageFailed(r));
+        }
         if interrupted(opt) {
             return Err(Error::Interrupted);
         }
@@ -395,6 +434,7 @@ impl Tree {
         let resources = tree::Resources::collect(&converted.root);
         Ok(Tree {
             size: s,
+            image_report: converted.image_report,
             depth: converted.depth,
             resources,
             interrupt: opt.interrupt.clone(),
@@ -423,6 +463,17 @@ impl Tree {
     /// What the document has that the tree does not.
     pub fn skipped(&self) -> Skipped {
         self.skipped
+    }
+
+    /// Each image reference that was left out while parsing, and why, in the
+    /// order met; those of documents embedded as images too (with their
+    /// depth). One entry per distinct reference (a `use` copy shares its
+    /// original's), plus one for each use of an embedded document that was
+    /// too deep where it was drawn; at most 4096 entries. An image that loads
+    /// but turns out broken when it is decoded at render time is not here,
+    /// unless [`Options::strict_images`] decoded it while parsing.
+    pub fn image_report(&self) -> &[SkippedImage] {
+        &self.image_report
     }
 
     /// The tree as SVG, with every style resolved. It parses to a tree that
