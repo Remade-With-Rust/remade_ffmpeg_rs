@@ -263,6 +263,41 @@ cycles are broken. Embedded documents share the limits of the one around them
 and nest 8 deep. By default only `data:` image URIs are loaded: no file or
 network access. `Tree::skipped` says what was left out.
 
+### The render's memory, priced before rendering
+
+`max_layer_bytes` counts every buffer a render holds while it is alive:
+- layers, clamped to resvg's `(-2w, -2h, 5w, 5h)` area;
+- clip scratch, one layer and a 1-byte mask per link of a chain;
+- mask scratch;
+- filter results (all results alive at once plus four scratch, at the layer's size: filter regions are clamped to the layer);
+- pattern tiles;
+- the scratch pixmaps of nested SVG images;
+- decoded images.
+
+The rustdoc of `Options::max_layer_bytes` has the full list. These buffers
+are allocated fallibly or reserved first: what does not fit is skipped and
+counted, and the process never aborts on one of them. Three more caps, each
+a field of `Options`:
+- `max_clip_chain` (16): clip paths and masks applied at once;
+- `max_pattern_depth` (8): patterns inside patterns;
+- `max_filter_primitives` (64).
+
+`Tree::render_cost(transform, width, height)` walks the tree with the
+renderer's accounting, without allocating, and returns
+`RenderCost { filter_work, peak_layer_bytes, too_complex }`. A caller can
+refuse "needs about N MiB, over the M MiB limit" before it allocates its
+pixmap. The peak is an upper bound (a layer that comes out blank skips its
+clip and mask), and the filter work is exactly the renderer's.
+
+`render_report(&tree, node, transform, &mut pixmap)` renders like
+`render` / `render_node` and returns a `RenderReport`:
+- what the limits left undrawn: `skipped_layers`, `skipped_filters`, `skipped_paints`, `skipped_images`;
+- whether the interrupt stopped it;
+- the peak bytes and filter work it used.
+
+A huge `feMorphology` radius costs no more than a small one, and
+`feTurbulence` octaves are clamped, so neither is a bomb here.
+
 ### Stack
 
 `max_depth` bounds the stack. `rusty_xml` refuses deeper nesting while it

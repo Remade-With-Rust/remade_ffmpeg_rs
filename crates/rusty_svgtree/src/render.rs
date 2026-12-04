@@ -25,17 +25,48 @@ pub(crate) struct Context {
     /// Bytes currently held by layers, clip, mask and filter scratch.
     live_bytes: u64,
     max_live_bytes: u64,
-    max_image_pixels: u64,
+    pub(crate) limits: Limits,
     /// Filter work left, in pixel operations.
     filter_work: u64,
+    /// Clip paths and masks being applied at once (chain links and clip
+    /// children with clip paths of their own).
+    clip_links: u32,
+    /// Pattern tiles being rendered at once.
+    pattern_depth: u32,
+    /// What was left undrawn, and the peaks.
+    pub(crate) report: crate::RenderReport,
     /// The caller's interrupt ([`crate::Options::interrupt`]).
     interrupt: Option<crate::Interrupt>,
     /// It fired: nothing more is drawn.
     pub(crate) interrupted: bool,
 }
 
+/// The render limits a tree was parsed with (see [`crate::Options`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub max_layer_bytes: u64,
+    pub max_image_pixels: u64,
+    pub max_filter_work: u64,
+    pub max_clip_chain: u32,
+    pub max_pattern_depth: u32,
+    pub max_filter_primitives: u32,
+}
+
+impl Limits {
+    pub(crate) fn new(opt: &crate::Options) -> Self {
+        Limits {
+            max_layer_bytes: opt.max_layer_bytes,
+            max_image_pixels: opt.max_image_pixels,
+            max_filter_work: opt.max_filter_work,
+            max_clip_chain: opt.max_clip_chain,
+            max_pattern_depth: opt.max_pattern_depth,
+            max_filter_primitives: opt.max_filter_primitives,
+        }
+    }
+}
+
 /// The area layers may cover on a canvas.
-fn max_bbox(width: u32, height: u32) -> Option<IntRect> {
+pub(crate) fn max_bbox(width: u32, height: u32) -> Option<IntRect> {
     IntRect::from_xywh(
         i32::try_from(width).ok()?.saturating_mul(-2),
         i32::try_from(height).ok()?.saturating_mul(-2),
@@ -48,21 +79,27 @@ impl Context {
     pub(crate) fn new(
         width: u32,
         height: u32,
-        max_live_bytes: u64,
-        max_image_pixels: u64,
-        max_filter_work: u64,
+        limits: Limits,
         interrupt: Option<crate::Interrupt>,
     ) -> Option<Self> {
         Some(Context {
             max_bbox: max_bbox(width, height)?,
             canvas: (width, height),
             live_bytes: 0,
-            max_live_bytes,
-            max_image_pixels,
-            filter_work: max_filter_work,
+            max_live_bytes: limits.max_layer_bytes,
+            limits,
+            filter_work: limits.max_filter_work,
+            clip_links: 0,
+            pattern_depth: 0,
+            report: crate::RenderReport::default(),
             interrupt,
             interrupted: false,
         })
+    }
+
+    /// Notes the bytes held now in the peak.
+    fn note_peak(&mut self) {
+        self.report.peak_layer_bytes = self.report.peak_layer_bytes.max(self.live_bytes);
     }
 
     /// Whether the interrupt has fired (polled; once it has, always `true`).
@@ -81,6 +118,7 @@ impl Context {
         match self.filter_work.checked_sub(n) {
             Some(left) => {
                 self.filter_work = left;
+                self.report.filter_work = self.report.filter_work.saturating_add(n);
                 true
             }
             None => {
@@ -95,6 +133,7 @@ impl Context {
         let ok = self.live_bytes.saturating_add(bytes) <= self.max_live_bytes;
         if ok {
             self.live_bytes += bytes;
+            self.note_peak();
         }
         ok
     }
@@ -117,6 +156,7 @@ impl Context {
         }
         let p = Pixmap::new(w, h)?;
         self.live_bytes += bytes;
+        self.note_peak();
         Some(p)
     }
 
@@ -133,6 +173,7 @@ impl Context {
         }
         let m = Mask::new(w, h)?;
         self.live_bytes += bytes;
+        self.note_peak();
         Some(m)
     }
 
@@ -181,17 +222,9 @@ pub(crate) fn fit_to_rect(r: IntRect, bounds: IntRect) -> Option<IntRect> {
     )
 }
 
-fn render_group(
-    group: &Group,
-    ctx: &mut Context,
-    ts: Transform,
-    pixmap: &mut PixmapMut,
-) -> Option<()> {
-    let ts = ts.pre_concat(group.transform);
-    if !group.should_isolate() {
-        render_nodes(&group.children, ctx, ts, pixmap);
-        return Some(());
-    }
+/// The pixels of an isolated group's layer, drawn with `ts` (the group's
+/// own transform included), inside the area layers may cover.
+pub(crate) fn layer_rect(group: &Group, ts: Transform, max_bbox: IntRect) -> Option<IntRect> {
     let bbox = group.layer_bounding_box.transform(ts)?;
     let fx = bbox.x().floor();
     let fy = bbox.y().floor();
@@ -212,12 +245,37 @@ fn render_group(
     } else {
         IntRect::from_xywh(fx as i32, fy as i32, cw.max(1.0) as u32, ch.max(1.0) as u32)?
     };
-    let ibbox = fit_to_rect(ibbox, ctx.max_bbox)?;
+    fit_to_rect(ibbox, max_bbox)
+}
+
+fn render_group(
+    group: &Group,
+    ctx: &mut Context,
+    ts: Transform,
+    pixmap: &mut PixmapMut,
+) -> Option<()> {
+    let ts = ts.pre_concat(group.transform);
+    if !group.should_isolate() {
+        render_nodes(&group.children, ctx, ts, pixmap);
+        return Some(());
+    }
+    let ibbox = layer_rect(group, ts, ctx.max_bbox)?;
 
     let shift = Transform::from_translate(-ibbox.x() as f32, -ibbox.y() as f32);
     let ts = shift.pre_concat(ts);
 
-    let mut sub = ctx.alloc(ibbox.width(), ibbox.height())?;
+    // Chains longer than the cap are not drawn (their links would each
+    // hold a layer).
+    if chain_len(group.clip_path.as_deref(), |c| c.clip_path.as_deref()) > ctx.limits.max_clip_chain
+        || chain_len(group.mask.as_deref(), |m| m.mask.as_deref()) > ctx.limits.max_clip_chain
+    {
+        ctx.report.skipped_layers += 1;
+        return None;
+    }
+    let Some(mut sub) = ctx.alloc(ibbox.width(), ibbox.height()) else {
+        ctx.report.skipped_layers += 1;
+        return None;
+    };
     render_nodes(&group.children, ctx, ts, &mut sub.as_mut());
     for filter in &group.filters {
         crate::filter_render::apply(filter, ctx, ts, &mut sub);
@@ -256,6 +314,17 @@ fn render_group(
     }
     ctx.free(&sub);
     Some(())
+}
+
+/// The links of a clip-path or mask chain.
+fn chain_len<T>(first: Option<&T>, next: impl Fn(&T) -> Option<&T>) -> u32 {
+    let mut n = 0u32;
+    let mut cur = first;
+    while let Some(c) = cur {
+        n = n.saturating_add(1);
+        cur = next(c);
+    }
+    n
 }
 
 /// A layer is composited without its blank columns (from a copy) only when
@@ -465,6 +534,12 @@ fn convert_base(
     (g.spread, stops)
 }
 
+/// The largest pattern tile drawn on a `canvas`: a tile larger than the
+/// destination is never needed in full detail and is the classic memory bomb.
+pub(crate) fn max_tile_pixels(canvas: (u32, u32)) -> u64 {
+    u64::from(canvas.0) * u64::from(canvas.1) * 4 + 4096
+}
+
 fn render_pattern_pixmap(
     pat: &tree::Pattern,
     ctx: &mut Context,
@@ -480,12 +555,20 @@ fn render_pattern_pixmap(
     // A pattern tile larger than the destination is never needed in full
     // detail and is the classic memory bomb; refuse it.
     let (w, h) = (w as u32, h as u32);
-    if u64::from(w) * u64::from(h) > u64::from(ctx.canvas.0) * u64::from(ctx.canvas.1) * 4 + 4096 {
+    if u64::from(w) * u64::from(h) > max_tile_pixels(ctx.canvas)
+        || ctx.pattern_depth >= ctx.limits.max_pattern_depth
+    {
+        ctx.report.skipped_paints += 1;
         return None;
     }
-    let mut pixmap = ctx.alloc(w, h)?;
+    let Some(mut pixmap) = ctx.alloc(w, h) else {
+        ctx.report.skipped_paints += 1;
+        return None;
+    };
     let tile_ts = Transform::from_scale(sx, sy);
+    ctx.pattern_depth += 1;
     render_nodes(&pat.root.children, ctx, tile_ts, &mut pixmap.as_mut());
+    ctx.pattern_depth -= 1;
     ctx.free(&pixmap);
     let pts = Transform::identity()
         .pre_concat(pat.transform)
@@ -533,6 +616,18 @@ fn stroke_path(
 // ------------------------------------------------------------ clip, mask --
 
 fn apply_clip(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: &mut Pixmap) {
+    if ctx.clip_links >= ctx.limits.max_clip_chain {
+        // Clip everything rather than leak unclipped content.
+        ctx.report.skipped_layers += 1;
+        pixmap.fill(Color::TRANSPARENT);
+        return;
+    }
+    ctx.clip_links += 1;
+    apply_clip_link(clip, ctx, ts, pixmap);
+    ctx.clip_links -= 1;
+}
+
+fn apply_clip_link(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: &mut Pixmap) {
     let (w, h) = (pixmap.width(), pixmap.height());
     let Some((path, path_ts)) = single_clip_path(clip, ts) else {
         apply_clip_masked(clip, ctx, ts, pixmap);
@@ -544,11 +639,11 @@ fn apply_clip(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: &mut Pi
     // bytes stay reserved meanwhile, so the layer budget decides exactly as
     // it does there.
     let bytes = u64::from(w) * u64::from(h) * 4;
-    if ctx.live_bytes.saturating_add(bytes) > ctx.max_live_bytes {
+    if !ctx.reserve(bytes) {
+        ctx.report.skipped_layers += 1;
         pixmap.fill(Color::TRANSPARENT);
         return;
     }
-    ctx.live_bytes += bytes;
     if let Some(rect) = pixel_rect(path, path_ts, w, h) {
         // A rectangle on pixel edges: every pixel fully inside it or fully
         // outside it, mask 255 or 0, which `apply_mask` turns into
@@ -570,15 +665,16 @@ fn apply_clip(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: &mut Pi
         }
         pixmap.apply_mask(&mask);
     } else {
+        ctx.report.skipped_layers += 1;
         pixmap.fill(Color::TRANSPARENT);
     }
-    ctx.live_bytes -= bytes;
+    ctx.release(bytes);
 }
 
 /// The one path a clip path draws, with the transform it is drawn with, when
 /// it is a single visible, colour-filled path with an area (possibly under
 /// transform-only groups); `None` for anything else.
-fn single_clip_path(clip: &ClipPath, ts: Transform) -> Option<(&tree::Path, Transform)> {
+pub(crate) fn single_clip_path(clip: &ClipPath, ts: Transform) -> Option<(&tree::Path, Transform)> {
     let mut ts = ts.pre_concat(clip.transform);
     let mut g = &clip.root;
     let path = loop {
@@ -677,6 +773,7 @@ fn apply_clip_masked(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: 
     let (w, h) = (pixmap.width(), pixmap.height());
     let Some(mut clip_pixmap) = ctx.alloc(w, h) else {
         // Out of budget: clip everything rather than leak unclipped content.
+        ctx.report.skipped_layers += 1;
         pixmap.fill(Color::TRANSPARENT);
         return;
     };
@@ -691,9 +788,17 @@ fn apply_clip_masked(clip: &ClipPath, ctx: &mut Context, ts: Transform, pixmap: 
     if let Some(inner) = &clip.clip_path {
         apply_clip(inner, ctx, ts, pixmap);
     }
-    let mut mask = Mask::from_pixmap(clip_pixmap.as_ref(), MaskType::Alpha);
-    mask.invert();
-    pixmap.apply_mask(&mask);
+    // The 1-byte mask made from it is counted too.
+    let mask_bytes = u64::from(w) * u64::from(h);
+    if ctx.reserve(mask_bytes) {
+        let mut mask = Mask::from_pixmap(clip_pixmap.as_ref(), MaskType::Alpha);
+        mask.invert();
+        pixmap.apply_mask(&mask);
+        ctx.release(mask_bytes);
+    } else {
+        ctx.report.skipped_layers += 1;
+        pixmap.fill(Color::TRANSPARENT);
+    }
     ctx.free(&clip_pixmap);
 }
 
@@ -737,7 +842,10 @@ fn clip_group(
     ctx: &mut Context,
     pixmap: &mut PixmapMut,
 ) -> Option<()> {
-    let mut clip_pixmap = ctx.alloc(pixmap.width(), pixmap.height())?;
+    let Some(mut clip_pixmap) = ctx.alloc(pixmap.width(), pixmap.height()) else {
+        ctx.report.skipped_layers += 1;
+        return None;
+    };
     draw_clip_children(
         children,
         BlendMode::SourceOver,
@@ -763,18 +871,31 @@ fn clip_group(
 }
 
 fn apply_mask(mask: &tree::Mask, ctx: &mut Context, ts: Transform, pixmap: &mut Pixmap) {
+    if ctx.clip_links >= ctx.limits.max_clip_chain {
+        ctx.report.skipped_layers += 1;
+        pixmap.fill(Color::TRANSPARENT);
+        return;
+    }
+    ctx.clip_links += 1;
+    apply_mask_link(mask, ctx, ts, pixmap);
+    ctx.clip_links -= 1;
+}
+
+fn apply_mask_link(mask: &tree::Mask, ctx: &mut Context, ts: Transform, pixmap: &mut Pixmap) {
     if mask.root.children.is_empty() {
         pixmap.fill(Color::TRANSPARENT);
         return;
     }
     let (w, h) = (pixmap.width(), pixmap.height());
     let Some(mut mask_pixmap) = ctx.alloc(w, h) else {
+        ctx.report.skipped_layers += 1;
         pixmap.fill(Color::TRANSPARENT);
         return;
     };
     {
         let Some(mut alpha_mask) = ctx.alloc_mask(w, h) else {
             ctx.free(&mask_pixmap);
+            ctx.report.skipped_layers += 1;
             pixmap.fill(Color::TRANSPARENT);
             return;
         };
@@ -791,8 +912,16 @@ fn apply_mask(mask: &tree::Mask, ctx: &mut Context, ts: Transform, pixmap: &mut 
     if let Some(inner) = &mask.mask {
         apply_mask(inner, ctx, ts, pixmap);
     }
-    let m = Mask::from_pixmap(mask_pixmap.as_ref(), mask.kind);
-    pixmap.apply_mask(&m);
+    // The 1-byte mask made from it is counted too.
+    let mask_bytes = u64::from(w) * u64::from(h);
+    if ctx.reserve(mask_bytes) {
+        let m = Mask::from_pixmap(mask_pixmap.as_ref(), mask.kind);
+        pixmap.apply_mask(&m);
+        ctx.release(mask_bytes);
+    } else {
+        ctx.report.skipped_layers += 1;
+        pixmap.fill(Color::TRANSPARENT);
+    }
     ctx.free(&mask_pixmap);
 }
 
@@ -805,7 +934,10 @@ fn render_document(
     ts: Transform,
     pixmap: &mut PixmapMut,
 ) -> Option<()> {
-    let mut sub = ctx.alloc(pixmap.width(), pixmap.height())?;
+    let Some(mut sub) = ctx.alloc(pixmap.width(), pixmap.height()) else {
+        ctx.report.skipped_images += 1;
+        return None;
+    };
     let old = ctx.swap_max_bbox(max_bbox(sub.width(), sub.height())?);
     render_nodes(&tree.root().children, ctx, ts, &mut sub.as_mut());
     ctx.swap_max_bbox(old);
@@ -833,7 +965,37 @@ fn render_image(
     if let tree::ImageKind::Svg(tree) = &image.kind {
         return render_document(tree, ctx, ts, pixmap);
     }
-    let raster = crate::image::decode(&image.kind, ctx.max_image_pixels)?;
+    // The decoded pixels are held against the layer budget while drawn.
+    let bytes = match &image.kind {
+        tree::ImageKind::Png(d)
+        | tree::ImageKind::Jpeg(d)
+        | tree::ImageKind::Gif(d)
+        | tree::ImageKind::WebP(d) => {
+            crate::image::probe_image(d).map_or(0, |i| i.largest_frame_pixels().saturating_mul(4))
+        }
+        tree::ImageKind::Svg(_) => 0,
+    };
+    if !ctx.reserve(bytes) {
+        ctx.report.skipped_images += 1;
+        return None;
+    }
+    let raster = crate::image::decode(&image.kind, ctx.limits.max_image_pixels);
+    let Some(raster) = raster else {
+        ctx.release(bytes);
+        ctx.report.skipped_images += 1;
+        return None;
+    };
+    draw_raster(image, &raster, ts, pixmap);
+    ctx.release(bytes);
+    Some(())
+}
+
+fn draw_raster(
+    image: &tree::Image,
+    raster: &Pixmap,
+    ts: Transform,
+    pixmap: &mut PixmapMut,
+) -> Option<()> {
     let rect = rusty_raster::Size::from_wh(raster.width() as f32, raster.height() as f32)?
         .to_rect(0.0, 0.0)?;
     let pattern = rusty_raster::Pattern::new(
@@ -854,6 +1016,17 @@ fn render_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_limits() -> Limits {
+        Limits {
+            max_layer_bytes: 1 << 30,
+            max_image_pixels: 1 << 20,
+            max_filter_work: 1 << 30,
+            max_clip_chain: 16,
+            max_pattern_depth: 8,
+            max_filter_primitives: 64,
+        }
+    }
 
     /// What `draw_layer_content` relies on: compositing a transparent source
     /// pixel with source-over leaves the destination pixel as it was, for
@@ -1034,10 +1207,10 @@ mod tests {
                 fast_rounds += 1;
             }
             let mut want = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
+            let mut ctx = Context::new(64, 64, test_limits(), None).unwrap();
             apply_clip_masked(&clip, &mut ctx, ts, &mut want);
             let mut got = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
+            let mut ctx = Context::new(64, 64, test_limits(), None).unwrap();
             apply_clip(&clip, &mut ctx, ts, &mut got);
             assert_eq!(ctx.live_bytes, 0);
             assert!(want.data() == got.data(), "round {round}");
@@ -1178,10 +1351,10 @@ mod tests {
                 taken += 1;
             }
             let mut want = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
+            let mut ctx = Context::new(64, 64, test_limits(), None).unwrap();
             apply_clip_masked(&clip, &mut ctx, ts, &mut want);
             let mut got = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
+            let mut ctx = Context::new(64, 64, test_limits(), None).unwrap();
             apply_clip(&clip, &mut ctx, ts, &mut got);
             assert_eq!(ctx.live_bytes, 0);
             assert!(want.data() == got.data(), "round {round}");
@@ -1200,7 +1373,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        let ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
+        let ctx = Context::new(64, 64, test_limits(), None).unwrap();
         for round in 0..400 {
             let (w, h) = (1 + (next() % 40) as u32, 1 + (next() % 40) as u32);
             let mut sub = Pixmap::new(w, h).unwrap();

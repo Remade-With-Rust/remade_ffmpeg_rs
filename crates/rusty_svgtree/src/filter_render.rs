@@ -79,13 +79,18 @@ impl Image {
 /// Applies `filter` to `source`, the layer of the filtered group drawn with
 /// `ts`.
 pub(crate) fn apply(filter: &Filter, ctx: &mut Context, ts: Transform, source: &mut Pixmap) {
-    if apply_inner(filter, ctx, ts, source).is_none() {
+    let too_many = filter.primitives.len() > ctx.limits.max_filter_primitives as usize;
+    if too_many || apply_inner(filter, ctx, ts, source).is_none() {
+        // Past a limit (or broken): the element is not drawn.
+        if !ctx.interrupted {
+            ctx.report.skipped_filters += 1;
+        }
         source.fill(Color::TRANSPARENT);
     }
 }
 
 /// `NonZeroRect::to_int_rect` for any rectangle: huge coordinates clamp.
-fn int_rect(r: NonZeroRect) -> Option<IntRect> {
+pub(crate) fn int_rect(r: NonZeroRect) -> Option<IntRect> {
     const MAX: f64 = (1 << 30) as f64;
     let side = |v: f32, len: f32| -> (i32, i32) {
         let a = f64::from(v.floor()).clamp(-MAX, MAX);
@@ -107,16 +112,16 @@ fn resolve<'a>(names: &HashMap<&'a str, usize>, input: &'a Input) -> Option<usiz
 }
 
 /// What the primitives of a filter need of each other.
-struct Plan {
+pub(crate) struct Plan {
     /// How often each result is still to be read.
-    uses: Vec<usize>,
+    pub(crate) uses: Vec<usize>,
     /// Whether a primitive contributes to the last one.
-    needed: Vec<bool>,
+    pub(crate) needed: Vec<bool>,
     /// The most results alive at once.
-    peak: usize,
+    pub(crate) peak: usize,
 }
 
-fn plan(filter: &Filter) -> Plan {
+pub(crate) fn plan(filter: &Filter) -> Plan {
     let n = filter.primitives.len();
     let mut names: HashMap<&str, usize> = HashMap::new();
     let mut reads: Vec<Vec<usize>> = Vec::with_capacity(n);
@@ -157,7 +162,7 @@ fn plan(filter: &Filter) -> Plan {
 
 /// Scratch pixmaps a single primitive may need on top of the live results:
 /// its source copy, its output, and a back buffer (two pixmaps' worth).
-const SCRATCH_PIXMAPS: u64 = 4;
+pub(crate) const SCRATCH_PIXMAPS: u64 = 4;
 
 fn apply_inner(
     filter: &Filter,
@@ -304,7 +309,7 @@ fn run<'a>(
 }
 
 /// An upper bound on what a primitive costs, in pixel operations.
-fn work(kind: &Kind, pixels: u64) -> u64 {
+pub(crate) fn work(kind: &Kind, pixels: u64) -> u64 {
     let per_pixel = match kind {
         Kind::GaussianBlur(_) | Kind::DropShadow(_) => 16,
         Kind::Merge(fe) => 4 * fe.inputs.len() as u64,
