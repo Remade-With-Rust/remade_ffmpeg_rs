@@ -144,6 +144,10 @@ const MAX_NESTING: u32 = 8;
 #[derive(Clone, Copy)]
 pub(crate) struct Nested {
     pub depth: u32,
+    /// The element depth the documents around this one have used where it
+    /// is drawn: its own depth counts on top of it against
+    /// [`Options::max_depth`], since the renderer recurses through both.
+    pub outer_depth: u32,
     /// Elements all of them together may still have.
     pub nodes_left: usize,
     /// An image loader answered [`ImageLoad::Fail`]: the parse fails.

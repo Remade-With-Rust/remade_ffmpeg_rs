@@ -998,20 +998,30 @@ struct Builder<'a> {
 /// Parses XML text into an XML DOM with the safe rusty_xml defaults plus
 /// internal-entity substitution (Illustrator files declare their namespace
 /// URIs as entities).
-pub(crate) fn parse_xml(data: &[u8], opt: &crate::Options) -> Result<XmlDoc, Error> {
+pub(crate) fn parse_xml(
+    data: &[u8],
+    opt: &crate::Options,
+    max_depth: u32,
+) -> Result<XmlDoc, Error> {
     let opts = rusty_xml::XML_PARSE_NOENT
         | rusty_xml::XML_PARSE_NONET
         | rusty_xml::XML_PARSE_NO_XXE
         | rusty_xml::XML_PARSE_NOERROR
         | rusty_xml::XML_PARSE_NOWARNING;
     let poll = || crate::interrupted(opt);
-    let mut settings = rusty_xml::ParseSettings::new();
+    // Refused while parsing, before anything deep is built: an element
+    // `max_depth` levels below the root is the deepest `build` takes, and
+    // the root is level 1 here. (rusty_xml's parse is iterative.)
+    let cap = i32::try_from(max_depth.saturating_add(1)).unwrap_or(i32::MAX);
+    let mut settings = rusty_xml::ParseSettings::new().with_max_depth(cap);
     if opt.interrupt.is_some() {
         settings = settings.with_interrupt(&poll);
     }
     rusty_xml::xml_read_memory_with(data, None, None, opts, &settings).map_err(|e| {
         if crate::interrupted(opt) {
             Error::Interrupted
+        } else if e.to_string().contains("Excessive element nesting") {
+            Error::ElementsLimitReached
         } else {
             Error::ParsingFailed(e.to_string())
         }

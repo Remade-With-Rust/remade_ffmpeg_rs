@@ -67,6 +67,8 @@ pub(crate) struct Cache {
     /// and in the renderer, which recurses over what is converted.
     depth: u32,
     max_depth: u32,
+    /// The largest `depth` reached.
+    deepest: u32,
     /// Byte-spans shaped so far.
     #[cfg(feature = "text")]
     text_work: u64,
@@ -131,11 +133,27 @@ impl Cache {
             Some(i) => i.clone(),
             None => {
                 let nested = self.nested.as_mut()?;
+                // A document loaded here is drawn this deep in this one.
+                let outer = nested.outer_depth;
+                nested.outer_depth = outer.saturating_add(self.depth);
                 let image = crate::image::load_href(href, opt, nested);
+                nested.outer_depth = outer;
                 self.images.insert(key, image.clone());
                 image
             }
         };
+        // Drawn deeper than where it was loaded (through `use`), a document
+        // must still fit in the depth limit with the ones around it.
+        let at = self
+            .nested
+            .map_or(0, |n| n.outer_depth)
+            .saturating_add(self.depth);
+        let loaded = loaded.filter(|(kind, _)| match kind {
+            ImageKind::Svg(t) => {
+                at.saturating_add(t.depth) <= opt.max_depth.saturating_add(DEPTH_SLACK)
+            }
+            _ => true,
+        });
         // Every use of an embedded document is as much to draw as its
         // elements.
         let loaded = loaded.filter(|(kind, _)| match kind {
@@ -219,6 +237,7 @@ impl Cache {
         let limits = self.nested.as_mut()?;
         let mut inner = Nested {
             depth: limits.depth + 1,
+            outer_depth: limits.outer_depth.saturating_add(self.depth),
             ..*limits
         };
         // A glyph's own text would need fonts again.
@@ -287,6 +306,11 @@ impl Cache {
         Some(Arc::new(out))
     }
 }
+
+/// How much deeper than [`Options::max_depth`] conversion may go: the
+/// groups made for a document just within the limit (viewports, `use`
+/// wrappers).
+pub(crate) const DEPTH_SLACK: u32 = 48;
 
 /// Maximum nesting of clip-path / mask / pattern references being resolved
 /// at once (each level is a real reference, cycles are broken separately).
@@ -652,6 +676,8 @@ fn aligned_pos(align: Align, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
 /// The converted document: canvas size and the root group.
 pub(crate) struct Converted {
     pub size: Size,
+    /// The deepest conversion depth reached.
+    pub depth: u32,
     pub root: Group,
     pub skipped: Skipped,
 }
@@ -673,6 +699,7 @@ pub(crate) fn convert_doc(
     if !svg.is_visible_element(opt) {
         return Ok(Converted {
             size,
+            depth: 0,
             root,
             skipped: Skipped::default(),
         });
@@ -689,7 +716,11 @@ pub(crate) fn convert_doc(
         max_work: opt.max_nodes.saturating_mul(8),
         nested: Some(*limits),
         // A document just within the limit also has the groups made for it.
-        max_depth: opt.max_depth.saturating_add(48),
+        // The documents around this one have used `outer_depth` of it.
+        max_depth: opt
+            .max_depth
+            .saturating_sub(limits.outer_depth)
+            .saturating_add(DEPTH_SLACK),
         ..Cache::default()
     };
     let root_ts = view_box_to_transform(view_box, aspect, size);
@@ -756,6 +787,7 @@ pub(crate) fn convert_doc(
     }
     Ok(Converted {
         size,
+        depth: cache.deepest,
         root,
         skipped: cache.skipped,
     })
@@ -843,6 +875,7 @@ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, p
         1
     };
     cache.depth += weight;
+    cache.deepest = cache.deepest.max(cache.depth);
     convert_element_at_depth(tag, node, state, cache, parent);
     cache.depth -= weight;
 }
