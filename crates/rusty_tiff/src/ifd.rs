@@ -200,9 +200,28 @@ pub struct Ifd {
     pub(crate) offset: u64,
     pub(crate) next: u64,
     pub(crate) entries: BTreeMap<u16, Entry>,
+    pub(crate) sorted: bool,
+    pub(crate) duplicates: Vec<u16>,
 }
 
 impl Ifd {
+    /// Whether the entries were stored in strictly ascending tag order, as
+    /// TIFF 6.0 requires. libtiff warns "tags are not sorted in ascending
+    /// order" when they are not; it usually means damage.
+    #[must_use]
+    pub fn is_sorted(&self) -> bool {
+        self.sorted
+    }
+
+    /// Tags stored more than once, in ascending order (empty for a sound
+    /// file). Of the copies, those out of ascending order with their
+    /// neighbours are ignored and the last remaining one is used: a bit flip
+    /// that turns one tag number into another's leaves a copy out of order,
+    /// and the real entry is kept.
+    #[must_use]
+    pub fn duplicate_tags(&self) -> &[u16] {
+        &self.duplicates
+    }
     /// File offset of this IFD.
     #[must_use]
     pub fn offset(&self) -> u64 {
@@ -296,7 +315,7 @@ pub(crate) fn read_ifd<R: Read + Seek>(
         }
         Err(_) => 0,
     };
-    let mut entries = BTreeMap::new();
+    let mut raw = Vec::with_capacity(table.len() / entry_size as usize);
     for e in table.chunks_exact(entry_size as usize) {
         let tag = s.u16_from(&e[0..2]);
         let ty = s.u16_from(&e[2..4]);
@@ -308,17 +327,75 @@ pub(crate) fn read_ifd<R: Read + Seek>(
             field[..4].copy_from_slice(&e[8..12]);
             u64::from(s.u32_from(&e[4..8]))
         };
-        // The last occurrence wins on a duplicate tag, as in the `tiff`
-        // crate: a bit flip that turns one tag number into another's
-        // duplicates the second tag ahead of its real entry (ArtCraft's
-        // case: BitsPerSample 258 -> 259 put Compression 8 before the real 1).
-        entries.insert(tag, Entry { ty, count, field });
+        raw.push((tag, Entry { ty, count, field }));
+    }
+    let tags: Vec<u16> = raw.iter().map(|&(t, _)| t).collect();
+    let sorted = tags.windows(2).all(|w| w[0] < w[1]);
+    let keep = keep_mask(&tags);
+    let mut duplicates = Vec::new();
+    let mut entries = BTreeMap::new();
+    for (i, (tag, entry)) in raw.into_iter().enumerate() {
+        if keep[i] {
+            // Later kept occurrences overwrite earlier ones: last wins.
+            entries.insert(tag, entry);
+        }
+    }
+    if !sorted {
+        let mut seen = std::collections::BTreeSet::new();
+        for &t in &tags {
+            if !seen.insert(t) && !duplicates.contains(&t) {
+                duplicates.push(t);
+            }
+        }
+        duplicates.sort_unstable();
     }
     Ok(Ifd {
         offset,
         next,
         entries,
+        sorted,
+        duplicates,
     })
+}
+
+/// Which IFD entries (in table order) take part in the tag map.
+///
+/// TIFF 6.0 requires entries in ascending tag order, and a bit flip in a tag
+/// number almost always breaks that order, so on a duplicated tag the
+/// occurrences that are out of order with their neighbours (lower than the
+/// entry before, or higher than the entry after) are dropped. Of the ones
+/// left, the last wins, as in the `tiff` crate. If every occurrence is out of
+/// order, all are kept (so the last still wins).
+///
+/// The cases this was checked on, all real bit flips:
+/// - 257, **259**, 259, 262 (`BitsPerSample` 258 -> 259, issue 133):
+///   both 259s are in order, the last (the real `Compression` 1) wins.
+/// - 259, **258**, 273 (`Photometric` 262 -> 258): the bogus 258 is lower than
+///   the 259 before it and is dropped; the real `BitsPerSample` stays.
+/// - 258, **257**, 262 / 257, **256**, 259: dropped, the real size stays.
+///   Keeping the last occurrence instead made a 32x32 file decode as 32x8.
+fn keep_mask(tags: &[u16]) -> Vec<bool> {
+    let n = tags.len();
+    let mut keep = vec![true; n];
+    if tags.windows(2).all(|w| w[0] < w[1]) {
+        return keep;
+    }
+    let out_of_order =
+        |i: usize| (i > 0 && tags[i] < tags[i - 1]) || (i + 1 < n && tags[i] > tags[i + 1]);
+    let mut by_tag: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (i, &t) in tags.iter().enumerate() {
+        by_tag.entry(t).or_default().push(i);
+    }
+    for idx in by_tag.values().filter(|v| v.len() > 1) {
+        if idx.iter().any(|&i| !out_of_order(i)) {
+            for &i in idx {
+                if out_of_order(i) {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    keep
 }
 
 /// Read and decode an entry's value, bounded by `max_bytes`.
@@ -379,5 +456,44 @@ pub(crate) fn read_raw<R: Read + Seek>(
             u64::from(s.u32_from(&e.field))
         };
         s.read_at(off, total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_mask;
+
+    fn kept(tags: &[u16]) -> Vec<bool> {
+        keep_mask(tags)
+    }
+
+    #[test]
+    fn sorted_tables_keep_everything() {
+        assert_eq!(kept(&[256, 257, 258]), [true; 3]);
+        assert_eq!(kept(&[]), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn issue_133_keeps_the_last_in_order_copy() {
+        // Both 259s are in order: the last (the real one) wins downstream.
+        assert_eq!(kept(&[257, 259, 259, 262]), [true; 4]);
+    }
+
+    #[test]
+    fn an_out_of_order_copy_is_dropped() {
+        // 0511: Photometric 262 -> 258 after Compression 259.
+        assert_eq!(
+            kept(&[256, 257, 258, 259, 258, 273]),
+            [true, true, true, true, false, true]
+        );
+        // 0554: BitsPerSample 258 -> 256 between 257 and 259.
+        assert_eq!(kept(&[256, 257, 256, 259]), [true, true, false, true]);
+        // A copy higher than the entry after it.
+        assert_eq!(kept(&[256, 262, 258, 262]), [true, false, true, true]);
+    }
+
+    #[test]
+    fn all_copies_out_of_order_keeps_them_all() {
+        assert_eq!(kept(&[300, 256, 100, 256, 50]), [true; 5]);
     }
 }
