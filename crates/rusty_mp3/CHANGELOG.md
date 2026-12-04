@@ -9,9 +9,17 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [1.2.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.2...rusty_mp3-v1.2.3) - 2026-12-04
 
-### Other
+### Performance
 
-- *(rusty_mp3)* encoder -42% instructions, byte-identical ([#283](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/283))
+- Encoder runs 41–44% fewer instructions, with byte-identical output
+  ([#283](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/283)).
+  Measured with callgrind: 128 kbit/s CBR stereo −42.3%, VBR stereo −43.5%,
+  64 kbit/s mono −40.6%. The gains come from per-table codeword-length
+  arrays in the Huffman table search, FFT butterflies without bounds checks
+  plus fused first three stages and cached bit-reversal, one reverse scan
+  for the region ends, a 64-bit accumulator in the bit writer, and an
+  interchanged long-block MDCT loop. These are instruction counts, not
+  wall-clock time. The decoder is unchanged.
 
 ## [1.2.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.1...rusty_mp3-v1.2.2) - 2026-11-23
 
