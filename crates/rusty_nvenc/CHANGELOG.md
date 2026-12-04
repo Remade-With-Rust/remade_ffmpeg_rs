@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.3.0...rusty_nvenc-v0.3.1) - 2026-12-04
+
+### Added
+
+- *(rusty_nvenc)* borrowed packets, fewer copies and driver calls, larger H.264 output buffers ([#280](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/280))
+- *(rusty_nvenc)* AV1 encode, 8-bit and 10-bit from P010 ([#281](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/281))
+
 ## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.2.0...rusty_nvenc-v0.3.0) - 2026-12-03
 
 ### Added
