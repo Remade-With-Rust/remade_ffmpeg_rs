@@ -89,7 +89,9 @@ macro_rules! entry {
             .driver
             .functions()
             .$f
-            .ok_or(Error::IncompleteFunctionTable {
+            // Lazily: an `Error` built eagerly is dropped on every call
+            // that succeeds, three times a frame.
+            .ok_or_else(|| Error::IncompleteFunctionTable {
                 function: stringify!($f),
             })
     };
@@ -498,8 +500,12 @@ impl Session {
     }
 
     /// What `initialize` settled, or an error if it has not run.
+    // Lazily on purpose: `Error` owns a `String` in other variants, so an
+    // eager value is a drop (`drop_in_place<Error>`) on every success, once
+    // per frame; clippy cannot see that cost.
+    #[allow(clippy::unnecessary_lazy_evaluations)]
     pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
-        self.initialized.as_ref().ok_or(Error::InvalidCall {
+        self.initialized.as_ref().ok_or_else(|| Error::InvalidCall {
             reason: "the session has no encoder initialised yet",
         })
     }
@@ -575,8 +581,31 @@ impl Session {
         params.encodeHeight = config.height;
         params.darWidth = config.width;
         params.darHeight = config.height;
-        params.maxEncodeWidth = config.width;
-        params.maxEncodeHeight = config.height;
+        // H.264 output buffers are sized from the maximum encode size, at
+        // about one raw frame, and a picture can code larger than that. For
+        // H.264 the maximum is twice each side (within what the GPU takes),
+        // which leaves room for such pictures and changes no byte of the
+        // stream. HEVC and AV1 keep the encode size: the maximum enters
+        // their encoding (AV1 writes it into the sequence header); HEVC's
+        // output already holds pictures over one raw frame, and AV1 reports
+        // a picture too large for its buffer as an error.
+        let (mut max_width, mut max_height) = (config.width, config.height);
+        if config.codec == Codec::H264 {
+            if let Ok(caps) = self.capabilities(config.codec) {
+                max_width = config
+                    .width
+                    .saturating_mul(2)
+                    .min(caps.max_width())
+                    .max(config.width);
+                max_height = config
+                    .height
+                    .saturating_mul(2)
+                    .min(caps.max_height())
+                    .max(config.height);
+            }
+        }
+        params.maxEncodeWidth = max_width;
+        params.maxEncodeHeight = max_height;
         params.frameRateNum = config.frame_rate.0;
         params.frameRateDen = config.frame_rate.1;
         // The driver decides picture types and reorders for B-frames.
@@ -761,7 +790,9 @@ impl Session {
     ) -> Result<bool, Error> {
         let init = self.initialized()?;
         let encode = entry!(self, nvEncEncodePicture)?;
-        let mut params = Box::new(NV_ENC_PIC_PARAMS::ZERO);
+        // On the stack (3,360 bytes): a `Box` here was a heap allocation
+        // per frame.
+        let mut params = NV_ENC_PIC_PARAMS::ZERO;
         params.version = abi::NV_ENC_PIC_PARAMS_VER;
         params.inputWidth = init.width;
         params.inputHeight = init.height;
@@ -807,7 +838,7 @@ impl Session {
         // the buffer releases neither before the output is read or the
         // session is flushed.
         let status = time(Stage::Encode, || unsafe {
-            encode(self.encoder.as_ptr(), &mut *params)
+            encode(self.encoder.as_ptr(), &mut params)
         });
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
@@ -902,6 +933,11 @@ pub(crate) struct InputSurface<'s> {
 }
 
 impl<'s> InputSurface<'s> {
+    /// The session the surface belongs to.
+    pub(crate) fn session(&self) -> &'s Session {
+        self.session
+    }
+
     /// The row pitch of the device memory, in bytes.
     pub(crate) fn pitch(&self) -> u32 {
         self.pitch
@@ -931,6 +967,17 @@ impl<'s> InputSurface<'s> {
             }
         };
         let row = width * bytes;
+        if y_pitch == uv_pitch {
+            // One buffer holding the luma rows and then the chroma rows at
+            // one pitch (what `Frame::from_nv12` and `from_p010` make):
+            // one driver call for both planes instead of two.
+            if let Some(result) = self
+                .buffer
+                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height)
+            {
+                return result;
+            }
+        }
         self.buffer
             .copy_rows_from_host(frame.y, y_pitch, 0, row, height)?;
         self.buffer
@@ -1074,6 +1121,11 @@ pub(crate) struct BitstreamBuffer<'s> {
 }
 
 impl<'s> BitstreamBuffer<'s> {
+    /// The session the buffer belongs to.
+    pub(crate) fn session(&self) -> &'s Session {
+        self.session
+    }
+
     /// Submits one mapped picture for encoding into this buffer. The
     /// mapping moves in and stays until the output has been read
     /// ([`BitstreamBuffer::take_input`]).
@@ -1118,7 +1170,8 @@ impl<'s> BitstreamBuffer<'s> {
             });
         }
         let lock = entry!(self.session, nvEncLockBitstream)?;
-        let mut params = Box::new(NV_ENC_LOCK_BITSTREAM::ZERO);
+        // On the stack (1,552 bytes), not a heap allocation per frame.
+        let mut params = NV_ENC_LOCK_BITSTREAM::ZERO;
         params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
         params.outputBitstream = self.buffer.as_ptr();
         let _current = self.session.cuda.make_current()?;
@@ -1128,7 +1181,7 @@ impl<'s> BitstreamBuffer<'s> {
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
         let status = time(Stage::Lock, || unsafe {
-            lock(self.session.encoder.as_ptr(), &mut *params)
+            lock(self.session.encoder.as_ptr(), &mut params)
         });
         self.session.check("nvEncLockBitstream", status)?;
         // The picture is out: the driver is done with this buffer and with

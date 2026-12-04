@@ -108,6 +108,23 @@ impl Encoder {
         match self.never {}
     }
 
+    /// Takes the next encoded picture, lent to `f` without a copy.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet_with<R>(
+        &mut self,
+        _f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        match self.never {}
+    }
+
+    /// Hands a packet's buffer back for reuse.
+    pub fn recycle_packet(&mut self, _packet: Packet) {
+        match self.never {}
+    }
+
     /// Sends one frame and takes one packet if one is ready.
     ///
     /// # Errors

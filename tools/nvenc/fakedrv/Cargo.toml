@@ -1,0 +1,21 @@
+[package]
+name = "nvenc_fakedrv"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Developer instrument: a stand-in for libnvidia-encode.so.1 and libcuda.so.1 with trivial in-process behaviour, so that callgrind can count rusty_nvenc's own instructions exactly. Never part of the build."
+
+# Not a member of the repository's workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+# Only for the ABI types (`rusty_nvenc::abi` is public and proven against
+# the C header).
+rusty_nvenc = { path = "../../../crates/rusty_nvenc" }
+
+[profile.release]
+panic = "abort"

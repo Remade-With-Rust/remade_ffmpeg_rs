@@ -169,7 +169,7 @@ pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 pub use config::Fault;
 pub use config::{
     Av1Color, Av1Options, Config, EntropyCoding, Frame, H264Options, HevcOptions, P010Frame,
-    Packet, PictureType, PixelFormat, RateControl, Sample,
+    Packet, PacketRef, PictureType, PixelFormat, RateControl, Sample,
 };
 pub use error::{Error, Status};
 pub use loader::Driver;

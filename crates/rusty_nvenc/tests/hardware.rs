@@ -407,6 +407,138 @@ fn the_same_input_gives_the_same_bytes() {
     assert!(third.len() < first.len(), "QP 30 is smaller than QP 22");
 }
 
+/// Pictures that code larger than a raw frame (full-range noise at QP 10,
+/// at 1080p) come out whole and decode, for H.264 and HEVC.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn pictures_larger_than_a_raw_frame_come_out_whole() {
+    let (w, h) = (1920u32, 1080u32);
+    let raw = (w * h * 3 / 2) as usize;
+    let mut seed = 0x9e37_79b9u32;
+    let frames: Vec<Vec<u8>> = (0..4)
+        .map(|_| {
+            (0..raw)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 24) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let mut h264 = Config::h264(w, h);
+    h264.rate_control = RateControl::const_qp(10);
+    let mut hevc = Config::hevc(w, h);
+    hevc.rate_control = RateControl::const_qp(10);
+    for (name, mut config) in [("h264", h264), ("hevc", hevc)] {
+        config.gop_length = Some(30);
+        config.b_frames = Some(0);
+        let mut encoder = Encoder::new(&config).expect("encoder");
+        let mut packets = Vec::new();
+        for (i, data) in frames.iter().enumerate() {
+            let frame = Frame::from_nv12(data, w, h, i as u64).expect("frame");
+            if let Some(p) = encoder.encode(&frame).expect("encode") {
+                packets.push(p);
+            }
+        }
+        encoder.finish().expect("finish");
+        while let Some(p) = encoder.receive_packet().expect("drain") {
+            packets.push(p);
+        }
+        assert_eq!(packets.len(), frames.len(), "{name}");
+        let largest = packets.iter().map(|p| p.data.len()).max().unwrap_or(0);
+        assert!(
+            largest > raw,
+            "{name}: the test must reach pictures over one raw frame ({largest} <= {raw})"
+        );
+        if name == "h264" {
+            // A cut-short picture still decodes without an error, with the
+            // missing part concealed, so the check is the pixels: at QP 10
+            // every picture must match its source closely.
+            let decoded = rusty_h264::Decoder::new()
+                .decode_stream(&stream(&packets))
+                .expect("rusty_h264 decodes the oversized pictures");
+            assert_eq!(decoded.len(), frames.len());
+            let luma = (w * h) as usize;
+            for (i, (f, src)) in decoded.iter().zip(&frames).enumerate() {
+                let y = psnr(&src[..luma], &f.y);
+                assert!(
+                    y > 30.0,
+                    "h264 picture {i}: luma PSNR {y:.2} dB, the picture is not whole"
+                );
+            }
+        }
+    }
+}
+
+/// `receive_packet_with` lends exactly the packets `receive_packet` hands
+/// out: same bytes, same timestamps and metadata, same order, for each
+/// codec with B-frames (decode timestamps differ from presentation ones).
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn borrowed_packets_are_the_owned_packets() {
+    type Meta = (Vec<u8>, u64, i64, u64, bool, PictureType, u32, u32);
+    let clip = clip(FRAMES);
+    let mut h264 = config();
+    h264.b_frames = Some(2);
+    let mut hevc = hevc_config();
+    hevc.b_frames = Some(2);
+    let mut av1 = av1_config();
+    av1.b_frames = Some(2);
+    for (name, config) in [("h264", h264), ("hevc", hevc), ("av1", av1)] {
+        let owned: Vec<Meta> = encode(&config, &clip)
+            .expect("owned encode")
+            .into_iter()
+            .map(|p| {
+                let meta = (
+                    p.pts,
+                    p.dts,
+                    p.duration,
+                    p.keyframe,
+                    p.picture_type,
+                    p.frame_index,
+                    p.average_qp,
+                );
+                (
+                    p.data, meta.0, meta.1, meta.2, meta.3, meta.4, meta.5, meta.6,
+                )
+            })
+            .collect();
+        let mut encoder = Encoder::new(&config).expect("encoder");
+        let lend = |p: rusty_nvenc::PacketRef<'_>| -> Meta {
+            (
+                p.data.to_vec(),
+                p.pts,
+                p.dts,
+                p.duration,
+                p.keyframe,
+                p.picture_type,
+                p.frame_index,
+                p.average_qp,
+            )
+        };
+        let mut borrowed = Vec::new();
+        for (i, data) in clip.iter().enumerate() {
+            let mut frame = Frame::from_nv12(data, WIDTH, HEIGHT, 100 + i as u64).expect("frame");
+            frame.duration = 1;
+            encoder.send_frame(&frame).expect("send");
+            if let Some(m) = encoder.receive_packet_with(lend).expect("receive") {
+                borrowed.push(m);
+            }
+        }
+        encoder.finish().expect("finish");
+        while let Some(m) = encoder.receive_packet_with(lend).expect("drain") {
+            borrowed.push(m);
+        }
+        assert_eq!(owned.len(), FRAMES, "{name}: one packet per frame");
+        assert!(
+            owned == borrowed,
+            "{name}: borrowed packets differ from owned ones"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs an NVIDIA GPU and driver"]
 fn parameter_sets_match_the_stream() {

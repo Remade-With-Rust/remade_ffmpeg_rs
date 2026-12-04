@@ -832,6 +832,32 @@ pub struct Packet {
     pub average_qp: u32,
 }
 
+/// An encoded picture borrowed from the driver's output buffer, as handed to
+/// the closure of `Encoder::receive_packet_with`. The fields are those of
+/// [`Packet`], with `data` borrowed instead of owned: it is valid only
+/// inside the closure, and copying it out costs what
+/// `Encoder::receive_packet` would have cost.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PacketRef<'a> {
+    /// The bitstream, read straight from the driver's buffer.
+    pub data: &'a [u8],
+    /// As [`Packet::pts`].
+    pub pts: u64,
+    /// As [`Packet::dts`].
+    pub dts: i64,
+    /// As [`Packet::duration`].
+    pub duration: u64,
+    /// As [`Packet::keyframe`].
+    pub keyframe: bool,
+    /// As [`Packet::picture_type`].
+    pub picture_type: PictureType,
+    /// As [`Packet::frame_index`].
+    pub frame_index: u32,
+    /// As [`Packet::average_qp`].
+    pub average_qp: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

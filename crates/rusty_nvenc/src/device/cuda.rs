@@ -22,6 +22,7 @@
 //! the guard drops, also on unwind. So [`CudaContext`] is `Send` and `Sync`,
 //! and it does not matter which thread created it, uses it or drops it.
 
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -300,14 +301,29 @@ impl CudaContext {
 
     /// Makes this context current on the calling thread until the guard
     /// drops, which restores the thread's previous context.
+    ///
+    /// Inside another guard of the same context on the same thread it is
+    /// free: the context is already on top of the thread's stack (guards
+    /// nest as scopes do), so nothing is pushed and the inner guard pops
+    /// nothing. That lets one guard around a whole frame stand for the
+    /// guards of every call made inside it.
     pub(crate) fn make_current(&self) -> Result<CurrentGuard<'_>, Error> {
+        let context = self.context.as_ptr();
+        if PUSHED.with(Cell::get) == context {
+            return Ok(CurrentGuard {
+                cuda: self,
+                previous: None,
+                _not_send: PhantomData,
+            });
+        }
         // SAFETY: `self.context` is a live context (destroyed only in `drop`).
         let code = time(Stage::ContextPush, || unsafe {
-            (self.api.ctx_push)(self.context.as_ptr())
+            (self.api.ctx_push)(context)
         });
         check("cuCtxPushCurrent_v2", code)?;
         Ok(CurrentGuard {
             cuda: self,
+            previous: Some(PUSHED.with(|pushed| pushed.replace(context))),
             _not_send: PhantomData,
         })
     }
@@ -376,17 +392,33 @@ impl core::fmt::Debug for CudaContext {
     }
 }
 
+thread_local! {
+    /// The context the innermost live [`CurrentGuard`] of this thread pushed
+    /// (null when none is live). While it is set, that context is on top of
+    /// the thread's context stack: guards nest as scopes do, and every push
+    /// a guard makes is popped, and this restored, when it drops.
+    static PUSHED: Cell<CuContext> = const { Cell::new(core::ptr::null_mut()) };
+}
+
 /// Keeps a [`CudaContext`] current on the thread that made the guard; pops
 /// it on drop.
 ///
 /// It is not `Send`: the pop must happen on the thread that pushed.
 pub(crate) struct CurrentGuard<'a> {
     cuda: &'a CudaContext,
+    /// What [`PUSHED`] held before this guard pushed; `None` when an outer
+    /// guard had already made the context current and this one pushed
+    /// nothing.
+    previous: Option<CuContext>,
     _not_send: PhantomData<*mut ()>,
 }
 
 impl Drop for CurrentGuard<'_> {
     fn drop(&mut self) {
+        let Some(previous) = self.previous else {
+            return;
+        };
+        PUSHED.with(|pushed| pushed.set(previous));
         let mut popped: CuContext = core::ptr::null_mut();
         // SAFETY: writes one `CUcontext` through a pointer to a live local.
         // This runs on the thread that pushed (the guard is not `Send`), and
@@ -482,6 +514,69 @@ impl DeviceBuffer<'_> {
             (self.cuda.api.memcpy_2d)(&copy)
         });
         check("cuMemcpy2D_v2", code)
+    }
+
+    /// Copies a 4:2:0 picture whose two planes sit one after the other in
+    /// host memory at one pitch (`uv` starts exactly `luma_rows` pitches
+    /// after `y`) with ONE driver call: `luma_rows` rows from `y`, then
+    /// `luma_rows / 2` rows from `uv`, into buffer rows from 0.
+    ///
+    /// `None` when the planes are not laid out that way or anything does
+    /// not fit; the caller then copies each plane with
+    /// [`DeviceBuffer::copy_rows_from_host`], which reports any error.
+    pub(crate) fn copy_adjacent_planes_from_host<T: Sample>(
+        &mut self,
+        y: &[T],
+        uv: &[T],
+        pitch: usize,
+        width_bytes: usize,
+        luma_rows: usize,
+    ) -> Option<Result<(), Error>> {
+        let chroma_rows = luma_rows / 2;
+        let rows = luma_rows.checked_add(chroma_rows)?;
+        let fits = width_bytes <= self.width_bytes && rows <= self.rows;
+        let y_needed = host_bytes_needed(pitch, width_bytes, luma_rows)?;
+        let uv_needed = host_bytes_needed(pitch, width_bytes, chroma_rows)?;
+        let adjacent = (y.as_ptr() as usize)
+            .checked_add(luma_rows.checked_mul(pitch)?)
+            .is_some_and(|end| end == uv.as_ptr() as usize);
+        if !fits
+            || !adjacent
+            || core::mem::size_of_val(y) < y_needed
+            || core::mem::size_of_val(uv) < uv_needed
+        {
+            return None;
+        }
+        let mut copy = CUDA_MEMCPY2D::ZERO;
+        copy.srcMemoryType = abi::CU_MEMORYTYPE_HOST;
+        copy.srcHost = y.as_ptr().cast();
+        copy.srcPitch = pitch;
+        copy.dstMemoryType = abi::CU_MEMORYTYPE_DEVICE;
+        copy.dstDevice = self.ptr;
+        copy.dstPitch = self.pitch;
+        copy.WidthInBytes = width_bytes;
+        copy.Height = rows;
+        let _current = match self.cuda.make_current() {
+            Ok(current) => current,
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: `copy` has the layout `cuMemcpy2D` expects (proven in
+        // `abi::layout`). The driver reads `width_bytes` bytes at
+        // `y + r * pitch` for each row `r < rows`, and nothing else. For
+        // `r < luma_rows` those bytes lie inside `y` (its length covers
+        // `(luma_rows - 1) * pitch + width_bytes`, checked above). For the
+        // rest, `y + r * pitch` is `uv + (r - luma_rows) * pitch` (`uv`
+        // starts exactly `luma_rows * pitch` bytes after `y`, checked
+        // above), so they lie inside `uv` (its length covers
+        // `(chroma_rows - 1) * pitch + width_bytes`). Both slices stay
+        // borrowed for the whole synchronous call; the bytes between the
+        // end of a luma row and the next row are never read. Rows
+        // `0..rows` of this buffer exist and are at least `width_bytes`
+        // wide (checked above). The context is current (guard above).
+        let code = time(Stage::Upload, || unsafe {
+            (self.cuda.api.memcpy_2d)(&copy)
+        });
+        Some(check("cuMemcpy2D_v2", code))
     }
 }
 

@@ -99,6 +99,9 @@ pub struct Encoder {
     in_flight: Vec<(u32, u64, u64)>,
     /// The decode timestamps of the packets still to come out.
     timestamps: DecodeTimestamps,
+    /// Packet buffers handed back with [`Encoder::recycle_packet`], reused
+    /// (cleared) for the next packets instead of allocating.
+    spare: Vec<Vec<u8>>,
     /// The pool. The `'static` is not real: every slot borrows `*session`.
     /// Declared before `session` and emptied first in `drop`.
     slots: Vec<Slot<'static>>,
@@ -212,6 +215,7 @@ impl Encoder {
             } else {
                 init.b_frames
             }),
+            spare: Vec::new(),
             slots: Vec::with_capacity(slot_count),
             session,
             width: init.width,
@@ -431,6 +435,10 @@ impl Encoder {
                 reason: "an input surface on the free list was not idle",
             });
         };
+        // One context push for the upload, the map and the encode, instead
+        // of one each. If it fails, each call pushes (and reports) on its
+        // own, as without it.
+        let _current = surface.session().cuda().make_current().ok();
         if let Err(e) = surface.upload(frame) {
             slot.idle = Some(surface);
             return Err(e);
@@ -465,6 +473,72 @@ impl Encoder {
     ///
     /// [`Error::Driver`] or [`Error::Cuda`] if reading the output fails.
     pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
+        self.next_packet(|p, spare| Packet {
+            data: time(Stage::PacketCopy, || match spare.pop() {
+                Some(mut data) => {
+                    data.clear();
+                    data.extend_from_slice(p.data);
+                    data
+                }
+                None => p.data.to_vec(),
+            }),
+            pts: p.pts,
+            dts: p.dts,
+            duration: p.duration,
+            keyframe: p.keyframe,
+            picture_type: p.picture_type,
+            frame_index: p.frame_index,
+            average_qp: p.average_qp,
+        })
+    }
+
+    /// Takes the next encoded picture, as
+    /// [`receive_packet`](Encoder::receive_packet) does, but lends it to `f`
+    /// straight from the driver's output buffer instead of copying it into
+    /// a new [`Packet`]: no copy and no allocation. Returns what `f`
+    /// returns, or `Ok(None)` (without calling `f`) when nothing is due.
+    ///
+    /// Use it when the bytes go straight somewhere else (a file, a socket,
+    /// a muxer's buffer): the caller's own write is then the only copy. The
+    /// driver's buffer stays locked while `f` runs, and the input surface
+    /// of that picture comes back for the next frame only when `f` returns,
+    /// so keep `f` short.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut encoder = Encoder::new(&Config::h264(1280, 720))?;
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// use std::io::Write;
+    /// let mut out = std::fs::File::create("out.h264")?;
+    /// for i in 0..60 {
+    ///     encoder.send_frame(&Frame::from_nv12(&nv12, 1280, 720, i)?)?;
+    ///     if let Some(written) = encoder.receive_packet_with(|p| out.write_all(p.data))? {
+    ///         written?;
+    ///     }
+    /// }
+    /// encoder.finish()?;
+    /// while let Some(written) = encoder.receive_packet_with(|p| out.write_all(p.data))? {
+    ///     written?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`receive_packet`](Encoder::receive_packet).
+    pub fn receive_packet_with<R>(
+        &mut self,
+        f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.next_packet(|p, _| f(p))
+    }
+
+    fn next_packet<R>(
+        &mut self,
+        f: impl FnOnce(crate::PacketRef<'_>, &mut Vec<Vec<u8>>) -> R,
+    ) -> Result<Option<R>, Error> {
         // The newest announced pictures are the ones the GPU is still
         // encoding. Locking one of those blocks until it is done, and the
         // GPU then idles while the caller uploads the next frame; holding
@@ -482,7 +556,13 @@ impl Encoder {
             return Ok(None);
         };
         let slot = &mut self.slots[index];
+        // One context push for the lock, the unlock and the unmap, instead
+        // of one each. If it fails, each call pushes (and reports) on its
+        // own, as without it.
+        let _current = slot.output.session().cuda().make_current().ok();
         let in_flight = &mut self.in_flight;
+        let spare = &mut self.spare;
+        let timestamps = &mut self.timestamps;
         let packet = slot.output.lock().and_then(|locked| {
             // The driver echoes the frame index it was given as a timestamp.
             let position = in_flight
@@ -497,17 +577,17 @@ impl Encoder {
                 });
             };
             let (frame_index, pts, duration) = in_flight.swap_remove(position);
-            Ok(Packet {
-                data: time(Stage::PacketCopy, || locked.data().to_vec()),
+            let p = crate::PacketRef {
+                data: locked.data(),
                 pts,
-                // Set below, once the lock is known to have worked.
-                dts: 0,
+                dts: timestamps.next(),
                 duration,
                 keyframe: locked.picture_type == PictureType::Idr,
                 picture_type: locked.picture_type,
                 frame_index,
                 average_qp: locked.average_qp,
-            })
+            };
+            Ok(f(p, spare))
         });
         // With the picture read, the surface comes back for the next frame.
         // If the lock failed the driver may still hold it: it stays where
@@ -517,10 +597,38 @@ impl Encoder {
         if slot.idle.is_some() {
             self.free.push(index);
         }
-        let mut packet = packet?;
-        packet.dts = self.timestamps.next();
+        let packet = packet?;
         self.packets_out = self.packets_out.wrapping_add(1);
         Ok(Some(packet))
+    }
+
+    /// Hands a packet back once its bytes have been used, so that its buffer
+    /// holds the next packet [`receive_packet`](Encoder::receive_packet)
+    /// returns instead of a new allocation. Optional: a packet that is
+    /// simply dropped costs one allocation per packet, nothing else.
+    ///
+    /// At most one buffer per input surface is kept; any more are dropped.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame};
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// # let mut encoder = Encoder::new(&Config::h264(1280, 720))?;
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// let mut out = std::io::sink();
+    /// for i in 0..60 {
+    ///     let frame = Frame::from_nv12(&nv12, 1280, 720, i)?;
+    ///     if let Some(packet) = encoder.encode(&frame)? {
+    ///         std::io::Write::write_all(&mut out, &packet.data).unwrap();
+    ///         encoder.recycle_packet(packet);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn recycle_packet(&mut self, packet: Packet) {
+        if self.spare.len() < self.slots.len() {
+            self.spare.push(packet.data);
+        }
     }
 
     /// Sends one frame and takes one packet if one is ready:
