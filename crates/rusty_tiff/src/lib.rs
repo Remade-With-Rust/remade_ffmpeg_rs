@@ -54,7 +54,8 @@ pub mod tags;
 mod value;
 
 pub use decoder::{
-    f16_to_f32, ColorType, DecodeWarning, Decoder, DecodingResult, ImageInfo, Limits, SampleKind,
+    f16_to_f32, ColorType, DecodeWarning, Decoder, DecodingResult, ImageInfo, JpegConcealment,
+    Limits, SampleKind,
 };
 pub use encoder::TiffEncoder;
 pub use error::{TiffError, TiffResult};

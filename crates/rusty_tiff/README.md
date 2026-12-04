@@ -224,6 +224,18 @@ mode with no warnings. On 32,639 damaged copies of fax TIFFs (cut and
 bit-flipped) the lenient output equals libtiff 4.7's pixel for pixel in all
 but 41, each a strip whose only EOL code was destroyed (see #267 for the tables).
 
+A damaged JPEG strip or tile (compression 7) decodes with what `rusty_jpeg`
+recovers. `Limits::jpeg_concealment` chooses how the part it cannot decode is
+filled: `JpegConcealment::Grey` (the default, libjpeg-turbo's mid-grey) or
+`JpegConcealment::CarryDc` (each missing block flat at the last decoded colour).
+
+A tag stored twice in one IFD is usually a bit flip in a tag number. TIFF
+requires entries in ascending tag order, so a copy that is out of order with
+its neighbours is ignored and the last remaining copy is used: the real entry
+survives the flip, where keeping the first or last copy each loses it in some
+case. `Ifd::is_sorted()` and `Ifd::duplicate_tags()` let a caller tell
+(libtiff warns "tags are not sorted in ascending order").
+
 ## Scope
 
 | | Decode | Encode |

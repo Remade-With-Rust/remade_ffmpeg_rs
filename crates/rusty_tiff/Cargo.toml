@@ -36,7 +36,7 @@ bytemuck = "1"
 # uninitialised (as flate2 1.1.11 did; 1.1.9 zero-filled the rest of the
 # image on every strip: 101 ms against 26 ms on 1024 one-row strips).
 rusty_zlib = "0.1.4"
-rusty_jpeg = { version = "0.5", optional = true }
+rusty_jpeg = { version = "0.5.1", optional = true }
 
 [dev-dependencies]
 # Bench/example roots only (project convention, see CLAUDE.md): every
