@@ -206,6 +206,22 @@ of the tree, or of the clip path, mask or pattern it is in, including the
 needs nothing from the painted element is one `Arc` for all of its uses, so
 a renderer can cache its tile by address.
 
+### Walking every node, and every definition once
+
+`Node::abs_transform()` works on every kind of node, images included (an
+image is drawn at `0,0` at its intrinsic size, so its transform maps its
+pixels to the root). `Node::subroots(|root| ...)` calls back with every root
+a node draws through without owning it, in drawing order: the `feImage`
+contents of a group's filters, every link of its clip-path and mask chains,
+the patterns of a path's fill and stroke (in paint order), an embedded SVG
+image's tree, and a text's outlines. `SubRoot::root()` gives the group to
+walk next. The tree-level lists `Tree::clip_paths()`, `masks()`,
+`patterns()`, `filters()`, `linear_gradients()` and `radial_gradients()` hold
+each definition once, as an `Arc` that is the same one at every use, so
+`Arc::ptr_eq` tells "one mask used twice" from two masks. A definition in
+`objectBoundingBox` units is resolved per element and listed per resolution,
+as in usvg. The lists are collected without recursion.
+
 ## Writing SVG
 
 `Tree::to_svg_string` writes the tree back with every style resolved. All 1718
@@ -245,6 +261,30 @@ skipped (resvg instead fails the whole document); clip-path, mask and pattern
 cycles are broken. Embedded documents share the limits of the one around them
 and nest 8 deep. By default only `data:` image URIs are loaded: no file or
 network access. `Tree::skipped` says what was left out.
+
+## Cancelling
+
+`Options::interrupt` takes an `Interrupt` (a flag, `Interrupt::from_flag`, or
+any cheap closure, `Interrupt::new`). It is passed to `rusty_xml`'s
+`ParseSettings::with_interrupt`, polled every 64 elements while the tree is
+built, and polled between nodes and between filter primitives while
+rendering. A parse that sees it fire fails with `Error::Interrupted`; a
+render stops drawing and keeps what it drew. The tree keeps the interrupt for
+its renders, and `Tree::set_interrupt` replaces it.
+
+## No panics
+
+Parsing (`Tree::from_data`, `Tree::from_str`), rendering (`render`,
+`render_node`), writing (`Tree::to_svg_string`) and the tree accessors do not
+panic on any input: hostile input gives an error, or a tree that leaves out
+what is over a limit. This is the contract; a panic is a bug (please report
+it with the file). It is backed by the hostile-input tests, a deterministic
+byte-mutation run over the corpus on every `cargo test`
+(`RSVG_FUZZ_DIR` / `RSVG_FUZZ_ITERS` widen it), and three cargo-fuzz targets
+in `fuzz/` (`parse`, `render`, `walk`), run on Linux or WSL:
+`cargo +nightly fuzz run render -- -max_total_time=600`. A caller may keep a
+`catch_unwind` as a backstop. Allocation failure still aborts, as everywhere
+in Rust's standard library; the limits above bound what is allocated.
 
 ## Linked images and nested documents
 

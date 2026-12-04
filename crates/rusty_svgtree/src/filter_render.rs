@@ -290,7 +290,7 @@ fn run<'a>(
     };
     for (i, primitive) in filter.primitives.iter().enumerate() {
         let image = if plan.needed[i] {
-            if !ctx.spend_filter_work(work(&primitive.kind, pixels)) {
+            if ctx.stop() || !ctx.spend_filter_work(work(&primitive.kind, pixels)) {
                 return None;
             }
             Some(run_primitive(primitive, ctx, ts, &mut run)?)

@@ -1,0 +1,52 @@
+# cargo-fuzz harness for rusty_svgtree's untrusted-input entry points: the
+# targets that back the crate's no-panic contract (see the crate docs).
+# Detached from the parent workspace (its own empty [workspace] table) so
+# libfuzzer-sys never enters the normal build or the cargo-deny graph.
+# libFuzzer needs clang's sanitizer runtime, so run on Linux/macOS (WSL works):
+#
+#   cargo +nightly fuzz run parse -- -max_total_time=600
+#   cargo +nightly fuzz run render -- -max_total_time=600
+#   cargo +nightly fuzz run walk -- -max_total_time=600
+#
+# Seeds: the documents of ../tests/corpus.
+[package]
+name = "rusty_svgtree-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rusty_svgtree = { path = "..", features = ["text"] }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "render"
+path = "fuzz_targets/render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "walk"
+path = "fuzz_targets/walk.rs"
+test = false
+doc = false
+bench = false
+
+# Overflow checks on: an arithmetic overflow on hostile input is a finding too.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
+# Detach from the parent workspace.
+[workspace]

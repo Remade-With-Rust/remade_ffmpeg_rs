@@ -59,10 +59,239 @@ impl Node {
         }
     }
 
+    /// The node's transform relative to the root (of the tree, or of the
+    /// clip path, mask, pattern or `feImage` it is in), for every kind of
+    /// node. A group's includes its own [`Group::transform`]; a path, image
+    /// or text is drawn in its parent group's coordinates, so theirs is the
+    /// parent's. An image is drawn at `0,0` at its intrinsic
+    /// [`Image::size`], so this maps its pixels (or an SVG image's user
+    /// units) to the root.
+    pub fn abs_transform(&self) -> Transform {
+        match self {
+            Node::Group(g) => g.abs_transform,
+            Node::Path(p) => p.abs_transform,
+            Node::Image(i) => i.abs_transform,
+            Node::Text(t) => t.abs_transform,
+        }
+    }
+
+    /// Calls `f` with every root the node draws through without owning it,
+    /// in drawing order: for a group, the `feImage` contents of its filters
+    /// (filters are applied first), then every link of its clip-path chain
+    /// (the clip path, the clip path on that clip path, and so on), then
+    /// every link of its mask chain; for a path, the patterns of its fill
+    /// and stroke, in its paint order; for an image, an embedded SVG
+    /// document; for text, its laid-out outlines.
+    ///
+    /// The roots are not walked: a walker that wants every node calls this
+    /// again on the nodes of each root (see [`SubRoot::root`]). A shared
+    /// definition is passed once per use; [`Arc::ptr_eq`] on the
+    /// [`Tree`](crate::Tree) resource lists tells uses of one definition
+    /// apart from copies.
+    pub fn subroots<'a>(&'a self, mut f: impl FnMut(SubRoot<'a>)) {
+        match self {
+            Node::Group(g) => {
+                for filter in &g.filters {
+                    for p in &filter.primitives {
+                        if let crate::filter::Kind::Image(i) = &p.kind {
+                            f(SubRoot::FilterImage(i));
+                        }
+                    }
+                }
+                let mut clip = g.clip_path.as_deref();
+                while let Some(c) = clip {
+                    f(SubRoot::ClipPath(c));
+                    clip = c.clip_path.as_deref();
+                }
+                let mut mask = g.mask.as_deref();
+                while let Some(m) = mask {
+                    f(SubRoot::Mask(m));
+                    mask = m.mask.as_deref();
+                }
+            }
+            Node::Path(p) => {
+                let fill = p.fill.as_ref().map(|f| &f.paint);
+                let stroke = p.stroke.as_ref().map(|s| &s.paint);
+                let order = match p.paint_order {
+                    PaintOrder::FillAndStroke => [fill, stroke],
+                    PaintOrder::StrokeAndFill => [stroke, fill],
+                };
+                for paint in order.into_iter().flatten() {
+                    if let Paint::Pattern(pat) = paint {
+                        f(SubRoot::Pattern(pat));
+                    }
+                }
+            }
+            Node::Image(i) => {
+                if let ImageKind::Svg(tree) = &i.kind {
+                    f(SubRoot::SvgImage(tree));
+                }
+            }
+            Node::Text(t) => {
+                if let Some(g) = t.flattened.as_deref() {
+                    f(SubRoot::TextOutline(g));
+                }
+            }
+        }
+    }
+
     /// Whether the node is in the tree but has nothing to draw (text that
     /// was not laid out).
     pub(crate) fn is_inert(&self) -> bool {
         matches!(self, Node::Text(t) if t.flattened.is_none())
+    }
+}
+
+/// A root a node draws through without owning it (see [`Node::subroots`]).
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum SubRoot<'a> {
+    /// A clip path (one link of a clip-path chain).
+    ClipPath(&'a ClipPath),
+    /// A mask (one link of a mask chain).
+    Mask(&'a Mask),
+    /// The pattern a fill or stroke paints with.
+    Pattern(&'a Pattern),
+    /// The content of an `feImage` primitive.
+    FilterImage(&'a crate::filter::Image),
+    /// An SVG document embedded as an image. Its nodes' transforms are
+    /// relative to its own root; its resources are in its own lists.
+    SvgImage(&'a crate::Tree),
+    /// The paths (and colour-glyph images) a laid-out text draws:
+    /// [`Text::flattened`](crate::text::Text::flattened).
+    TextOutline(&'a Group),
+}
+
+impl<'a> SubRoot<'a> {
+    /// The group of nodes this root draws.
+    pub fn root(&self) -> &'a Group {
+        match *self {
+            SubRoot::ClipPath(c) => &c.root,
+            SubRoot::Mask(m) => &m.root,
+            SubRoot::Pattern(p) => &p.root,
+            SubRoot::FilterImage(i) => &i.root,
+            SubRoot::SvgImage(t) => t.root(),
+            SubRoot::TextOutline(g) => g,
+        }
+    }
+}
+
+/// The shared definitions of a tree, each once (see
+/// [`Tree::clip_paths`](crate::Tree::clip_paths)).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resources {
+    pub clip_paths: Vec<Arc<ClipPath>>,
+    pub masks: Vec<Arc<Mask>>,
+    pub patterns: Vec<Arc<Pattern>>,
+    pub filters: Vec<Arc<Filter>>,
+    pub linear_gradients: Vec<Arc<LinearGradient>>,
+    pub radial_gradients: Vec<Arc<RadialGradient>>,
+}
+
+impl Resources {
+    /// Collects every definition reachable from `root` (inside clip paths,
+    /// masks, patterns, `feImage` contents and text outlines too, not inside
+    /// embedded documents), once each, in the order a pre-order walk meets
+    /// them. Iterative: the stack does not grow with the tree's depth.
+    pub(crate) fn collect(root: &Group) -> Resources {
+        use std::collections::HashSet;
+        fn first<T>(seen: &mut HashSet<usize>, a: &Arc<T>) -> bool {
+            seen.insert(Arc::as_ptr(a) as *const () as usize)
+        }
+        fn paint<'a>(
+            p: &'a Paint,
+            r: &mut Resources,
+            seen: &mut HashSet<usize>,
+            later: &mut Vec<&'a Group>,
+        ) {
+            match p {
+                Paint::Color(_) => {}
+                Paint::LinearGradient(g) => {
+                    if first(seen, g) {
+                        r.linear_gradients.push(g.clone());
+                    }
+                }
+                Paint::RadialGradient(g) => {
+                    if first(seen, g) {
+                        r.radial_gradients.push(g.clone());
+                    }
+                }
+                Paint::Pattern(pat) => {
+                    if first(seen, pat) {
+                        r.patterns.push(pat.clone());
+                        later.push(&pat.root);
+                    }
+                }
+            }
+        }
+        let mut r = Resources::default();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&Group> = vec![root];
+        while let Some(g) = stack.pop() {
+            let mut later: Vec<&Group> = Vec::new();
+            for filter in &g.filters {
+                if first(&mut seen, filter) {
+                    r.filters.push(filter.clone());
+                    for p in &filter.primitives {
+                        if let crate::filter::Kind::Image(i) = &p.kind {
+                            later.push(&i.root);
+                        }
+                    }
+                }
+            }
+            let mut clip = g.clip_path.as_ref();
+            while let Some(c) = clip {
+                if first(&mut seen, c) {
+                    r.clip_paths.push(c.clone());
+                    later.push(&c.root);
+                }
+                clip = c.clip_path.as_ref();
+            }
+            let mut mask = g.mask.as_ref();
+            while let Some(m) = mask {
+                if first(&mut seen, m) {
+                    r.masks.push(m.clone());
+                    later.push(&m.root);
+                }
+                mask = m.mask.as_ref();
+            }
+            for child in &g.children {
+                match child {
+                    Node::Group(c) => later.push(c),
+                    Node::Path(p) => {
+                        for pt in [
+                            p.fill.as_ref().map(|f| &f.paint),
+                            p.stroke.as_ref().map(|s| &s.paint),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            paint(pt, &mut r, &mut seen, &mut later);
+                        }
+                    }
+                    Node::Image(_) => {}
+                    Node::Text(t) => {
+                        for span in t.chunks.iter().flat_map(|c| &c.spans) {
+                            for pt in [
+                                span.fill.as_ref().map(|f| &f.paint),
+                                span.stroke.as_ref().map(|s| &s.paint),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                paint(pt, &mut r, &mut seen, &mut later);
+                            }
+                        }
+                        if let Some(f) = t.flattened.as_deref() {
+                            later.push(f);
+                        }
+                    }
+                }
+            }
+            // Pre-order: the first found is walked first.
+            stack.extend(later.into_iter().rev());
+        }
+        r
     }
 }
 
@@ -703,6 +932,8 @@ pub enum ImageKind {
 #[derive(Clone, Debug)]
 pub struct Image {
     pub(crate) id: String,
+    /// Its parent group's absolute transform (see [`Node::abs_transform`]).
+    pub(crate) abs_transform: Transform,
     pub(crate) visible: bool,
     pub(crate) size: Size,
     pub(crate) quality: FilterQuality,
@@ -710,6 +941,18 @@ pub struct Image {
 }
 
 impl Image {
+    /// The element id, or empty.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The image's transform relative to the root (see
+    /// [`Node::abs_transform`]): it maps the image's pixels, drawn at `0,0`
+    /// at its [`Image::size`], to the root.
+    pub fn abs_transform(&self) -> Transform {
+        self.abs_transform
+    }
+
     /// How the image is sampled (`image-rendering`).
     pub fn quality(&self) -> FilterQuality {
         self.quality

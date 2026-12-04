@@ -45,6 +45,9 @@ pub(crate) struct Cache {
     /// Patterns that need nothing from the painted element, by element and
     /// viewport.
     patterns: HashMap<(NodeId, [u32; 4]), Arc<Pattern>>,
+    /// Gradients, by element and viewport: one definition is one `Arc` at
+    /// every use (until an `objectBoundingBox` one is resolved per use).
+    gradients: HashMap<(NodeId, [u32; 4]), ServerOrColor>,
     pub(crate) filters: HashMap<NodeId, Arc<Filter>>,
     /// Clip paths / masks / patterns / filters being converted: a reference
     /// back into one of them is a cycle and is treated as `none`.
@@ -72,6 +75,8 @@ pub(crate) struct Cache {
     pub(crate) glyphs: HashMap<crate::text_layout::DrawingKey, Option<crate::text_layout::Drawing>>,
     /// Whether a paint still has to be resolved against its `use` element.
     has_context: bool,
+    /// The caller's interrupt fired.
+    interrupted: bool,
     /// The builder every shape is built in, kept with its capacity: a shape
     /// grows it only past the largest one before it, and leaves as an
     /// exactly sized copy (see `Cache::finish_path`).
@@ -95,6 +100,15 @@ const SCRATCH_MAX_POINTS: usize = 1 << 16;
 const PRESIZE_MIN_BYTES: usize = 1 << 16;
 
 impl Cache {
+    /// Whether the caller's interrupt has fired (polled every few elements;
+    /// once it has, always `true`, and nothing more is converted).
+    pub(crate) fn stop(&mut self, opt: &Options) -> bool {
+        if !self.interrupted && self.work.is_multiple_of(64) {
+            self.interrupted = crate::interrupted(opt);
+        }
+        self.interrupted
+    }
+
     /// Spends one unit of conversion work; `false` once the budget is gone.
     pub(crate) fn spend(&mut self) -> bool {
         self.spend_many(1)
@@ -716,12 +730,16 @@ pub(crate) fn convert_doc(
         g.calculate_bounding_boxes();
         root.children.push(Node::Group(Box::new(g)));
     }
+    if cache.interrupted {
+        return Err(Error::Interrupted);
+    }
     root.calculate_bounding_boxes();
     if cache.has_context {
         // Everything shared is only held by the tree now.
         cache.clip_paths.clear();
         cache.masks.clear();
         cache.patterns.clear();
+        cache.gradients.clear();
         cache.filters.clear();
         resolve_context_paints(&mut root, Transform::identity(), None);
     }
@@ -811,7 +829,7 @@ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, p
     let Some(tag) = node.tag_name() else {
         return;
     };
-    if !cache.spend() {
+    if !cache.spend() || cache.stop(state.opt) {
         return;
     }
     if cache.depth >= cache.max_depth {
@@ -1621,7 +1639,7 @@ fn prepend_abs_transform(group: &mut Group, ts: Transform) {
         match child {
             Node::Group(g) => prepend_abs_transform(g, ts),
             Node::Path(p) => p.abs_transform = ts.pre_concat(p.abs_transform),
-            Node::Image(_) => {}
+            Node::Image(i) => i.abs_transform = ts.pre_concat(i.abs_transform),
             Node::Text(t) => {
                 t.abs_transform = ts.pre_concat(t.abs_transform);
                 if let Some(g) = &mut t.flattened {
@@ -2017,6 +2035,7 @@ fn from_fallback(
 
 // ---------------------------------------------------------- paint servers --
 
+#[derive(Clone)]
 enum ServerOrColor {
     /// The paint and whether it still needs the object bounding box.
     Server(Paint, bool),
@@ -2200,7 +2219,19 @@ fn spread_attr(node: SvgNode) -> SpreadMode {
 
 fn convert_paint_server(node: SvgNode, state: &State, cache: &mut Cache) -> Option<ServerOrColor> {
     match node.tag_name()? {
-        EId::LinearGradient | EId::RadialGradient => convert_gradient(node, state),
+        EId::LinearGradient | EId::RadialGradient => {
+            let vb = state.view_box;
+            let key = (
+                node.id(),
+                [vb.x(), vb.y(), vb.width(), vb.height()].map(f32::to_bits),
+            );
+            if let Some(g) = cache.gradients.get(&key) {
+                return Some(g.clone());
+            }
+            let g = convert_gradient(node, state)?;
+            cache.gradients.insert(key, g.clone());
+            Some(g)
+        }
         EId::Pattern => convert_pattern(node, state, cache),
         _ => None,
     }
@@ -2897,8 +2928,10 @@ pub(crate) fn place_image(
         abs_transform: parent.abs_transform.pre_concat(image_ts),
         ..Group::default()
     };
+    let abs_transform = g.abs_transform;
     g.children.push(Node::Image(Box::new(Image {
         id,
+        abs_transform,
         visible,
         size: actual,
         quality,
