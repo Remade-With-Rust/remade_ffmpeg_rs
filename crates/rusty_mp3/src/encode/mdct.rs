@@ -146,12 +146,19 @@ pub fn forward(
             for n in 0..36 {
                 z[n] = u[n] * t.win[wt][n];
             }
-            for k in 0..18 {
-                let mut acc = 0f32;
-                for (n, &zn) in z.iter().enumerate() {
-                    acc += zn * t.cos36[n][k];
+            // All 18 outputs accumulate together, one input sample at a time, so
+            // the inner loop runs along a contiguous `cos36` row and vectorizes.
+            // Each output still sums `z[0]*c[0][k] + z[1]*c[1][k] + ...` from 0
+            // in the same order as a per-output loop, so the result is
+            // bit-identical to it.
+            let mut acc = [0f32; 18];
+            for (&zn, row) in z.iter().zip(t.cos36.iter()) {
+                for (a, &c) in acc.iter_mut().zip(row.iter()) {
+                    *a += zn * c;
                 }
-                lines[base + k] = ALPHA_LONG * acc;
+            }
+            for (line, &a) in lines[base..base + 18].iter_mut().zip(acc.iter()) {
+                *line = ALPHA_LONG * a;
             }
         }
 
