@@ -46,6 +46,7 @@ mod colors;
 #[cfg(feature = "fonts")]
 mod colr;
 mod convert;
+mod cost;
 mod css;
 pub mod filter;
 mod filter_convert;
@@ -239,19 +240,55 @@ pub struct Options {
     pub max_canvas_pixels: u64,
     /// Largest decompressed size of an svgz document, in bytes.
     pub max_svgz_bytes: u64,
-    /// Cap on bytes held at once by group layers, clip, mask and filter
-    /// scratch buffers while rendering. A group that would exceed it is
-    /// skipped. An SVG document embedded as an image is drawn through a
-    /// scratch pixmap the size of the layer it is drawn into, counted here
-    /// while it is alive (one per level of documents in documents, all alive
-    /// at once); an `feImage` draws into one of its filter's results, which
-    /// are counted here at the layer's size when the filter starts.
+    /// Cap on bytes held at once by the render's buffers. Every one of
+    /// them is counted while it is alive:
+    ///
+    /// - a layer per isolated group (opacity, blend mode, clip path, mask,
+    ///   filter, isolation), clamped to `(-2w, -2h, 5w, 5h)` of the target
+    ///   (`w x h` pixels), and the copy a layer's content may be composited
+    ///   from;
+    /// - for a clip path, a layer-sized RGBA scratch and a 1-byte mask, per
+    ///   link of a clip-path chain and per clip child with a clip path of
+    ///   its own;
+    /// - for a mask, a layer-sized RGBA scratch and two 1-byte masks, per
+    ///   link of a mask chain;
+    /// - for a filter, every result alive at once plus four scratch pixmaps,
+    ///   all at the layer's size (filter regions are clamped to the layer,
+    ///   as browsers do), reserved when the filter starts; an `feImage`
+    ///   draws into one of them;
+    /// - a pattern tile of `width x height x scale` (at most four times the
+    ///   target);
+    /// - a pixmap the size of the current layer for each SVG document
+    ///   embedded as an image (one per level of documents in documents, all
+    ///   alive at once);
+    /// - a decoded raster image, its largest frame, while it is drawn.
+    ///
+    /// What would exceed it is skipped and reported ([`render_report`]);
+    /// [`Tree::render_cost`] gives the number before rendering. These buffers
+    /// are allocated fallibly (a failed allocation is skipped and reported
+    /// like the cap) or, for the copies made inside filters and from masks,
+    /// only after their bytes are reserved here; the rasteriser's own
+    /// scratch grows with a path's size, which the document limits bound.
     pub max_layer_bytes: u64,
     /// Cap on filter work per `render` call, in pixel operations (a blur
     /// costs about 10 per pixel, a convolution its kernel's size, a
     /// turbulence 16 per octave; every primitive costs at least a few
     /// thousand). A filter past it leaves its element undrawn.
     pub max_filter_work: u64,
+    /// Most clip paths and masks applied at once while rendering: the links
+    /// of a clip-path chain (a clip path on a clip path) and of a mask chain,
+    /// and clip-path children with clip paths of their own, each of which
+    /// holds a layer-sized scratch buffer. A group whose chain is longer is
+    /// not drawn; a link past it clips everything. Default 16.
+    pub max_clip_chain: u32,
+    /// Most pattern tiles rendered at once (a pattern whose content is
+    /// painted with a pattern, and so on). A paint past it is not drawn.
+    /// Default 8.
+    pub max_pattern_depth: u32,
+    /// Most primitives in one filter; a filter with more leaves its element
+    /// undrawn (all of a filter's results may be alive until it ends).
+    /// Default 64.
+    pub max_filter_primitives: u32,
     /// Polled while parsing (by `rusty_xml` during the XML parse, then
     /// between elements while the tree is built) and while rendering
     /// (between nodes and between filter primitives). Once it fires, a parse
@@ -312,6 +349,9 @@ impl Default for Options {
             max_svgz_bytes: 1 << 28,
             max_layer_bytes: 1 << 30,
             max_filter_work: 1 << 33,
+            max_clip_chain: 16,
+            max_pattern_depth: 8,
+            max_filter_primitives: 64,
             interrupt: None,
         }
     }
@@ -352,9 +392,7 @@ pub struct Tree {
     pub(crate) depth: u32,
     /// The images left out, nested documents' included.
     image_report: Vec<SkippedImage>,
-    max_layer_bytes: u64,
-    max_image_pixels: u64,
-    max_filter_work: u64,
+    limits: render::Limits,
     interrupt: Option<Interrupt>,
     /// The shared definitions, each once.
     resources: tree::Resources,
@@ -441,9 +479,7 @@ impl Tree {
             root: converted.root,
             skipped: converted.skipped,
             node_count,
-            max_layer_bytes: opt.max_layer_bytes,
-            max_image_pixels: opt.max_image_pixels,
-            max_filter_work: opt.max_filter_work,
+            limits: render::Limits::new(opt),
             #[cfg(feature = "text")]
             fonts: opt.fonts.clone(),
         })
@@ -563,19 +599,113 @@ pub(crate) fn interrupted(opt: &Options) -> bool {
         .is_some_and(Interrupt::is_interrupted)
 }
 
-/// Renders `tree` onto `pixmap` with `transform` applied to the canvas.
-pub fn render(tree: &Tree, transform: Transform, pixmap: &mut PixmapMut) {
+/// What a render left undrawn because of a limit, and what it used (see
+/// [`render_report`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct RenderReport {
+    /// Group layers, clip and mask scratch that were not drawn: past
+    /// [`Options::max_layer_bytes`] or [`Options::max_clip_chain`], or the
+    /// allocation failed. (A clip or mask that cannot be applied hides what
+    /// it clips.)
+    pub skipped_layers: usize,
+    /// Filters that left their element undrawn: past
+    /// [`Options::max_filter_work`], [`Options::max_filter_primitives`] or
+    /// the layer budget.
+    pub skipped_filters: usize,
+    /// Pattern paints not drawn: a tile larger than four times the canvas,
+    /// past [`Options::max_pattern_depth`] or the layer budget.
+    pub skipped_paints: usize,
+    /// Images not drawn: broken, past [`Options::max_image_pixels`], or no
+    /// room in the layer budget for their pixels (or, for an embedded
+    /// document, for its scratch pixmap).
+    pub skipped_images: usize,
+    /// [`Options::interrupt`] stopped the render.
+    pub interrupted: bool,
+    /// The most bytes held at once by the buffers [`Options::max_layer_bytes`]
+    /// counts.
+    pub peak_layer_bytes: u64,
+    /// Filter work done, in pixel operations.
+    pub filter_work: u64,
+}
+
+impl RenderReport {
+    /// Whether everything was drawn.
+    pub fn is_complete(&self) -> bool {
+        self.skipped_layers == 0
+            && self.skipped_filters == 0
+            && self.skipped_paints == 0
+            && self.skipped_images == 0
+            && !self.interrupted
+    }
+}
+
+/// What a render would cost (see [`Tree::render_cost`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct RenderCost {
+    /// Filter work, in pixel operations (compare with
+    /// [`Options::max_filter_work`]).
+    pub filter_work: u64,
+    /// The most bytes the render would hold at once in the buffers
+    /// [`Options::max_layer_bytes`] counts, with no cap (compare with
+    /// `max_layer_bytes`). An upper bound: a layer that comes out blank
+    /// skips its clip and mask.
+    pub peak_layer_bytes: u64,
+    /// The walk hit its own bound on nodes visited or depth: the numbers are
+    /// a lower bound, and the document is better refused.
+    pub too_complex: bool,
+}
+
+impl Tree {
+    /// The cost of `render(self, transform, pixmap)` on a `width x height`
+    /// pixmap, without allocating or drawing: a linear walk with the
+    /// accounting the renderer uses (the same layer rectangles, scratch,
+    /// caps and filter work; shared definitions priced per use, as drawn).
+    /// A caller can refuse before allocating its pixmap, or say why.
+    pub fn render_cost(&self, transform: Transform, width: u32, height: u32) -> RenderCost {
+        let Some(mut walk) =
+            cost::Walk::new(width, height, self.limits, self.depth.saturating_add(64))
+        else {
+            return RenderCost::default();
+        };
+        walk.nodes(&self.root.children, transform, (width, height));
+        RenderCost {
+            filter_work: walk.work,
+            peak_layer_bytes: walk.peak,
+            too_complex: walk.too_complex,
+        }
+    }
+}
+
+/// [`render`] (with `node` `None`) or [`render_node`], reporting what the
+/// limits left undrawn and what the render used.
+pub fn render_report(
+    tree: &Tree,
+    node: Option<&Node>,
+    transform: Transform,
+    pixmap: &mut PixmapMut,
+) -> RenderReport {
     let Some(mut ctx) = render::Context::new(
         pixmap.width(),
         pixmap.height(),
-        tree.max_layer_bytes,
-        tree.max_image_pixels,
-        tree.max_filter_work,
+        tree.limits,
         tree.interrupt.clone(),
     ) else {
-        return;
+        return RenderReport::default();
     };
-    render::render_nodes(&tree.root.children, &mut ctx, transform, pixmap);
+    match node {
+        Some(n) => render::render_nodes(std::slice::from_ref(n), &mut ctx, transform, pixmap),
+        None => render::render_nodes(&tree.root.children, &mut ctx, transform, pixmap),
+    }
+    let mut report = ctx.report;
+    report.interrupted = ctx.interrupted;
+    report
+}
+
+/// Renders `tree` onto `pixmap` with `transform` applied to the canvas.
+pub fn render(tree: &Tree, transform: Transform, pixmap: &mut PixmapMut) {
+    render_report(tree, None, transform, pixmap);
 }
 
 /// Renders one node of `tree` (or of a tree inside it: a clip path's, a
@@ -590,15 +720,5 @@ pub fn render(tree: &Tree, transform: Transform, pixmap: &mut PixmapMut) {
 /// [`Group::transform`], size a pixmap to that box times `s`, and render
 /// with `Transform::from_scale(s, s).pre_translate(-box.x(), -box.y())`.
 pub fn render_node(tree: &Tree, node: &Node, transform: Transform, pixmap: &mut PixmapMut) {
-    let Some(mut ctx) = render::Context::new(
-        pixmap.width(),
-        pixmap.height(),
-        tree.max_layer_bytes,
-        tree.max_image_pixels,
-        tree.max_filter_work,
-        tree.interrupt.clone(),
-    ) else {
-        return;
-    };
-    render::render_nodes(std::slice::from_ref(node), &mut ctx, transform, pixmap);
+    render_report(tree, Some(node), transform, pixmap);
 }
