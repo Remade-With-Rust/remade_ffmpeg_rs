@@ -7,6 +7,22 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.2.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.3...rusty_mp3-v1.2.4) - 2026-12-04
+
+### Performance
+
+- Decoder 1.12× faster than 1.2.3 in wall time, with byte-identical output
+  ([#286](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/286)):
+  a 60-minute 192 kbps stream decodes in 3.17 s against 3.62 s (median of
+  20 pinned rounds, faster in 17 of 20), about 1,140× real time and 1.7–2.0×
+  faster than FFmpeg's native decoder. Instruction counts fall 15–19%.
+  Redundant zero-fills are gone: the dequantizer clears only the lines above
+  the last coded value, and the granule spectrum and IMDCT output reuse their
+  buffers instead of starting from zeroed arrays. Huffman codewords longer
+  than the 12-bit lookup table now use a second-level table instead of a
+  bit-by-bit scan of the whole codebook.
+- The README's speed section is re-measured against FFmpeg 8.0.1 and LAME.
+
 ## [1.2.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.2...rusty_mp3-v1.2.3) - 2026-12-04
 
 ### Performance

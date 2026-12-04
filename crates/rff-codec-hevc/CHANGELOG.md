@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.34](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-hevc-v0.2.33...rff-codec-hevc-v0.2.34) - 2026-12-04
+
+### Other
+
+- updated the following local packages: rff-core, rff-codec
+
 ## [0.2.33](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-hevc-v0.2.32...rff-codec-hevc-v0.2.33) - 2026-11-28
 
 ### Other

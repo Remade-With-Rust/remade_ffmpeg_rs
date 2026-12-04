@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.37](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-targets-v0.2.36...rff-targets-v0.2.37) - 2026-12-04
+
+### Other
+
+- updated the following local packages: rff-core, rff-codec, rff-format
+
 ## [0.2.36](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-targets-v0.2.35...rff-targets-v0.2.36) - 2026-11-28
 
 ### Other
