@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.35"
+version = "0.4.36"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5656,7 +5656,7 @@ version = "0.9.9"
 
 [[package]]
 name = "rff-server"
-version = "0.3.52"
+version = "0.3.53"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6180,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_svgtree"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "fontdb",
  "harfrust",
@@ -6203,7 +6203,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_tiff"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "bytemuck",
  "fax",

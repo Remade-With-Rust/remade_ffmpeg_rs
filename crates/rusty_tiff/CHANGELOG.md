@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_tiff-v0.1.13...rusty_tiff-v0.1.14) - 2026-12-04
+
+### Fixed
+
+- *(rusty_tiff)* drop out-of-order duplicate tags; JPEG concealment option ([#289](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/289))
+
 ## [0.1.13](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_tiff-v0.1.12...rusty_tiff-v0.1.13) - 2026-11-29
 
 ### Fixed

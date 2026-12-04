@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.3.1...rusty_svgtree-v0.4.0) - 2026-12-04
+
+### Added
+
+- *(rusty_svgtree)* font files read once (FileCache), cmap cache, documented fallback rule ([#294](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/294))
+- *(rusty_svgtree)* [**breaking**] render_cost pre-flight, render_report, documented memory model and caps ([#293](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/293))
+- *(rusty_svgtree)* [**breaking**] one image budget probed before decode, strict_images, image report ([#292](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/292))
+- *(rusty_svgtree)* [**breaking**] guaranteed stack bound (depth refused during XML parse, nested depth inherited, iterative drop, Options::stack_size) ([#291](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/291))
+- *(rusty_svgtree)* [**breaking**] walking API, interrupt, no-panic contract ([#290](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/290))
+
 ## [0.3.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.3.0...rusty_svgtree-v0.3.1) - 2026-11-28
 
 ### Added
