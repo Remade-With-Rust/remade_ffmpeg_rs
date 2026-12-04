@@ -57,7 +57,8 @@ Each comparison runs on one pinned core with paired, interleaved runs and the sa
 | **PNG decode** | **2.55–2.89× faster** |
 | **Opus encode** (vs `libopus`) | **1.50×** on CELT speech and **1.60×** on stereo music, per core, at quality parity (−0.015 BD-ODG over 18 classes) |
 | **HEVC decode** | **1.37×** on weighted prediction; parity on deblocking-heavy and 10-bit streams; **0.80–0.86×** on mainstream 8-bit inter |
-| **MP3 decode** | **1.24×** on 1 core and **1.39×** on 2, at lower total CPU |
+| **MP3 decode** | **1.7–2.0× faster** than FFmpeg's native decoder on one core, about 1,100× real time |
+| **MP3 encode** (vs LAME) | **about 2× faster** than `libmp3lame`, about 150× real time; LAME still leads on PEAQ quality |
 | **VP9** | younger, still being optimized: decode about 0.2×, encode about 0.3× at about +36% bitrate (both measured on 0.1) |
 | **GPU encode** (NVENC: H.264, HEVC, AV1 vs FFmpeg's `*_nvenc`) | **1.27–1.41× faster** at 1080p with **34–45% less CPU**, byte-identical output. See below. |
 
