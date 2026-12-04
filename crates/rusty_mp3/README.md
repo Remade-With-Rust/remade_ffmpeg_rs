@@ -17,8 +17,9 @@ and II). No C, no FFI, and no runtime dependencies.
 - **Complete.** Encoding covers CBR (8–320 kbps) and VBR, mono, stereo and
   joint stereo, a psychoacoustic model, transient block switching, per-band
   noise shaping, the bit reservoir, and gapless LAME-style Info/Xing tags.
-- **Fast.** On one x86-64 core, decoding runs at about 800× real time and
-  encoding at about 120× real time. The decoder is faster than FFmpeg's.
+- **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
+  encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
+  native decoder, and encoding about 2× faster than LAME.
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
   safe scalar reference that produces identical output. The crate is fuzzed,
   and its tests pass under Miri and the Address, Thread and Memory sanitizers.
@@ -134,24 +135,38 @@ methodology are in the
 
 ## Performance
 
-Measured on one desktop x86-64 core with AVX, using a 412.9-second 44.1 kHz
-stereo track:
+Measured on Linux (WSL2) on one core of an Intel Core i7-14650HX, against
+FFmpeg 8.0.1. All arms are pinned to the same core, run in rotating order for
+20 rounds, and report the time of their own codec work; the table gives
+medians. The input is real 44.1 kHz stereo music, looped.
 
-| Operation | Time | Speed |
+**Decode** (a 60-minute LAME 192 kbps CBR stream, output as interleaved f32):
+
+| Decoder | Median | Speed |
 |---|--:|--:|
-| Decode (192 kbps CBR) | 0.50 s | ~830× real time |
-| Encode (192 kbps CBR) | 3.4 s | ~120× real time |
+| rusty_mp3 1.2.4 | 3.17 s | ~1,140× real time |
+| rusty_mp3 1.2.3 | 3.62 s | ~1,000× real time |
+| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 7.21 s | ~500× real time |
 
-Against FFmpeg's native decoder (a 27.5-minute stream, both sides discarding
-their output, pinned to the same cores, 15 paired runs):
+1.2.4 is 1.12× faster than 1.2.3 (faster in 17 of 20 rounds). It is 2.0×
+faster than FFmpeg by best run, or 1.7× after subtracting the 0.6 s FFmpeg
+spends only demuxing the file (measured with `-c:a copy`).
 
-| Cores | rusty_mp3 | FFmpeg | Result |
-|---|--:|--:|---|
-| 1 | 1,952 ms | 2,431 ms | rusty_mp3 1.24× faster |
-| 2 (`decode_pipelined`) | 1,017 ms | 1,455 ms | rusty_mp3 1.39× faster |
+**Encode** (a 10-minute track at 192 kbps CBR):
 
-Those figures predate later decoder optimizations, so current releases are at
-least as fast.
+| Encoder | Median | Speed |
+|---|--:|--:|
+| rusty_mp3 1.2.4 | 3.95 s | ~155× real time |
+| rusty_mp3 1.2.2 | 5.66 s | ~108× real time |
+| LAME (FFmpeg `libmp3lame`, default settings) | 7.69 s | ~80× real time |
+
+The encoder in 1.2.3 and later is 1.43× faster than 1.2.2 (19 of 20 rounds),
+with byte-identical output. It is about 2× faster than LAME (20 of 20 rounds),
+though LAME still scores higher on PEAQ: by up to 0.1 ODG at 160 kbps and
+above, and by more at lower bitrates (see the table above).
+
+A two-stage threaded decoder, `decode_pipelined`, is also available for
+spreading one stream over two cores.
 
 ## Platform support
 
