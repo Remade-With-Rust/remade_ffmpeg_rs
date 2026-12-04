@@ -148,18 +148,24 @@ impl BitWriter {
         }
     }
 
-    /// Append the low `n` bits of `v`, MSB-first.
+    /// Append the low `n` bits of `v` (`n <= 32`), MSB-first.
+    ///
+    /// The whole field joins the pending bits in one 64-bit accumulator and
+    /// leaves as complete bytes, instead of one bit, one shift and one byte test
+    /// per bit. Same bytes and the same `(nbits, cur)` state as the bit loop.
+    // `total` is below 8 + 32, and each byte pushed is the low 8 bits of a shift.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn write(&mut self, v: u32, n: u32) {
-        for i in (0..n).rev() {
-            let bit = ((v >> i) & 1) as u8;
-            self.cur = (self.cur << 1) | bit;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.nbits = 0;
-            }
+        debug_assert!(n <= 32, "write takes at most 32 bits");
+        let field = u64::from(v) & ((1u64 << n) - 1);
+        let acc = (u64::from(self.cur) << n) | field;
+        let mut total = u32::from(self.nbits) + n;
+        while total >= 8 {
+            total -= 8;
+            self.bytes.push((acc >> total) as u8);
         }
+        self.cur = (acc & ((1u64 << total) - 1)) as u8;
+        self.nbits = total as u8;
     }
 
     /// Bits written so far.
@@ -182,6 +188,44 @@ impl BitWriter {
 #[cfg(test)]
 mod peek_tests {
     use super::*;
+
+    /// The bit-at-a-time `write`, kept as the oracle for the accumulator version:
+    /// any sequence of fields of 0 to 32 bits must give the same bytes, the same
+    /// bit length at every step, and the same final padding.
+    #[test]
+    fn write_matches_bit_loop() {
+        fn write_bitwise(bytes: &mut Vec<u8>, cur: &mut u8, nbits: &mut u8, v: u32, n: u32) {
+            for i in (0..n).rev() {
+                *cur = (*cur << 1) | ((v >> i) & 1) as u8;
+                *nbits += 1;
+                if *nbits == 8 {
+                    bytes.push(*cur);
+                    *cur = 0;
+                    *nbits = 0;
+                }
+            }
+        }
+        let mut st = 0xDEAD_BEEFu32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st
+        };
+        for _ in 0..200 {
+            let mut w = BitWriter::new();
+            let (mut bytes, mut cur, mut nbits) = (Vec::new(), 0u8, 0u8);
+            for _ in 0..rng() % 300 {
+                let n = rng() % 33;
+                let v = rng(); // bits above `n` must be ignored
+                w.write(v, n);
+                write_bitwise(&mut bytes, &mut cur, &mut nbits, v, n);
+                assert_eq!(w.bit_len(), bytes.len() * 8 + nbits as usize);
+            }
+            if nbits > 0 {
+                bytes.push(cur << (8 - nbits));
+            }
+            assert_eq!(w.finish(), bytes);
+        }
+    }
 
     /// The original bit-at-a-time implementation, kept forever as the oracle the
     /// word-load `peek` is gated against (codec-optimize: the slow version stays

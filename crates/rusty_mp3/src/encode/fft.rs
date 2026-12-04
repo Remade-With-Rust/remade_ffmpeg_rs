@@ -25,10 +25,29 @@ struct Twiddles {
     n: usize,
     re: Vec<f32>,
     im: Vec<f32>,
+    /// The bit-reversal permutation's swaps `(i, j)` with `i < j`, in the order
+    /// the in-place reversal performs them. A pure function of `n`, so it is
+    /// computed once instead of re-deriving `j` bit by bit on every call.
+    swaps: Vec<(u32, u32)>,
 }
 
 impl Twiddles {
     fn build(n: usize) -> Self {
+        let mut swaps = Vec::new();
+        let mut j = 0usize;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                // `n` is a transform length, far below 2^32.
+                #[allow(clippy::cast_possible_truncation)]
+                swaps.push((i as u32, j as u32));
+            }
+        }
         let mut re = vec![0f32; n.saturating_sub(1)];
         let mut im = vec![0f32; n.saturating_sub(1)];
         let mut len = 2usize;
@@ -47,7 +66,7 @@ impl Twiddles {
             }
             len <<= 1;
         }
-        Self { n, re, im }
+        Self { n, re, im, swaps }
     }
 }
 
@@ -57,8 +76,20 @@ thread_local! {
     /// a `OnceLock` keyed by size so arbitrary `n` still works (the tests sweep
     /// several) with no lock on the hot path.
     static TWIDDLES: RefCell<Twiddles> = const {
-        RefCell::new(Twiddles { n: 0, re: Vec::new(), im: Vec::new() })
+        RefCell::new(Twiddles { n: 0, re: Vec::new(), im: Vec::new(), swaps: Vec::new() })
     };
+}
+
+/// One radix-2 butterfly on lanes `a` and `b` of an 8-lane block, with twiddle
+/// `(cr, ci)`: exactly the operations of the general stage loop.
+#[inline]
+fn butterfly8(re: &mut [f32; 8], im: &mut [f32; 8], a: usize, b: usize, cr: f32, ci: f32) {
+    let tr = cr * re[b] - ci * im[b];
+    let ti = cr * im[b] + ci * re[b];
+    re[b] = re[a] - tr;
+    im[b] = im[a] - ti;
+    re[a] += tr;
+    im[a] += ti;
 }
 
 /// In-place complex FFT. `re`/`im` are the real/imaginary parts; `re.len()` must
@@ -70,26 +101,6 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     assert!(n.is_power_of_two(), "FFT length must be a power of two");
     assert_eq!(n, im.len());
-
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        // Mask by `n - 1`. `n` is a power of two (asserted above) and `j` is built
-        // from bits of `n >> 1` downward, so it is already below `n` and the mask is
-        // the identity -- but `x & (n - 1)` is provably `< n` to the compiler, and
-        // without it each swap bounds-checks both of its indices, twice over.
-        j |= bit;
-        let j = j & (n - 1);
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
 
     // Butterfly stages.
     //
@@ -105,7 +116,42 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
         if cache.n != n {
             *cache = Twiddles::build(n);
         }
-        let mut len = 2usize;
+
+        // Bit-reversal permutation, from the cached swap list.
+        for &(i, j) in &cache.swaps {
+            re.swap(i as usize, j as usize);
+            im.swap(i as usize, j as usize);
+        }
+
+        // The first three stages (lengths 2, 4 and 8) stay inside each block of 8,
+        // so they run per block in registers: their inner loops are 1, 2 and 4
+        // butterflies long, and as separate passes the per-block setup cost more
+        // than the butterflies. A later stage reads only this block's earlier
+        // outputs, and each butterfly is the same operations with the same
+        // twiddles, so the result is bit-identical to three passes.
+        let mut len = if n >= 8 {
+            let (tr, ti) = (&cache.re[..7], &cache.im[..7]);
+            for (rc, ic) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
+                let mut r: [f32; 8] = (&*rc).try_into().expect("block of 8");
+                let mut i: [f32; 8] = (&*ic).try_into().expect("block of 8");
+                for base in [0, 2, 4, 6] {
+                    butterfly8(&mut r, &mut i, base, base + 1, tr[0], ti[0]);
+                }
+                for base in [0, 4] {
+                    for k in 0..2 {
+                        butterfly8(&mut r, &mut i, base + k, base + k + 2, tr[1 + k], ti[1 + k]);
+                    }
+                }
+                for k in 0..4 {
+                    butterfly8(&mut r, &mut i, k, k + 4, tr[3 + k], ti[3 + k]);
+                }
+                rc.copy_from_slice(&r);
+                ic.copy_from_slice(&i);
+            }
+            16
+        } else {
+            2
+        };
         while len <= n {
             let half = len / 2;
             // Slice this stage's span once, so the inner loop indexes from 0 and
@@ -113,20 +159,25 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
             let off = half - 1;
             let tw_r = &cache.re[off..off + half];
             let tw_i = &cache.im[off..off + half];
-            let mut base = 0;
-            while base < n {
+            // Each base block as its two halves, every slice exactly `half` long,
+            // so the butterfly indexes without a bounds check per access (the
+            // indexed form paid four per butterfly, plus the range loop's own
+            // bookkeeping). The arithmetic per butterfly is unchanged, operation
+            // for operation, so the output is bit-identical.
+            for (rblk, iblk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (ra, rb) = rblk.split_at_mut(half);
+                let (ia, ib) = iblk.split_at_mut(half);
+                let (rb, ib) = (&mut rb[..half], &mut ib[..half]);
+                let (tw_r, tw_i) = (&tw_r[..half], &tw_i[..half]);
                 for k in 0..half {
-                    let a = base + k;
-                    let b = a + half;
                     let (cr, ci) = (tw_r[k], tw_i[k]);
-                    let tr = cr * re[b] - ci * im[b];
-                    let ti = cr * im[b] + ci * re[b];
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
+                    let tr = cr * rb[k] - ci * ib[k];
+                    let ti = cr * ib[k] + ci * rb[k];
+                    rb[k] = ra[k] - tr;
+                    ib[k] = ia[k] - ti;
+                    ra[k] += tr;
+                    ia[k] += ti;
                 }
-                base += len;
             }
             len <<= 1;
         }

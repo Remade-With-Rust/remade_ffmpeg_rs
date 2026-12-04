@@ -162,6 +162,40 @@ fn pair_table_max(t: &PairTable) -> i32 {
     }
 }
 
+/// Codeword length of every clamped-magnitude cell `ax * 16 + ay` (`ax`, `ay` in
+/// `0..16`) under every pair table: `len(code(min(ax, maxc) * dim + min(ay, maxc)))`.
+///
+/// The table search costs each populated cell under each covering table, and
+/// looked the length up through `HuffBook::code_len` every time: an emptiness
+/// test, two bounds-checked fetches and an `Option` per cell per table, about 14%
+/// of a CBR encode. The answer depends only on the table and the cell, so it is
+/// computed once. The empty table (dim 0) is never costed through this and stays
+/// zero.
+fn pair_lens() -> &'static [[u8; 256]; 32] {
+    static LENS: std::sync::OnceLock<[[u8; 256]; 32]> = std::sync::OnceLock::new();
+    LENS.get_or_init(|| {
+        let mut lens = [[0u8; 256]; 32];
+        for (t, row) in PAIR_TABLES.iter().zip(lens.iter_mut()) {
+            if t.dim == 0 {
+                continue;
+            }
+            let dim = t.dim as usize;
+            let maxc = dim - 1;
+            for (cell, len) in row.iter_mut().enumerate() {
+                let (cx, cy) = ((cell >> 4).min(maxc), (cell & 15).min(maxc));
+                // Every in-range index of an ISO pair table has a codeword; a
+                // missing one would be a table transcription error.
+                *len = t
+                    .book
+                    .code_len(cx * dim + cy)
+                    .expect("pair table is complete")
+                    .1;
+            }
+        }
+        lens
+    })
+}
+
 /// Cheapest pair table covering `coeffs[lo..hi]` (an even-aligned region), and its
 /// bit cost.
 ///
@@ -221,6 +255,7 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
         cum[m] = cum[m + 1] + cmag[m];
     }
 
+    let all_lens = pair_lens();
     let mut best = (usize::MAX, 0u8);
     for table in 0u8..PAIR_TABLES.len() as u8 {
         let t = PAIR_TABLES[table as usize];
@@ -234,17 +269,11 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
             }
             continue;
         }
-        let dim = t.dim as usize;
-        let maxc = dim - 1;
+        let maxc = t.dim as usize - 1;
+        let lens = &all_lens[table as usize];
         let mut codeword = 0usize;
         for &cell in &cells[..ncells] {
-            let (a, b) = ((cell >> 4) as usize, (cell & 15) as usize);
-            let (cx, cy) = (a.min(maxc), b.min(maxc));
-            let len = t
-                .book
-                .code_len(cx * dim + cy)
-                .map_or(usize::MAX / 4, |(_, l)| l as usize);
-            codeword += hist[cell as usize] as usize * len;
+            codeword += hist[cell as usize] as usize * lens[cell as usize] as usize;
         }
         let escape = if t.linbits > 0 {
             t.linbits as usize * cum[maxc] as usize
@@ -259,28 +288,42 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
     (best.1, best.0)
 }
 
+/// Codeword lengths of the 16 quad symbols under count1 tables A and B.
+fn quad_lens() -> &'static [[u8; 16]; 2] {
+    static LENS: std::sync::OnceLock<[[u8; 16]; 2]> = std::sync::OnceLock::new();
+    LENS.get_or_init(|| {
+        let mut lens = [[0u8; 16]; 2];
+        for (q, row) in [&QUAD_A, &QUAD_B].into_iter().zip(lens.iter_mut()) {
+            for (idx, len) in row.iter_mut().enumerate() {
+                *len = q.book.code_len(idx).expect("quad index 0..15").1;
+            }
+        }
+        lens
+    })
+}
+
 /// Cheaper of the two count1 quad tables for `coeffs[lo..hi]` (`false`=A, `true`=B),
 /// and that table's bit cost.
+///
+/// Every line here is -1, 0 or +1 (`lo` is `big_end`, past the last line with a
+/// larger magnitude), so a quad's symbol index has one bit per non-zero line and
+/// its sign-bit count is the index's popcount. Each quad's index is formed once
+/// for both tables, and the lengths come from two 16-entry arrays: the same sums
+/// as costing each quad through [`quad_bits`] under A and then under B.
 fn best_quad_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (bool, usize) {
-    let (mut a, mut b) = (0usize, 0usize);
+    let [la, lb] = quad_lens();
+    let (mut a, mut b, mut signs) = (0usize, 0usize, 0usize);
     let mut i = lo;
     while i + 4 <= hi {
-        a += quad_bits(
-            &QUAD_A,
-            coeffs[i],
-            coeffs[i + 1],
-            coeffs[i + 2],
-            coeffs[i + 3],
-        );
-        b += quad_bits(
-            &QUAD_B,
-            coeffs[i],
-            coeffs[i + 1],
-            coeffs[i + 2],
-            coeffs[i + 3],
-        );
+        let (v, w, x, y) = (coeffs[i], coeffs[i + 1], coeffs[i + 2], coeffs[i + 3]);
+        debug_assert!([v, w, x, y].iter().all(|c| c.unsigned_abs() <= 1));
+        let idx = quad_index(v, w, x, y);
+        a += la[idx] as usize;
+        b += lb[idx] as usize;
+        signs += idx.count_ones() as usize;
         i += 4;
     }
+    let (a, b) = (a + signs, b + signs);
     if b < a {
         (true, b)
     } else {
@@ -302,6 +345,45 @@ fn choose_regions(sfb: &[u16; 23], big_end: usize) -> (u8, u8) {
     ((i1 - 1).min(15) as u8, (i2 - i1).min(7) as u8)
 }
 
+/// The two ends of the coded spectrum: `big_end`, the even line count the
+/// `big_values` pairs must cover (every line with |c| > 1, since count1 codes only
+/// ±1), and `last_nz`, one past the last non-zero line.
+///
+/// One reverse walk finds both: the last non-zero line first, skipping the zero
+/// tail eight lines at a time, then the last line with |c| > 1, which can only lie
+/// at or below it. Two separate `rposition`s each walked the zero tail, on every
+/// call of the rate loop. `coded_ends_matches_rposition` pins it to them.
+fn coded_ends(coeffs: &[i32; GRANULE_LINES]) -> (usize, usize) {
+    let mut last_nz = GRANULE_LINES;
+    while last_nz >= 8
+        && coeffs[last_nz - 8..last_nz]
+            .iter()
+            .fold(0, |acc, &c| acc | c)
+            == 0
+    {
+        last_nz -= 8;
+    }
+    while last_nz > 0 && coeffs[last_nz - 1] == 0 {
+        last_nz -= 1;
+    }
+    let mut big = last_nz;
+    while big >= 8
+        && coeffs[big - 8..big]
+            .iter()
+            .fold(0u32, |acc, &c| acc | u32::from(c.unsigned_abs() > 1))
+            == 0
+    {
+        big -= 8;
+    }
+    while big > 0 && coeffs[big - 1].unsigned_abs() <= 1 {
+        big -= 1;
+    }
+    // `big` is one past the last line with |c| > 1 (0 if none): round up to the
+    // pair holding that line, as `(i / 2 + 1) * 2` of its index `i = big - 1`.
+    let big_end = if big == 0 { 0 } else { ((big - 1) / 2 + 1) * 2 };
+    (big_end, last_nz)
+}
+
 /// **B4 / Q5** — partition a quantized spectrum and pick its codebooks, for any
 /// `block_type`. Long blocks split into three region-count-derived regions; window-
 /// switched blocks (short/start/stop) use the decoder's fixed `(36, bv2)` split.
@@ -312,12 +394,7 @@ pub fn select(
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
-    // big_values must cover every line with magnitude > 1 (count1 only codes ±1).
-    let big_end = match coeffs.iter().rposition(|&c| c.abs() > 1) {
-        Some(i) => (i / 2 + 1) * 2, // even, includes the pair holding line i
-        None => 0,
-    };
-    let last_nz = coeffs.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+    let (big_end, last_nz) = coded_ends(coeffs);
     let region_end = last_nz.max(big_end);
     let count1_quads = (region_end - big_end).div_ceil(4);
     let count1_end = (big_end + count1_quads * 4).min(GRANULE_LINES);
@@ -672,6 +749,77 @@ mod tests {
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
+        }
+    }
+
+    /// `coded_ends` is the two `rposition` scans it replaced, on spectra with every
+    /// tail shape: all zero, a ±1 count1 tail above the last big value, a big value
+    /// at the very top, and lone values at each 8-line block boundary.
+    #[test]
+    fn coded_ends_matches_rposition() {
+        fn reference(c: &[i32; GRANULE_LINES]) -> (usize, usize) {
+            let big_end = c
+                .iter()
+                .rposition(|&v| v.abs() > 1)
+                .map_or(0, |i| (i / 2 + 1) * 2);
+            let last_nz = c.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            (big_end, last_nz)
+        }
+        let mut st = 0x2545_F491u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let mut cases: Vec<[i32; GRANULE_LINES]> = vec![[0; GRANULE_LINES]];
+        for at in [0usize, 1, 7, 8, 9, 15, 16, 567, 568, 574, 575] {
+            for v in [-2, -1, 1, 2, 300] {
+                let mut c = [0; GRANULE_LINES];
+                c[at] = v;
+                cases.push(c);
+            }
+        }
+        for _ in 0..3000 {
+            let mut c = [0i32; GRANULE_LINES];
+            let big = rng() as usize % (GRANULE_LINES + 1);
+            let tail = (big + rng() as usize % 200).min(GRANULE_LINES);
+            for v in &mut c[..big] {
+                *v = (rng() as i32 % 9) - 4;
+            }
+            for v in &mut c[big..tail] {
+                *v = (rng() as i32 % 3) - 1;
+            }
+            cases.push(c);
+        }
+        for c in &cases {
+            assert_eq!(coded_ends(c), reference(c));
+        }
+    }
+
+    /// The quad-table choice through the length arrays and popcount is the
+    /// per-quad `quad_bits` sum under each table it replaced.
+    #[test]
+    fn best_quad_table_matches_quad_bits() {
+        let mut st = 0x9E37_79B9u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        for _ in 0..2000 {
+            let mut c = [0i32; GRANULE_LINES];
+            let lo = (rng() as usize % 300) & !1;
+            let hi = (lo + 4 * (rng() as usize % 70)).min(GRANULE_LINES);
+            for v in &mut c[lo..hi] {
+                *v = (rng() as i32 % 3) - 1;
+            }
+            let (mut a, mut b) = (0, 0);
+            let mut i = lo;
+            while i + 4 <= hi {
+                a += quad_bits(&QUAD_A, c[i], c[i + 1], c[i + 2], c[i + 3]);
+                b += quad_bits(&QUAD_B, c[i], c[i + 1], c[i + 2], c[i + 3]);
+                i += 4;
+            }
+            let want = if b < a { (true, b) } else { (false, a) };
+            assert_eq!(best_quad_table(&c, lo, hi), want, "region [{lo},{hi})");
         }
     }
 
