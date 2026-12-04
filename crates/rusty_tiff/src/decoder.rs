@@ -39,6 +39,27 @@ pub struct Limits {
     /// an error. [`ccitt::Recovery::Lenient`] decodes it as libtiff does and
     /// lists every repair in [`Decoder::warnings`].
     pub ccitt_recovery: ccitt::Recovery,
+    /// How a damaged JPEG strip or tile (compression 7) fills what it cannot
+    /// decode. Default [`JpegConcealment::Grey`], libjpeg-turbo's fill.
+    pub jpeg_concealment: JpegConcealment,
+}
+
+/// How JPEG-in-TIFF strips and tiles fill the undecodable rest of a damaged
+/// entropy-coded segment (passed to `rusty_jpeg`'s `Decoder::set_concealment`).
+/// A complete, well-formed strip decodes the same either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JpegConcealment {
+    /// libjpeg-turbo's: zero coefficients, uniform mid-grey in a baseline
+    /// strip.
+    #[default]
+    Grey,
+    /// Each missing block is flat at the DC value its component last
+    /// decoded: the colour of the last good block instead of grey. Often
+    /// closer to the lost picture where the damage sits in a flat area, and
+    /// sometimes further from it, so it is opt-in. Only Huffman-coded DCT
+    /// scans are affected.
+    CarryDc,
 }
 
 impl Default for Limits {
@@ -51,6 +72,7 @@ impl Default for Limits {
             intermediate_buffer_size: 128 << 20,
             max_fill_ratio: 64,
             ccitt_recovery: ccitt::Recovery::Strict,
+            jpeg_concealment: JpegConcealment::Grey,
         }
     }
 }
@@ -65,6 +87,7 @@ impl Limits {
             intermediate_buffer_size: usize::MAX,
             max_fill_ratio: u64::MAX,
             ccitt_recovery: ccitt::Recovery::Strict,
+            jpeg_concealment: JpegConcealment::Grey,
         }
     }
 }
@@ -2102,6 +2125,7 @@ fn decode_jpeg_chunk(
         raw,
         img.info.photometric == photometric::YCBCR && convert_ycbcr,
         limits.intermediate_buffer_size,
+        limits.jpeg_concealment,
     )?;
     let spp = img.spp_chunk();
     if j.components != spp {
