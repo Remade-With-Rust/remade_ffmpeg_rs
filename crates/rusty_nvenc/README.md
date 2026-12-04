@@ -130,6 +130,11 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   input order only with B-frames, and then only for H.264 and HEVC: AV1 codes the future
   frame hidden inside an earlier temporal unit and shows it later, so its packets stay in
   input order.
+- `receive_packet_with(|p| ...)` lends the packet instead of copying it: a `PacketRef` has
+  the same fields, with `data` borrowed from the driver's output buffer, so a caller that
+  writes straight to a file or a muxer skips the copy and the allocation. The buffer stays
+  locked, and its input surface in use, until the closure returns. `recycle_packet(packet)`
+  hands an owned packet's buffer back for the next one to reuse.
 - `Packet::dts` is the decode timestamp a container needs: equal to `pts` without B-frames
   and always for AV1 (as FFmpeg's `av1_nvenc`); with B-frames in H.264 and HEVC, the frames' timestamps in input order shifted back by the B-frame count (so
   negative at the start of a stream that begins at 0), rising and never after `pts`.
@@ -271,17 +276,27 @@ on your own machine before relying on it.
 
 ## Speed
 
-Measured after 0.1.0, on the same machine (WSL 2, so every driver call crosses into the
-Windows host; native Linux has not been measured). Whole process, pinned to one core, three
-arms in rotating order for 8 rounds, with an FFmpeg-against-FFmpeg pair in every round as the
-noise floor. Output discarded; the bytes were identical to FFmpeg's in every cell first.
+Measured on the same machine (WSL 2, so every driver call crosses into the Windows host;
+native Linux has not been measured). Whole process, pinned to one core, the arms in rotating
+order for 10 rounds, with an FFmpeg-against-FFmpeg pair in every round as the noise floor.
+Output discarded; the bytes were identical to FFmpeg's in every cell first. All cells
+1920x1080, constant QP (quantizer index 100 for AV1):
 
-| Cell | Wall, this crate / FFmpeg | CPU, this crate / FFmpeg | FFmpeg / FFmpeg (noise) |
-|---|---|---|---|
-| 1920x1080, P1, Main, no B-frames, 1800 frames | 0.80 (faster in 8 of 8) | 0.67 (8 of 8) | 0.95 |
-| 1920x1080, P4, High, 2 B-frames, 1800 frames | 0.89 (7 of 8) | 0.62 (7 of 8) | 0.97 |
-| 1920x1080, P7, High, 2 B-frames, 1200 frames | 0.96 (8 of 8) | 0.67 (8 of 8) | 1.00 |
-| 640x360, P4, High, 2 B-frames, 5400 frames | 0.97 (5 of 8): no difference | 0.88 (6 of 8): no difference | 0.99 |
+| Cell | Frames per second, this crate / FFmpeg | Wall, this crate / FFmpeg | CPU, this crate / FFmpeg | FFmpeg / FFmpeg (noise) |
+|---|---|---|---|---|
+| H.264, P1, Main, no B-frames | 479 / 365 | **0.79** (faster in 10 of 10) | 0.66 (10 of 10) | 0.96 |
+| H.264, P4, High, 2 B-frames | 422 / 320 | **0.77** (10 of 10) | 0.62 (10 of 10) | 1.04 |
+| HEVC, P1, Main, no B-frames | 553 / 404 | **0.74** (10 of 10) | 0.61 (10 of 10) | 1.04 |
+| HEVC, P4, Main 10, 2 B-frames | 372 / 274 | **0.71** (10 of 10) | 0.55 (10 of 10) | 1.00 |
+| AV1, P1, 8-bit, no B-frames | 521 / 405 | **0.77** (10 of 10) | 0.61 (10 of 10) | 1.00 |
+| AV1, P4, 10-bit, 2 B-frames | 267 / 198 | **0.77** (10 of 10) | 0.62 (10 of 10) | 0.98 |
+
+Frames per second are for the whole process, start-up and reading the clip included. In
+the same run 0.3.0 measured within noise of this release (wall 0.94 to 1.01 of 0.3.0's):
+0.4.0 makes one allocation per packet instead of three (none with `recycle_packet` or
+`receive_packet_with`) and 10 driver calls per frame instead of 21, but at these packet sizes
+the GPU sets the pace. Measured earlier, on 0.1.0: P7 with 2 B-frames 0.96 of FFmpeg's wall
+(8 of 8), and 640x360 no different from FFmpeg.
 
 Single pairs swung by 20% and more on this machine, so read the win counts with the
 medians. With `output_delay = Some(0)` (how 0.1.0 always ran) the 1080p cells are 1.08 to 1.40
@@ -289,16 +304,6 @@ times FFmpeg's wall time: the thread then waits for each picture before it uploa
 frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time is the upload
 (about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
 calls.
-
-AV1, the same method (two arms in ABBA order) with `av1_nvenc`, 1080p, quantizer index 100,
-with no other process on the GPU: wall 0.70 (P1, 8-bit, no B-frames), 0.63 (P4, 8-bit, 2
-B-frames) and 0.76 (P4, 10-bit, 2 B-frames) of FFmpeg's, faster in 8 of 8 rounds each, CPU 0.61,
-0.56 and 0.71; the noise floor spanned 0.52 to 2.33, so read it as "not slower".
-
-HEVC, the same method (two arms in ABBA order) with `hevc_nvenc`, 1080p, on a machine
-loaded by other work, so only the direction is worth reading: wall 0.93 (P1, Main, no
-B-frames), 0.88 (P4, Main, 2 B-frames) and 0.95 (P4, Main 10, 2 B-frames) of FFmpeg's, faster
-in 6, 7 and 6 of 8 rounds, against a noise floor that spanned 0.46 to 1.20.
 
 ## Errors
 
