@@ -249,7 +249,8 @@ rusty_svgtree::render(&tree, Transform::identity(), &mut pixmap.as_mut());
 
 All in `Options`, all with safe defaults: `max_nodes` (500,000 elements after
 `use` expansion), `max_depth` (1024, see Stack below), `max_image_pixels` (64 Mi),
-`max_canvas_pixels` (none: a document's size allocates nothing, and `render`
+`max_total_image_pixels` (256 Mi for all the images of a document and the documents in it,
+see below), `max_canvas_pixels` (none: a document's size allocates nothing, and `render`
 draws at the size of the caller's pixmap), `max_svgz_bytes` (256 MiB
 decompressed), `max_layer_bytes` (1 GiB held at once by group layers and
 clip/mask/filter scratch; a group past it is skipped) and `max_filter_work`
@@ -341,6 +342,46 @@ impl rusty_svgtree::ImageLoader for Files {
     }
 }
 ```
+
+### One image budget, decided before anything is decoded
+
+Every raster image is charged its **largest frame** while the document is
+parsed, before anything is decoded: `probe_image(bytes)` (public, and the
+same function the decoder calls) reads it from the headers. That covers a
+GIF whose first frame is larger than its logical screen, and a WebP whose
+VP8/VP8L bitstream or `ANMF` frame is larger than its `VP8X` canvas.
+The charge is held to two limits:
+
+- `max_image_pixels` for each image;
+- `max_total_image_pixels` (default 256 Mi) for the document and every document embedded in it together.
+
+The decoder is held to the probed frame: it refuses an image whose largest
+frame is past its limit before allocating, and its memory limit and output
+size are that frame's. A loader sees the same probe of a `data:` payload in
+`ImageRequest::probed`, so it can charge its own budget exactly.
+
+`Tree::image_report()` lists each image left out, with its reference (cut to
+96 characters), the depth of the document it is in, and a `SkipReason`:
+
+| reason | meaning |
+|---|---|
+| `Refused` | the loader skipped it, or it is a link and there is no loader |
+| `UnsupportedFormat` | the format is not one this crate reads |
+| `DecodeFailed` | broken headers or document, or broken pixels under `strict_images` |
+| `OverBudget` | past a pixel limit or the shared element limit |
+| `TooDeep` | nested too deep in documents or in depth |
+
+With `strict_images: true`, every raster image is also decoded once while
+parsing, and any reason but `Refused` fails the parse with
+`Error::ImageFailed(reason)`. A loader that wants links to fail too answers
+`ImageLoad::Fail`. Without a loader no path or URL is ever opened.
+
+An embedded `.svgz` is inflated by this crate's own capped inflater
+(`max_svgz_bytes`). An embedded document draws through a scratch pixmap the
+size of the layer it is drawn into. That pixmap counts against
+`max_layer_bytes` while it is alive, one per nesting level. An `feImage`
+draws into one of its filter's results, which are counted when the filter
+starts.
 
 Against resvg 0.48.1 loading the same files from its `resources_dir`: the
 1,281 SVGs of the identity corpus (Vector's and Fig's corpora and real SVGs

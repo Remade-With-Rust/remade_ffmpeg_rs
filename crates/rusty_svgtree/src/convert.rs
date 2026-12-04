@@ -10,7 +10,7 @@ use rusty_raster::{
 };
 
 use crate::filter::Filter;
-use crate::image::Nested;
+use crate::image::{Nested, SkipReason, SkippedImage};
 use crate::svgtree::{AId, Document, EId, NodeId, SvgNode};
 use crate::tree::{
     BaseGradient, ClipPath, Color, ContextElement, Fill, Group, Image, ImageKind, LinearGradient,
@@ -59,7 +59,9 @@ pub(crate) struct Cache {
     max_work: usize,
     /// Images already loaded, by where the `href` text lies (a `use` copy
     /// shares its original's).
-    images: HashMap<(usize, usize), Option<(ImageKind, Size)>>,
+    images: HashMap<(usize, usize), crate::image::Loaded>,
+    /// The images left out, in the order met (nested documents' included).
+    image_report: Vec<SkippedImage>,
     nested: Option<Nested>,
     pub(crate) skipped: Skipped,
     /// How deep conversion is, through `use`, clip paths, masks, patterns,
@@ -129,6 +131,7 @@ impl Cache {
     /// Loads an image reference, once per `href` text.
     pub(crate) fn load_image(&mut self, href: &str, opt: &Options) -> Option<(ImageKind, Size)> {
         let key = (href.as_ptr() as usize, href.len());
+        let depth = self.nested.map_or(0, |n| n.depth);
         let loaded = match self.images.get(&key) {
             Some(i) => i.clone(),
             None => {
@@ -138,6 +141,15 @@ impl Cache {
                 nested.outer_depth = outer.saturating_add(self.depth);
                 let image = crate::image::load_href(href, opt, nested);
                 nested.outer_depth = outer;
+                match &image {
+                    // What was left out of a nested document is reported
+                    // here too.
+                    Ok((ImageKind::Svg(t), _)) => {
+                        self.image_report.extend(t.image_report().iter().cloned())
+                    }
+                    Ok(_) => {}
+                    Err(r) => self.report_image(href, *r, depth, opt),
+                }
                 self.images.insert(key, image.clone());
                 image
             }
@@ -148,12 +160,15 @@ impl Cache {
             .nested
             .map_or(0, |n| n.outer_depth)
             .saturating_add(self.depth);
-        let loaded = loaded.filter(|(kind, _)| match kind {
-            ImageKind::Svg(t) => {
-                at.saturating_add(t.depth) <= opt.max_depth.saturating_add(DEPTH_SLACK)
+        let loaded = match loaded {
+            Ok((ImageKind::Svg(t), _))
+                if at.saturating_add(t.depth) > opt.max_depth.saturating_add(DEPTH_SLACK) =>
+            {
+                self.report_image(href, SkipReason::TooDeep, depth, opt);
+                None
             }
-            _ => true,
-        });
+            other => other.ok(),
+        };
         // Every use of an embedded document is as much to draw as its
         // elements.
         let loaded = loaded.filter(|(kind, _)| match kind {
@@ -164,6 +179,20 @@ impl Cache {
             self.skipped.images += 1;
         }
         loaded
+    }
+
+    /// Records an image left out; under `strict_images`, one that was not
+    /// left out by choice fails the parse.
+    fn report_image(&mut self, href: &str, reason: SkipReason, depth: u32, opt: &Options) {
+        if self.image_report.len() < MAX_IMAGE_REPORT {
+            self.image_report
+                .push(SkippedImage::new(href, reason, depth));
+        }
+        if opt.strict_images && reason != SkipReason::Refused {
+            if let Some(n) = self.nested.as_mut() {
+                n.strict_failure.get_or_insert(reason);
+            }
+        }
     }
 
     /// Resolves a path's paints against its box, or against the context
@@ -247,7 +276,11 @@ impl Cache {
         };
         let tree = crate::Tree::parse(data, &opt, &mut inner);
         limits.nodes_left = inner.nodes_left;
+        limits.pixels_left = inner.pixels_left;
         limits.failed |= inner.failed;
+        if limits.strict_failure.is_none() {
+            limits.strict_failure = inner.strict_failure;
+        }
         let tree = tree.ok()?;
         let nodes = tree.node_count;
         let Some(id) = id else {
@@ -306,6 +339,9 @@ impl Cache {
         Some(Arc::new(out))
     }
 }
+
+/// At most this many entries in [`crate::Tree::image_report`].
+const MAX_IMAGE_REPORT: usize = 4096;
 
 /// How much deeper than [`Options::max_depth`] conversion may go: the
 /// groups made for a document just within the limit (viewports, `use`
@@ -676,6 +712,8 @@ fn aligned_pos(align: Align, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
 /// The converted document: canvas size and the root group.
 pub(crate) struct Converted {
     pub size: Size,
+    /// The images left out.
+    pub image_report: Vec<SkippedImage>,
     /// The deepest conversion depth reached.
     pub depth: u32,
     pub root: Group,
@@ -699,6 +737,7 @@ pub(crate) fn convert_doc(
     if !svg.is_visible_element(opt) {
         return Ok(Converted {
             size,
+            image_report: Vec::new(),
             depth: 0,
             root,
             skipped: Skipped::default(),
@@ -787,6 +826,7 @@ pub(crate) fn convert_doc(
     }
     Ok(Converted {
         size,
+        image_report: std::mem::take(&mut cache.image_report),
         depth: cache.deepest,
         root,
         skipped: cache.skipped,
