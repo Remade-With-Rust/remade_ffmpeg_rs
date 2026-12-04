@@ -41,6 +41,8 @@ pub struct Fonts {
     /// What [`FontProvider::font_data`] gave, so that a font file is read
     /// once and every call shares its bytes.
     data: Mutex<HashMap<FontId, FontData>>,
+    /// The file store and the cmap cache, shared by every clone.
+    caches: Arc<Caches>,
     select: Option<Arc<SelectFn>>,
     fallback: Option<Arc<FallbackFn>>,
 }
@@ -56,6 +58,7 @@ impl Clone for Fonts {
         Fonts {
             db: RwLock::new(read(&self.db).clone()),
             data: Mutex::new(lock(&self.data).clone()),
+            caches: self.caches.clone(),
             select: self.select.clone(),
             fallback: self.fallback.clone(),
         }
@@ -89,6 +92,7 @@ fn write<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 /// callback sees it: the built-in matching, the faces, and adding faces.
 pub struct FontsDb<'a> {
     db: &'a mut Database,
+    caches: &'a Caches,
 }
 
 /// What a [`FontsDb`] knows about a face.
@@ -124,7 +128,7 @@ impl FontsDb<'_> {
 
     /// The built-in fallback.
     pub fn default_fallback(&self, c: char, used: &[FontId]) -> Option<FontId> {
-        fallback(self.db, c, used)
+        fallback(self.db, self.caches, c, used)
     }
 
     /// Every face, in id order.
@@ -138,21 +142,20 @@ impl FontsDb<'_> {
         self.db.faces().nth(n).map(|f| face_info(n, f))
     }
 
-    /// Whether a face maps `c` to a glyph.
+    /// Whether a face maps `c` to a glyph. The face's character map is read
+    /// once and kept (by file and face index, under the cap of
+    /// [`Fonts::set_cmap_cache_cap`]): asking again, or about another
+    /// character, reads no file.
     pub fn has_char(&self, id: FontId, c: char) -> bool {
-        let Some(id) = find(self.db, id) else {
-            return false;
-        };
-        let has = self.db.with_face_data(id, |data, index| {
-            let font = FontRef::from_index(data, index).ok()?;
-            font.charmap().map(c)
-        });
-        matches!(has, Some(Some(_)))
+        find(self.db, id)
+            .and_then(|id| self.caches.char_set(self.db, id))
+            .is_some_and(|set| set.contains(c))
     }
 
-    /// Calls `f` with a face's file and its index in it.
+    /// Calls `f` with a face's file and its index in it (from the
+    /// [`FileCache`] when there is one).
     pub fn with_face_data<T>(&self, id: FontId, f: impl FnOnce(&[u8], u32) -> T) -> Option<T> {
-        self.db.with_face_data(find(self.db, id)?, f)
+        self.caches.with_face(self.db, find(self.db, id)?, f)
     }
 
     /// Adds the faces of a font file held in memory, without a copy; returns
@@ -257,6 +260,47 @@ impl Fonts {
         }
     }
 
+    /// Serves file faces from `cache`: each font file is read once into it
+    /// and every face of it loads from memory (see [`FileCache`]). Shared by
+    /// this `Fonts`' clones; [`FileCache::global`] shares one store across
+    /// the process. Without one, a file face's file is read again for every
+    /// glyph, metric and shaping call.
+    pub fn set_file_cache(&mut self, cache: FileCache) {
+        *lock(&self.caches.files) = Some(cache);
+    }
+
+    /// The file store, if one was set.
+    pub fn file_cache(&self) -> Option<FileCache> {
+        lock(&self.caches.files).clone()
+    }
+
+    /// Caps the bytes of character maps kept for [`FontsDb::has_char`] and
+    /// the built-in fallback (default 64 MiB); a face past it is read again
+    /// when asked.
+    pub fn set_cmap_cache_cap(&mut self, bytes: u64) {
+        self.caches
+            .cmap_cap
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The system's fonts, scanned once per process: later calls clone the
+    /// scanned database (a list of faces, no file data), so they are cheap.
+    /// The faces' files are served through [`FileCache::global`].
+    pub fn system() -> Fonts {
+        static SYSTEM: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+        let db = SYSTEM.get_or_init(|| {
+            let mut db = Database::new();
+            db.load_system_fonts();
+            db
+        });
+        let mut fonts = Fonts {
+            db: RwLock::new(db.clone()),
+            ..Fonts::default()
+        };
+        fonts.set_file_cache(FileCache::global());
+        fonts
+    }
+
     /// Selects fonts with `f` instead of the built-in matching (which `f`
     /// can still call, as [`FontsDb::query`]). `f` may add faces; what it
     /// returns is the font of the request, or `None` for none.
@@ -268,8 +312,14 @@ impl Fonts {
     }
 
     /// Finds fallback fonts with `f` instead of the built-in rule (which `f`
-    /// can still call, as [`FontsDb::default_fallback`]): a font that has
-    /// the character and is not in `used`, closest to the first of them.
+    /// can still call, as [`FontsDb::default_fallback`]).
+    ///
+    /// The built-in rule is usvg's: the first face in database (load) order
+    /// that is not in `used`, shares the style, the weight or the stretch of
+    /// the first face in `used`, and maps the character. Whether a face maps
+    /// it is answered from the cached character map (see
+    /// [`FontsDb::has_char`]), so a character no font has costs one lookup
+    /// per face, not a file read.
     pub fn set_fallback(
         &mut self,
         f: impl Fn(char, &[FontId], &mut FontsDb) -> Option<FontId> + Send + Sync + 'static,
@@ -279,7 +329,14 @@ impl Fonts {
 
     /// The database, to list or add faces outside layout.
     pub fn db(&mut self) -> FontsDb<'_> {
-        FontsDb { db: self.db_mut() }
+        let caches = &*self.caches;
+        FontsDb {
+            db: self
+                .db
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            caches,
+        }
     }
 
     fn db_mut(&mut self) -> &mut Database {
@@ -300,7 +357,7 @@ impl Fonts {
 
     fn with<T>(&self, id: FontId, f: impl FnOnce(&[u8], u32) -> Option<T>) -> Option<T> {
         let db = read(&self.db);
-        db.with_face_data(find(&db, id)?, f)?
+        self.caches.with_face(&db, find(&db, id)?, f)?
     }
 }
 
@@ -342,8 +399,8 @@ fn query(db: &Database, font: &Font) -> Option<FontId> {
     id_of(db, id)
 }
 
-/// The built-in fallback.
-fn fallback(db: &Database, c: char, used: &[FontId]) -> Option<FontId> {
+/// The built-in fallback (usvg's rule, see [`Fonts::set_fallback`]).
+fn fallback(db: &Database, caches: &Caches, c: char, used: &[FontId]) -> Option<FontId> {
     let base = db.face(find(db, *used.first()?)?)?;
     for (n, face) in db.faces().enumerate() {
         let id = FontId(n as u64);
@@ -354,15 +411,258 @@ fn fallback(db: &Database, c: char, used: &[FontId]) -> Option<FontId> {
         {
             continue;
         }
-        let has = db.with_face_data(face.id, |data, index| {
-            let font = FontRef::from_index(data, index).ok()?;
-            font.charmap().map(c)
-        });
-        if matches!(has, Some(Some(_))) {
+        if caches
+            .char_set(db, face.id)
+            .is_some_and(|set| set.contains(c))
+        {
             return Some(id);
         }
     }
     None
+}
+
+// ------------------------------------------------------------ caches --
+
+/// A store of font file bytes, shared by every [`Fonts`] that is given it
+/// (and their clones, and every tree parsed with them), with a byte cap.
+///
+/// Without one, `fontdb` reads a file face's whole file again for every
+/// glyph, metric or shaping call. With one, each file is read once, and its
+/// faces load from memory; a file that would take the store past its cap is
+/// not kept and is read from disk as before. Cached bytes are checked before
+/// they are trusted: the face must parse at its index and have the
+/// PostScript name the file had when it was indexed, so a file changed on
+/// disk since is read again rather than mixed up.
+///
+/// [`FileCache::global`] is one store for the whole process.
+#[derive(Clone)]
+pub struct FileCache(Arc<FileCacheInner>);
+
+struct FileCacheInner {
+    cap: u64,
+    files: Mutex<FileMap>,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct FileMap {
+    bytes: u64,
+    /// `None`: read once and found too large, or unreadable (not tried
+    /// again).
+    files: HashMap<std::path::PathBuf, Option<Arc<Vec<u8>>>>,
+}
+
+impl FileCache {
+    /// A store of at most `cap_bytes` bytes of font files.
+    pub fn new(cap_bytes: u64) -> FileCache {
+        FileCache(Arc::new(FileCacheInner {
+            cap: cap_bytes,
+            files: Mutex::new(FileMap::default()),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    /// The process-wide store (256 MiB), created on first use.
+    pub fn global() -> FileCache {
+        static GLOBAL: std::sync::OnceLock<FileCache> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(|| FileCache::new(256 << 20)).clone()
+    }
+
+    /// The bytes held.
+    pub fn bytes(&self) -> u64 {
+        lock(&self.0.files).bytes
+    }
+
+    /// The cap it was made with.
+    pub fn cap(&self) -> u64 {
+        self.0.cap
+    }
+
+    /// How many times a file was read from disk into it.
+    pub fn file_reads(&self) -> u64 {
+        self.0.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A file's bytes: read once, then shared; `None` when it does not fit
+    /// under the cap (or cannot be read).
+    fn get(&self, path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+        if let Some(f) = lock(&self.0.files).files.get(path) {
+            return f.clone();
+        }
+        // Read outside the lock; two threads may read the same file once
+        // each, and the first one in wins.
+        let len = std::fs::metadata(path).ok().map(|m| m.len());
+        let fits = |m: &FileMap, n: u64| m.bytes.saturating_add(n) <= self.0.cap;
+        let data = match len {
+            Some(n) if fits(&lock(&self.0.files), n) => {
+                self.0
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::fs::read(path).ok().map(Arc::new)
+            }
+            _ => None,
+        };
+        let mut m = lock(&self.0.files);
+        if let Some(f) = m.files.get(path) {
+            return f.clone();
+        }
+        let data = data.filter(|d| fits(&m, d.len() as u64));
+        if let Some(d) = &data {
+            m.bytes += d.len() as u64;
+        }
+        m.files.insert(path.to_path_buf(), data.clone());
+        data
+    }
+}
+
+impl std::fmt::Debug for FileCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileCache")
+            .field("bytes", &self.bytes())
+            .field("cap", &self.0.cap)
+            .finish()
+    }
+}
+
+/// The characters a face maps, as sorted inclusive ranges.
+struct CharSet(Vec<(u32, u32)>);
+
+impl CharSet {
+    fn of(font: &FontRef) -> CharSet {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for (c, _) in font.charmap().mappings() {
+            match ranges.last_mut() {
+                Some(r) if r.1.checked_add(1) == Some(c) => r.1 = c,
+                _ => ranges.push((c, c)),
+            }
+        }
+        ranges.sort_unstable();
+        CharSet(ranges)
+    }
+
+    fn contains(&self, c: char) -> bool {
+        let c = u32::from(c);
+        let i = self.0.partition_point(|r| r.1 < c);
+        self.0.get(i).is_some_and(|r| r.0 <= c)
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.0.len() * 8) as u64 + 64
+    }
+}
+
+/// What every clone of a [`Fonts`] shares: the file store and the cmap
+/// cache.
+struct Caches {
+    files: Mutex<Option<FileCache>>,
+    /// Each face's characters, by (file or id, face index); `None`: the face
+    /// does not parse.
+    cmaps: Mutex<CmapMap>,
+    cmap_cap: std::sync::atomic::AtomicU64,
+    /// Whether the store's bytes for (file, face index) hold the indexed face.
+    checked: Mutex<HashMap<(std::path::PathBuf, u32), bool>>,
+}
+
+#[derive(Default)]
+struct CmapMap {
+    bytes: u64,
+    sets: HashMap<(CmapKey, u32), Option<Arc<CharSet>>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CmapKey {
+    File(std::path::PathBuf),
+    /// A face loaded from memory: the bytes' address (they stay alive in
+    /// the database for as long as the face does).
+    Memory(usize),
+}
+
+impl Default for Caches {
+    fn default() -> Self {
+        Caches {
+            files: Mutex::new(None),
+            cmaps: Mutex::new(CmapMap::default()),
+            cmap_cap: std::sync::atomic::AtomicU64::new(64 << 20),
+            checked: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Caches {
+    /// The file store's bytes for a file face, once they are known to hold
+    /// the face that was indexed (it parses at its index, with the same
+    /// PostScript name); `None` without a store, past its cap, or when the
+    /// file changed.
+    fn checked_file(&self, db: &Database, id: ID, path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+        let store = lock(&self.files).clone()?;
+        let bytes = store.get(path)?;
+        let face = db.face(id)?;
+        let key = (path.to_path_buf(), face.index);
+        if let Some(ok) = lock(&self.checked).get(&key) {
+            return ok.then_some(bytes);
+        }
+        let ok = FontRef::from_index(&bytes, face.index).is_ok_and(|font| {
+            let name = font
+                .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
+                .english_or_first()
+                .map(|n| n.to_string());
+            name.is_none_or(|n| n == face.post_script_name)
+        });
+        lock(&self.checked).insert(key, ok);
+        ok.then_some(bytes)
+    }
+
+    /// Calls `f` with a face's data: from the file store when it holds the
+    /// face, else as `fontdb` reads it.
+    fn with_face<T>(&self, db: &Database, id: ID, f: impl FnOnce(&[u8], u32) -> T) -> Option<T> {
+        let face = db.face(id)?;
+        if let fontdb::Source::File(path) = &face.source {
+            if let Some(bytes) = self.checked_file(db, id, path) {
+                return Some(f(&bytes, face.index));
+            }
+        }
+        db.with_face_data(id, f)
+    }
+
+    /// A face's characters, read once and kept under the cap.
+    fn char_set(&self, db: &Database, id: ID) -> Option<Arc<CharSet>> {
+        let face = db.face(id)?;
+        let key = match &face.source {
+            fontdb::Source::File(p) => CmapKey::File(p.clone()),
+            #[allow(unreachable_patterns)]
+            other => CmapKey::Memory(match other {
+                fontdb::Source::Binary(b) => (**b).as_ref().as_ptr() as usize,
+                _ => id_hash(id),
+            }),
+        };
+        let key = (key, face.index);
+        if let Some(set) = lock(&self.cmaps).sets.get(&key) {
+            return set.clone();
+        }
+        let set = self
+            .with_face(db, id, |data, index| {
+                FontRef::from_index(data, index)
+                    .ok()
+                    .map(|f| Arc::new(CharSet::of(&f)))
+            })
+            .flatten();
+        let mut m = lock(&self.cmaps);
+        let cost = set.as_ref().map_or(64, |s| s.bytes());
+        let cap = self.cmap_cap.load(std::sync::atomic::Ordering::Relaxed);
+        if m.bytes.saturating_add(cost) <= cap {
+            m.bytes += cost;
+            m.sets.insert(key, set.clone());
+        }
+        set
+    }
+}
+
+/// A key for a face whose source is neither a file nor bytes.
+fn id_hash(id: ID) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish() as usize
 }
 
 fn axis_settings(variations: &[FontVariation]) -> impl Iterator<Item = (Tag, f32)> + '_ {
@@ -402,6 +702,7 @@ impl FontProvider for Fonts {
                 font,
                 &mut FontsDb {
                     db: &mut write(&self.db),
+                    caches: &self.caches,
                 },
             ),
             None => query(&read(&self.db), font),
@@ -415,9 +716,10 @@ impl FontProvider for Fonts {
                 used,
                 &mut FontsDb {
                     db: &mut write(&self.db),
+                    caches: &self.caches,
                 },
             ),
-            None => fallback(&read(&self.db), c, used),
+            None => fallback(&read(&self.db), &self.caches, c, used),
         }
     }
 
@@ -598,6 +900,11 @@ impl FontProvider for Fonts {
         let (source, index) = db.face_source(id)?;
         let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = match source {
             fontdb::Source::Binary(b) => b,
+            fontdb::Source::File(path) => match self.caches.checked_file(&db, id, &path) {
+                Some(b) => b,
+                None => Arc::new(db.with_face_data(id, |data, _| data.to_vec())?),
+            },
+            #[allow(unreachable_patterns)]
             _ => Arc::new(db.with_face_data(id, |data, _| data.to_vec())?),
         };
         drop(db);

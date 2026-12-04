@@ -142,6 +142,31 @@ let opt = rusty_svgtree::Options {
 };
 ```
 
+### Reading each font file once
+
+`fontdb` reads a file face's whole file again for every glyph, metric and
+shaping call (about 1 ms a character for a large system font). Give
+`Fonts::set_file_cache` a `FileCache` to avoid that: each file is read once,
+and its faces load from memory. The store is shared by every clone of the
+`Fonts`, by every tree parsed with it, and by any other `Fonts` given the
+same store. `FileCache::global()` is one 256 MiB store for the process, and
+`FileCache::new(cap)` makes one of your own. A file that would take the
+store past its cap stays on disk and is read as before. Before cached bytes
+are served, they are checked against the face that was indexed (it must
+parse at its index and carry the same PostScript name). So a file that
+changed on disk since indexing is never mixed up with the old face.
+
+`FontsDb::has_char` and the built-in fallback answer from each face's
+character map. The map is read once and kept by file and face index, under
+its own cap (`Fonts::set_cmap_cache_cap`, default 64 MiB). A character no
+font has therefore costs one lookup per face, not a file read per face.
+The built-in fallback is usvg's rule: the first face in load order that is
+not used yet, shares the style, weight or stretch of the text's face, and
+has the character.
+
+`Fonts::system()` scans the system's fonts once per process. Later calls are
+cheap clones of the scanned list, served through `FileCache::global()`.
+
 ### An application's own font matching
 
 `Fonts::set_select` and `Fonts::set_fallback` replace the built-in matching
