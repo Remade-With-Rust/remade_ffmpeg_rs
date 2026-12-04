@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.32"
+version = "0.4.33"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5656,7 +5656,7 @@ version = "0.9.8"
 
 [[package]]
 name = "rff-server"
-version = "0.3.49"
+version = "0.3.50"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_nvenc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusty_alloc-api",
  "rusty_av1d",

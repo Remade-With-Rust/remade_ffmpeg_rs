@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.3.0...rusty_nvenc-v0.4.0) - 2026-12-04
+
+### Highlights
+
+- **AV1 encode** (RTX 40 series or later), 8-bit and 10-bit from P010, byte-identical to FFmpeg's `av1_nvenc` on 53 of 53 streams.
+- **`Encoder::receive_packet_with`** lends each packet straight from the driver's output buffer (`PacketRef`), so a caller writing to a file or muxer skips the copy and the allocation.
+- **Fewer allocations and driver calls:** one allocation per frame instead of three (none with `recycle_packet` or `receive_packet_with`), 10 driver calls per frame instead of 21. Every stream is unchanged.
+- **H.264 output buffers hold pictures larger than a raw frame.** No byte of any stream changes.
+- At 1080p, against FFmpeg's `*_nvenc` encoders: 0.71 to 0.79 of the wall time and 0.55 to 0.66 of the CPU time across H.264, HEVC and AV1, faster in 10 of 10 rounds in every cell.
+
+### Added
+
+- *(rusty_nvenc)* borrowed packets, fewer copies and driver calls, larger H.264 output buffers ([#280](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/280))
+- *(rusty_nvenc)* AV1 encode, 8-bit and 10-bit from P010 ([#281](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/281))
+
 ## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.2.0...rusty_nvenc-v0.3.0) - 2026-12-03
 
 ### Added

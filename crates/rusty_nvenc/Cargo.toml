@@ -1,6 +1,6 @@
 [package]
 name = "rusty_nvenc"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 # 1.85: `core::mem::size_of_val` in const context (the layout proof) and the
 # workspace floor.
