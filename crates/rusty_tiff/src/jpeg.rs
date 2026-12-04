@@ -52,6 +52,7 @@ pub(crate) fn decode(
     data: &[u8],
     ycbcr_to_rgb: bool,
     max_bytes: usize,
+    concealment: crate::JpegConcealment,
 ) -> TiffResult<JpegChunk> {
     let mut stream = Vec::with_capacity(data.len() + tables.map_or(0, <[u8]>::len));
     match tables {
@@ -95,6 +96,10 @@ pub(crate) fn decode(
     let mut d = rusty_jpeg::Decoder::new(stream.as_slice());
     d.set_max_decoding_buffer_size(max_bytes);
     d.set_single_threaded(true);
+    d.set_concealment(match concealment {
+        crate::JpegConcealment::Grey => rusty_jpeg::decode::Concealment::Grey,
+        crate::JpegConcealment::CarryDc => rusty_jpeg::decode::Concealment::CarryDc,
+    });
     match nc {
         3 if ycbcr_to_rgb => d.set_color_transform(rusty_jpeg::ColorTransform::YCbCr),
         3 | 4 => d.set_color_transform(rusty_jpeg::ColorTransform::None),
