@@ -998,14 +998,24 @@ struct Builder<'a> {
 /// Parses XML text into an XML DOM with the safe rusty_xml defaults plus
 /// internal-entity substitution (Illustrator files declare their namespace
 /// URIs as entities).
-pub(crate) fn parse_xml(data: &[u8]) -> Result<XmlDoc, Error> {
+pub(crate) fn parse_xml(data: &[u8], opt: &crate::Options) -> Result<XmlDoc, Error> {
     let opts = rusty_xml::XML_PARSE_NOENT
         | rusty_xml::XML_PARSE_NONET
         | rusty_xml::XML_PARSE_NO_XXE
         | rusty_xml::XML_PARSE_NOERROR
         | rusty_xml::XML_PARSE_NOWARNING;
-    rusty_xml::xml_read_memory(data, None, None, opts)
-        .map_err(|e| Error::ParsingFailed(e.to_string()))
+    let poll = || crate::interrupted(opt);
+    let mut settings = rusty_xml::ParseSettings::new();
+    if opt.interrupt.is_some() {
+        settings = settings.with_interrupt(&poll);
+    }
+    rusty_xml::xml_read_memory_with(data, None, None, opts, &settings).map_err(|e| {
+        if crate::interrupted(opt) {
+            Error::Interrupted
+        } else {
+            Error::ParsingFailed(e.to_string())
+        }
+    })
 }
 
 /// Builds the resolved SVG document from the XML DOM.

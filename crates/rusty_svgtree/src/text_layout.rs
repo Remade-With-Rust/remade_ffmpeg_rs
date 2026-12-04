@@ -1170,6 +1170,8 @@ fn flatten(
                     };
                     let image = Node::Image(Box::new(Image {
                         id: String::new(),
+                        // `push_group` sets it.
+                        abs_transform: Transform::identity(),
                         visible: true,
                         size,
                         quality: FilterQuality::Bicubic,
@@ -1201,6 +1203,10 @@ fn push_group(transform: Transform, content: Node, parent: &mut Group) {
         abs_transform: parent.abs_transform.pre_concat(transform),
         ..Group::default()
     };
+    let mut content = content;
+    if let Node::Image(i) = &mut content {
+        i.abs_transform = g.abs_transform;
+    }
     g.children.push(content);
     g.calculate_bounding_boxes();
     parent.children.push(Node::Group(Box::new(g)));

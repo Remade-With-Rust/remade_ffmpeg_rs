@@ -28,6 +28,10 @@ pub(crate) struct Context {
     max_image_pixels: u64,
     /// Filter work left, in pixel operations.
     filter_work: u64,
+    /// The caller's interrupt ([`crate::Options::interrupt`]).
+    interrupt: Option<crate::Interrupt>,
+    /// It fired: nothing more is drawn.
+    pub(crate) interrupted: bool,
 }
 
 /// The area layers may cover on a canvas.
@@ -47,6 +51,7 @@ impl Context {
         max_live_bytes: u64,
         max_image_pixels: u64,
         max_filter_work: u64,
+        interrupt: Option<crate::Interrupt>,
     ) -> Option<Self> {
         Some(Context {
             max_bbox: max_bbox(width, height)?,
@@ -55,7 +60,20 @@ impl Context {
             max_live_bytes,
             max_image_pixels,
             filter_work: max_filter_work,
+            interrupt,
+            interrupted: false,
         })
+    }
+
+    /// Whether the interrupt has fired (polled; once it has, always `true`).
+    pub(crate) fn stop(&mut self) -> bool {
+        if !self.interrupted {
+            self.interrupted = self
+                .interrupt
+                .as_ref()
+                .is_some_and(crate::Interrupt::is_interrupted);
+        }
+        self.interrupted
     }
 
     /// Spends filter work; `false` once the budget is gone.
@@ -130,6 +148,9 @@ pub(crate) fn render_nodes(
     pixmap: &mut PixmapMut,
 ) {
     for node in nodes {
+        if ctx.stop() {
+            return;
+        }
         render_node(node, ctx, ts, pixmap);
     }
 }
@@ -1012,10 +1033,10 @@ mod tests {
                 fast_rounds += 1;
             }
             let mut want = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30).unwrap();
+            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
             apply_clip_masked(&clip, &mut ctx, ts, &mut want);
             let mut got = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30).unwrap();
+            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
             apply_clip(&clip, &mut ctx, ts, &mut got);
             assert_eq!(ctx.live_bytes, 0);
             assert!(want.data() == got.data(), "round {round}");
@@ -1156,10 +1177,10 @@ mod tests {
                 taken += 1;
             }
             let mut want = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30).unwrap();
+            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
             apply_clip_masked(&clip, &mut ctx, ts, &mut want);
             let mut got = layer.clone();
-            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30).unwrap();
+            let mut ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
             apply_clip(&clip, &mut ctx, ts, &mut got);
             assert_eq!(ctx.live_bytes, 0);
             assert!(want.data() == got.data(), "round {round}");
@@ -1178,7 +1199,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        let ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30).unwrap();
+        let ctx = Context::new(64, 64, 1 << 30, 1 << 20, 1 << 30, None).unwrap();
         for round in 0..400 {
             let (w, h) = (1 + (next() % 40) as u32, 1 + (next() % 40) as u32);
             let mut sub = Pixmap::new(w, h).unwrap();

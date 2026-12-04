@@ -18,10 +18,27 @@
 //! assert_ne!(pixmap.data()[(10 * 20 + 10) * 4 + 3], 0);
 //! ```
 //!
-//! Hostile input never panics and never allocates without bound: element
-//! nesting depth, total node count (which bounds `use` amplification),
-//! reference cycles, image pixel counts and the bytes held by render layers
-//! are all limited (see [`Options`]).
+//! Hostile input never allocates without bound: element nesting depth,
+//! total node count (which bounds `use` amplification), reference cycles,
+//! image pixel counts and the bytes held by render layers are all limited
+//! (see [`Options`]).
+//!
+//! # No panics
+//!
+//! [`Tree::from_data`], [`Tree::from_str`], [`render`], [`render_node`],
+//! [`Tree::to_svg_string`] and the tree's accessors and walks
+//! ([`Node::subroots`], the resource lists) do not panic on any input: a
+//! document gives an error or a tree that leaves out what is over a limit.
+//! That is the contract, and a panic is a bug. It is backed by the
+//! hostile-input tests, a deterministic byte-mutation run on every
+//! `cargo test`, and the cargo-fuzz targets in the crate's `fuzz/`
+//! directory (`parse`, `render`, `walk`). A caller may keep `catch_unwind`
+//! as a backstop.
+//!
+//! # Cancelling
+//!
+//! [`Options::interrupt`] is polled by the XML parser, between elements while
+//! the tree is built and between nodes while it renders; see [`Interrupt`].
 
 #![forbid(unsafe_code)]
 
@@ -53,11 +70,13 @@ pub use fonts::{FaceInfo, FallbackFn, Fonts, FontsDb, SelectFn};
 pub use rusty_raster;
 pub use tree::{
     BaseGradient, ClipPath, Color, Fill, Group, Image, ImageKind, LinearGradient, Mask, Node,
-    Paint, PaintOrder, Path, Pattern, RadialGradient, Stop, Stroke,
+    Paint, PaintOrder, Path, Pattern, RadialGradient, Stop, Stroke, SubRoot,
 };
 
 pub use image::{ImageLoad, ImageLoader, ImageRequest, ImageSource};
 pub use writer::WriteOptions;
+
+use std::sync::Arc;
 
 use rusty_raster::{PixmapMut, Size, Transform};
 
@@ -80,6 +99,8 @@ pub enum Error {
     /// The [`Options::image_loader`] answered [`ImageLoad::Fail`] for an
     /// image of the document (or of a document embedded in it).
     ImageRefused,
+    /// [`Options::interrupt`] fired.
+    Interrupted,
 }
 
 impl std::fmt::Display for Error {
@@ -91,11 +112,57 @@ impl std::fmt::Display for Error {
             Error::MalformedGzip => f.write_str("the compressed data is not valid gzip"),
             Error::ElementsLimitReached => f.write_str("the SVG exceeds the element limits"),
             Error::ImageRefused => f.write_str("an image of the SVG was refused"),
+            Error::Interrupted => f.write_str("parsing was interrupted"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// Cooperative cancellation (see [`Options::interrupt`]): a flag the parser
+/// and the renderer poll, so that another thread (a UI's cancel button, a
+/// deadline) can stop a long parse or render.
+///
+/// ```
+/// use std::sync::atomic::{AtomicBool, Ordering};
+/// use std::sync::Arc;
+///
+/// let cancel = Arc::new(AtomicBool::new(false));
+/// let interrupt = rusty_svgtree::Interrupt::from_flag(cancel.clone());
+/// assert!(!interrupt.is_interrupted());
+/// cancel.store(true, Ordering::Relaxed);
+/// assert!(interrupt.is_interrupted());
+///
+/// // Or a deadline, checked by a closure:
+/// let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+/// let _ = rusty_svgtree::Interrupt::new(move || std::time::Instant::now() >= deadline);
+/// ```
+#[derive(Clone)]
+pub struct Interrupt(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Interrupt {
+    /// An interrupt that fires once `f` returns `true`. `f` is called often
+    /// (between elements and between rendered nodes), so it must be cheap.
+    pub fn new(f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Interrupt(Arc::new(f))
+    }
+
+    /// An interrupt that fires once `flag` is set.
+    pub fn from_flag(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Interrupt::new(move || flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether it has fired.
+    pub fn is_interrupted(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Interrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Interrupt")
+    }
+}
 
 /// Parse and render options.
 #[derive(Clone, Debug)]
@@ -145,6 +212,13 @@ pub struct Options {
     /// turbulence 16 per octave; every primitive costs at least a few
     /// thousand). A filter past it leaves its element undrawn.
     pub max_filter_work: u64,
+    /// Polled while parsing (by `rusty_xml` during the XML parse, then
+    /// between elements while the tree is built) and while rendering
+    /// (between nodes and between filter primitives). Once it fires, a parse
+    /// fails with [`Error::Interrupted`] and a render stops drawing (what it
+    /// drew so far stays in the pixmap). The tree keeps it for its renders;
+    /// [`Tree::set_interrupt`] replaces it. `None` (the default): never.
+    pub interrupt: Option<Interrupt>,
 }
 
 impl Default for Options {
@@ -165,6 +239,7 @@ impl Default for Options {
             max_svgz_bytes: 1 << 28,
             max_layer_bytes: 1 << 30,
             max_filter_work: 1 << 33,
+            interrupt: None,
         }
     }
 }
@@ -201,6 +276,9 @@ pub struct Tree {
     max_layer_bytes: u64,
     max_image_pixels: u64,
     max_filter_work: u64,
+    interrupt: Option<Interrupt>,
+    /// The shared definitions, each once.
+    resources: tree::Resources,
     /// The provider the text was laid out with.
     #[cfg(feature = "text")]
     fonts: Option<std::sync::Arc<dyn text::FontProvider>>,
@@ -238,7 +316,7 @@ impl Tree {
     }
 
     fn parse_xml(data: &[u8], opt: &Options, limits: &mut image::Nested) -> Result<Tree, Error> {
-        let xml = svgtree::parse_xml(data)?;
+        let xml = svgtree::parse_xml(data, opt)?;
         // The document borrows its attribute values from the XML DOM, which
         // therefore lives until the conversion is done.
         let doc = svgtree::build(
@@ -254,14 +332,20 @@ impl Tree {
         if limits.failed {
             return Err(Error::ImageRefused);
         }
+        if interrupted(opt) {
+            return Err(Error::Interrupted);
+        }
         drop(doc);
         drop(xml);
         let s = converted.size;
         if f64::from(s.width()) * f64::from(s.height()) > opt.max_canvas_pixels as f64 {
             return Err(Error::InvalidSize);
         }
+        let resources = tree::Resources::collect(&converted.root);
         Ok(Tree {
             size: s,
+            resources,
+            interrupt: opt.interrupt.clone(),
             root: converted.root,
             skipped: converted.skipped,
             node_count,
@@ -319,6 +403,47 @@ impl Tree {
         &self.root
     }
 
+    /// Every clip path the tree uses, each once (also those used inside clip
+    /// paths, masks, patterns, `feImage` contents and text; not those of
+    /// embedded SVG images, which have their own lists). A definition used
+    /// by many elements is one `Arc` here and at every use, so
+    /// [`Arc::ptr_eq`] identifies it. A definition resolved per use (in
+    /// `objectBoundingBox` units) is one entry per resolution.
+    pub fn clip_paths(&self) -> &[Arc<ClipPath>] {
+        &self.resources.clip_paths
+    }
+
+    /// Every mask, each once (see [`Tree::clip_paths`]).
+    pub fn masks(&self) -> &[Arc<Mask>] {
+        &self.resources.masks
+    }
+
+    /// Every pattern, each once (see [`Tree::clip_paths`]).
+    pub fn patterns(&self) -> &[Arc<Pattern>] {
+        &self.resources.patterns
+    }
+
+    /// Every filter, each once (see [`Tree::clip_paths`]).
+    pub fn filters(&self) -> &[Arc<filter::Filter>] {
+        &self.resources.filters
+    }
+
+    /// Every linear gradient, each once (see [`Tree::clip_paths`]).
+    pub fn linear_gradients(&self) -> &[Arc<LinearGradient>] {
+        &self.resources.linear_gradients
+    }
+
+    /// Every radial gradient, each once (see [`Tree::clip_paths`]).
+    pub fn radial_gradients(&self) -> &[Arc<RadialGradient>] {
+        &self.resources.radial_gradients
+    }
+
+    /// Replaces the interrupt the tree's renders poll (see
+    /// [`Options::interrupt`]).
+    pub fn set_interrupt(&mut self, interrupt: Option<Interrupt>) {
+        self.interrupt = interrupt;
+    }
+
     /// The font provider the tree's text was laid out with
     /// ([`Options::fonts`]): the one the [`FontId`](text::FontId)s of
     /// [`Text::glyph_runs`](text::Text::glyph_runs) belong to.
@@ -326,6 +451,13 @@ impl Tree {
     pub fn fonts(&self) -> Option<&std::sync::Arc<dyn text::FontProvider>> {
         self.fonts.as_ref()
     }
+}
+
+/// Whether the caller's interrupt has fired.
+pub(crate) fn interrupted(opt: &Options) -> bool {
+    opt.interrupt
+        .as_ref()
+        .is_some_and(Interrupt::is_interrupted)
 }
 
 /// Renders `tree` onto `pixmap` with `transform` applied to the canvas.
@@ -336,6 +468,7 @@ pub fn render(tree: &Tree, transform: Transform, pixmap: &mut PixmapMut) {
         tree.max_layer_bytes,
         tree.max_image_pixels,
         tree.max_filter_work,
+        tree.interrupt.clone(),
     ) else {
         return;
     };
@@ -360,6 +493,7 @@ pub fn render_node(tree: &Tree, node: &Node, transform: Transform, pixmap: &mut 
         tree.max_layer_bytes,
         tree.max_image_pixels,
         tree.max_filter_work,
+        tree.interrupt.clone(),
     ) else {
         return;
     };
