@@ -118,15 +118,20 @@ fn build_huffman_tree(
         }
     }
 
-    // Build a huffman tree
-    let mut internal_nodes = Vec::new();
-    let mut nodes = BinaryHeap::from_iter(
+    // Build a huffman tree. There are fewer used symbols (heap entries)
+    // and fewer internal nodes than symbols, so each buffer is sized once.
+    // The heap is built from a vector exactly as `from_iter` builds it, so
+    // ties pop in the same order.
+    let mut internal_nodes = Vec::with_capacity(frequencies.len());
+    let mut leaves = Vec::with_capacity(frequencies.len());
+    leaves.extend(
         frequencies
             .iter()
             .enumerate()
             .filter(|(_, &frequency)| frequency > 0)
             .map(|(i, &frequency)| Item(frequency, i as u16)),
     );
+    let mut nodes = BinaryHeap::from(leaves);
     while nodes.len() > 1 {
         let Item(frequency1, index1) = nodes.pop().unwrap();
         let mut root = nodes.peek_mut().unwrap();
@@ -139,7 +144,8 @@ fn build_huffman_tree(
 
     // Walk the tree to assign code lengths
     lengths.fill(0);
-    let mut stack = Vec::new();
+    // depth-first: never more than one entry per tree level plus one
+    let mut stack = Vec::with_capacity(frequencies.len());
     stack.push((nodes.pop().unwrap().1, 0));
     while let Some((node, depth)) = stack.pop() {
         let node = node as usize;
@@ -303,13 +309,18 @@ const MAX_CHAIN: usize = 32;
 const GOOD_MATCH: usize = 128;
 
 /// One entropy-coded emission unit of the transformed image stream.
+///
+/// Eight bytes: a copy's length is at most [`MAX_MATCH`], so it fits a
+/// `u16` beside the 32-bit distance code (with a `u32` length the token was
+/// twelve bytes).
 #[derive(Clone, Copy)]
 enum Tok {
     /// A single ARGB pixel, spelled out through the four literal trees.
     Lit(u32),
     /// Copy `len` pixels from `dist_code` (already neighbour-mapped) back.
-    Copy { len: u32, dist_code: u32 },
+    Copy { len: u16, dist_code: u32 },
 }
+const _: () = assert!(std::mem::size_of::<Tok>() == 8 && MAX_MATCH <= u16::MAX as usize);
 
 /// Pack an RGBA byte quad into the ARGB word the spec hashes and matches on.
 ///
@@ -441,7 +452,10 @@ fn tokenize(px: &[u32], width: usize) -> Vec<Tok> {
     let mapper = DistMapper::new(width);
     let mut head = vec![-1i32; 1 << HASH_BITS];
     let mut prev = vec![-1i32; n];
-    let mut toks = Vec::with_capacity(n / 4);
+    // Every token covers at least one pixel, so there are at most `n`: sized
+    // once, the list never regrows. (From `n / 4` it doubled twice on
+    // photographic content, copying the tokens each time.)
+    let mut toks = Vec::with_capacity(n);
 
     let extend = |c: usize, i: usize| -> usize {
         let max_len = (n - i).min(MAX_MATCH);
@@ -512,7 +526,7 @@ fn tokenize(px: &[u32], width: usize) -> Vec<Tok> {
         if best_len >= MIN_MATCH {
             miss_run = 0;
             toks.push(Tok::Copy {
-                len: best_len as u32,
+                len: best_len as u16,
                 dist_code: mapper.code(best_dist),
             });
             let end = i + best_len;
@@ -543,10 +557,10 @@ fn tokenize(px: &[u32], width: usize) -> Vec<Tok> {
 /// build needs.
 struct Hists {
     green: Vec<u32>, // 256 literals + 24 lengths + cache indices
-    red: Vec<u32>,
-    blue: Vec<u32>,
-    alpha: Vec<u32>,
-    dist: Vec<u32>,
+    red: [u32; 256],
+    blue: [u32; 256],
+    alpha: [u32; 256],
+    dist: [u32; 40],
     extra_bits: u64,
 }
 
@@ -562,10 +576,10 @@ impl Hists {
         };
         Self {
             green: vec![0; 256 + 24 + cache_size],
-            red: vec![0; 256],
-            blue: vec![0; 256],
-            alpha: vec![0; 256],
-            dist: vec![0; 40],
+            red: [0; 256],
+            blue: [0; 256],
+            alpha: [0; 256],
+            dist: [0; 40],
             extra_bits: 0,
         }
     }
@@ -614,7 +628,7 @@ fn histograms(toks: &[Tok], px: &[u32]) -> [Hists; 5] {
                 pos += 1;
             }
             Tok::Copy { len, dist_code } => {
-                let (ls, le, _) = prefix_encode(len);
+                let (ls, le, _) = prefix_encode(u32::from(len));
                 let (ds, de, _) = prefix_encode(dist_code);
                 for h in &mut hists {
                     h.green[256 + ls as usize] += 1;
@@ -638,7 +652,7 @@ fn histograms(toks: &[Tok], px: &[u32]) -> [Hists; 5] {
 /// used symbol is close enough.
 fn estimate_bits(h: &Hists) -> f64 {
     let mut bits = h.extra_bits as f64;
-    for hist in [&h.green, &h.red, &h.blue, &h.alpha, &h.dist] {
+    for hist in [&h.green[..], &h.red, &h.blue, &h.alpha, &h.dist] {
         let total: u64 = hist.iter().map(|&c| u64::from(c)).sum();
         if total == 0 {
             continue;
@@ -984,14 +998,14 @@ fn write_backref_stream<W: Write>(
     let glen = 256 + 24 + cache_size;
     let mut lengths_g = vec![0u8; glen];
     let mut codes_g = vec![0u16; glen];
-    let mut lengths_r = vec![0u8; 256];
-    let mut codes_r = vec![0u16; 256];
-    let mut lengths_b = vec![0u8; 256];
-    let mut codes_b = vec![0u16; 256];
-    let mut lengths_a = vec![0u8; 256];
-    let mut codes_a = vec![0u16; 256];
-    let mut lengths_d = vec![0u8; 40];
-    let mut codes_d = vec![0u16; 40];
+    let mut lengths_r = [0u8; 256];
+    let mut codes_r = [0u16; 256];
+    let mut lengths_b = [0u8; 256];
+    let mut codes_b = [0u16; 256];
+    let mut lengths_a = [0u8; 256];
+    let mut codes_a = [0u16; 256];
+    let mut lengths_d = [0u8; 40];
+    let mut codes_d = [0u16; 40];
     write_huffman_tree(w, &h.green, &mut lengths_g, &mut codes_g)?;
     write_huffman_tree(w, &h.red, &mut lengths_r, &mut codes_r)?;
     write_huffman_tree(w, &h.blue, &mut lengths_b, &mut codes_b)?;
@@ -1022,7 +1036,7 @@ fn write_backref_stream<W: Write>(
                 pos += 1;
             }
             Tok::Copy { len, dist_code } => {
-                let (ls, le, lv) = prefix_encode(len);
+                let (ls, le, lv) = prefix_encode(u32::from(len));
                 let s = 256 + ls as usize;
                 w.write_bits(u64::from(codes_g[s]), lengths_g[s])?;
                 w.write_bits(u64::from(lv), le)?;
