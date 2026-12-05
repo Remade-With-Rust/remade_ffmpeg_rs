@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.37"
+version = "0.4.38"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5367,7 +5367,7 @@ dependencies = [
 
 [[package]]
 name = "rff-codec-webp"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "rff-codec",
  "rff-core",
@@ -5615,7 +5615,7 @@ dependencies = [
 
 [[package]]
 name = "rff-format-webp"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "rff-core",
  "rff-format",
@@ -5656,7 +5656,7 @@ version = "0.9.9"
 
 [[package]]
 name = "rff-server"
-version = "0.3.54"
+version = "0.3.55"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6138,7 +6138,7 @@ source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master
 
 [[package]]
 name = "rusty_mp3"
-version = "1.2.4"
+version = "1.2.5"
 dependencies = [
  "rusty_alloc-api",
 ]
@@ -6180,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_svgtree"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fontdb",
  "harfrust",
@@ -6228,7 +6228,7 @@ version = "0.3.0"
 
 [[package]]
 name = "rusty_webp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "byteorder-lite",
  "quick-error",

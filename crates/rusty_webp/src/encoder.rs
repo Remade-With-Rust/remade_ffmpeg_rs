@@ -320,6 +320,7 @@ enum Tok {
     /// Copy `len` pixels from `dist_code` (already neighbour-mapped) back.
     Copy { len: u16, dist_code: u32 },
 }
+// Cannot fail at run time: a const assertion is checked at compile time.
 const _: () = assert!(std::mem::size_of::<Tok>() == 8 && MAX_MATCH <= u16::MAX as usize);
 
 /// Pack an RGBA byte quad into the ARGB word the spec hashes and matches on.
