@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.4.0...rusty_webp-v0.5.0) - 2026-12-05
+
+### Other
+
+- *(rusty_webp)* overflow checks cost nothing measurable (H-05), checked canvas size (R-003) ([#302](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/302))
+
 ### Fixed
 
 - `WebPDecoder::read_frame` sizes the animation canvas in `usize` with checked steps and returns `DecodingError::ImageTooLarge` when it does not fit, instead of a `u32` product that wrapped above 4 GiB (risk R-003).
