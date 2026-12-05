@@ -5,31 +5,32 @@ no `-sys` crate, no C toolchain in the build.
 
 ## What it is
 
-- **A Linux-only H.264, HEVC and AV1 encode path, validated at constant QP.** NV12 frames
-  in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out for
-  H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
+- **H.264, HEVC and AV1 encoding on Linux x86-64 and Windows x86-64**, at constant QP or
+  under bitrate rate control (CBR, VBR, with a VBV buffer size, changeable on the fly). NV12
+  frames in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out
+  for H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
   byte-identical to FFmpeg's `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` at matched settings.
-  Linux x86-64 only.
+- **Low-latency streaming**: ultra-low-latency tuning, presets P1 to P7, an infinite GOP with
+  an IDR on exactly the frame asked for, zero reorder delay, one packet back per `encode`
+  call, and bitrate changes without a new session (`Encoder::reconfigure`).
 - **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
-  **530.41.03 or newer on Linux**. Without them every entry point returns a typed error;
-  nothing falls back to software.
+  **530.41.03 or newer on Linux, 531.61 or newer on Windows**. Without them every entry point
+  returns a typed error; nothing falls back to software.
 - **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
   closed driver library. This crate replaces the C layer above the driver, not the driver.
 - **AV1 needs an RTX 40 series GPU or later.** On an older GPU the encoder refuses an AV1
   configuration with `Error::UnsupportedConfig`.
-- **The Windows loader is a stub.** The crate builds on Windows and the ABI is proven for it,
-  but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: bitrate rate control (VBR, CBR), 4:4:4 input, lossless, reconfiguration,
-  AV1 hierarchical GOPs and film grain.
+- Not here yet: D3D11 texture input on Windows (frames come from host memory, uploaded
+  through CUDA), 4:4:4 input, lossless, AV1 hierarchical GOPs and film grain.
 
 ## What "pure Rust" means for a hardware encoder
 
 | | The usual way | Here |
 |---|---|---|
 | Interface definitions | `nvEncodeAPI.h`, `bindgen`, a `-sys` crate | `#[repr(C)]` types written in Rust (`src/abi/`) |
-| Loading the driver | C loader, link-time dependency | `libnvidia-encode.so.1` opened at run time |
-| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` opened at run time |
+| Loading the driver | C loader, link-time dependency | `libnvidia-encode.so.1` or `nvEncodeAPI64.dll` opened at run time |
+| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` or `nvcuda.dll` opened at run time |
 | Build requirements | C compiler, libclang | none: no build script, no dependencies |
 
 A machine without an NVIDIA GPU builds and runs it; loading reports a typed error.
@@ -142,9 +143,60 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   nothing: collect packets and send the frame again.
 - Dropping an encoder at any point is safe, including with frames still inside the driver.
 
+## Low latency and rate control
+
+A game-streaming host's configuration: HEVC at a target bitrate under CBR, a VBV buffer of
+one frame's worth of bits, preset P1, ultra-low-latency tuning, an infinite GOP, no
+B-frames, and keyframes only when the client asks for one:
+
+```rust,no_run
+use rusty_nvenc::{Bitrate, Config, Encoder, Frame, Preset, RateControl, Tuning};
+
+fn stream(frames: &[Vec<u8>], asks: &[bool]) -> Result<(), rusty_nvenc::Error> {
+    let mut config = Config::hevc(1920, 1080);
+    config.frame_rate = (60, 1);
+    config.preset = Preset::P1;
+    config.tuning = Tuning::UltraLowLatency; // output delay 0: a packet per call
+    let mut bitrate = Bitrate::new(20_000_000);
+    bitrate.vbv_buffer_size = bitrate.one_frame_vbv(config.frame_rate);
+    config.rate_control = RateControl::Cbr(bitrate);
+    config.gop_length = Some(Config::INFINITE_GOP);
+    config.b_frames = Some(0);
+    config.zero_reorder_delay = Some(true);
+    let mut encoder = Encoder::new(&config)?;
+    for (i, nv12) in frames.iter().enumerate() {
+        let mut frame = Frame::from_nv12(nv12, 1920, 1080, i as u64)?;
+        frame.force_keyframe = asks[i]; // an IDR, with VPS/SPS/PPS, on this frame
+        if let Some(packet) = encoder.encode(&frame)? {
+            let _ = packet.data; // send it
+        }
+        if i == 600 {
+            // Live adaptation: no new session, no keyframe.
+            let mut lower = Bitrate::new(12_000_000);
+            lower.vbv_buffer_size = lower.one_frame_vbv(config.frame_rate);
+            encoder.reconfigure(RateControl::Cbr(lower))?;
+        }
+    }
+    Ok(())
+}
+```
+
+- `RateControl::Cbr(Bitrate)` and `RateControl::Vbr(Bitrate)`; `Bitrate` holds the average,
+  the maximum, the VBV buffer size and its initial fullness, in bits. Fields left `None` keep
+  the driver's preset values (FFmpeg instead puts twice the bitrate in the VBV buffer when
+  `-bufsize` is not given).
+- Under CBR with a one-frame buffer the driver keeps every picture except keyframes inside
+  it; keyframes may overshoot (NVENC's own `lowDelayKeyFrameScale`). FFmpeg's stream is the
+  same bytes.
+- `Frame::force_keyframe` makes that frame an IDR. `Config::INFINITE_GOP` with a low-latency
+  tuning means there are no others (lookahead presets under high-quality tuning add
+  keyframes at scene cuts).
+- `Encoder::reconfigure` takes a CBR or VBR setting and applies it from the next frame;
+  fields left `None` keep the values the encoder runs with.
+
 ## Capabilities
 
-Linux only (`Session` and `CudaContext` do not exist on other targets):
+Linux and Windows x86-64 (`Session` and `CudaContext` do not exist on other targets):
 
 ```rust,ignore
 use std::sync::Arc;
@@ -339,13 +391,17 @@ dropped on a third; several encoders on several threads can share one `Driver` a
 
 | Target | ABI layout proof | What runs |
 |---|---|---|
-| Linux x86-64 | yes | everything above |
-| Windows x86-64 | yes | nothing yet: `Error::Unsupported` |
+| Linux x86-64 | yes | everything above; the driver from the loader's search path |
+| Windows x86-64 | yes | everything above; `nvEncodeAPI64.dll` and `nvcuda.dll` from `System32` only |
 | anything else, wasm32 included | constants only | `Error::Unsupported` |
 
 The crate builds everywhere. `Encoder`, `Config`, `Frame`, `Packet` and the capability types
 exist on every target, so code that uses them compiles everywhere; `Session` and
-`CudaContext` exist only on Linux x86-64.
+`CudaContext` exist only on Linux and Windows x86-64.
+
+On Windows a bare library name is looked for in `System32` only
+(`LOAD_LIBRARY_SEARCH_SYSTEM32`): a DLL of the same name planted next to the program or in the
+working directory is never loaded. `Driver::load_from` with a path loads that file.
 
 ## How the ABI is kept correct
 
@@ -376,7 +432,7 @@ each block with a `// SAFETY:` comment:
 
 | Module | Why |
 |---|---|
-| `loader` | `dlopen`/`dlsym`, the two calls the driver exports, `Send`/`Sync` for `Driver` |
+| `loader` | `dlopen`/`dlsym` (Linux) or `LoadLibraryExW`/`GetProcAddress` (Windows), the two calls the driver exports, `Send`/`Sync` for `Driver` |
 | `device::cuda` | calls into the CUDA driver library, `Send`/`Sync` for `CudaContext` |
 | `session` | calls through the driver's function table, reading a locked bitstream, `Send` for `Session` |
 | `encoder` | the encoder's borrow of its own session, and `Send` for `Encoder` |
@@ -396,7 +452,7 @@ The library never sets a global allocator.
 ```sh
 cargo test                       # no GPU needed
 
-# With an NVIDIA GPU, on Linux:
+# With an NVIDIA GPU, on Linux or Windows:
 cargo test --release --features fault-injection -- --ignored --test-threads 1
 cargo run --release --example nvenc_probe -- --all
 cargo run --release --example nvenc_leak -- 1000
