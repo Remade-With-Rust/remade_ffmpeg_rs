@@ -67,6 +67,11 @@ pub(crate) struct LosslessDecoder<R> {
     transform_order: Vec<u8>,
     width: u16,
     height: u16,
+    /// Scratch kept across the Huffman codes of an image: the code lengths
+    /// being read, and the code-length code that reads them. Both are dead
+    /// once a code is built, so they are reused rather than reallocated.
+    code_lengths: Vec<u16>,
+    code_length_code: HuffmanTree,
 }
 
 impl<R: BufRead> LosslessDecoder<R> {
@@ -78,6 +83,8 @@ impl<R: BufRead> LosslessDecoder<R> {
             transform_order: Vec::new(),
             width: 0,
             height: 0,
+            code_lengths: Vec::new(),
+            code_length_code: HuffmanTree::build_single_node(0),
         }
     }
 
@@ -386,7 +393,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                 Ok(HuffmanTree::build_two_node(zero_symbol, one_symbol))
             }
         } else {
-            let mut code_length_code_lengths = vec![0; CODE_LENGTH_CODES];
+            let mut code_length_code_lengths = [0; CODE_LENGTH_CODES];
 
             let num_code_lengths = 4 + self.bit_reader.read_bits::<usize>(4)?;
             for i in 0..num_code_lengths {
@@ -394,21 +401,44 @@ impl<R: BufRead> LosslessDecoder<R> {
                     self.bit_reader.read_bits(3)?;
             }
 
-            let new_code_lengths =
-                self.read_huffman_code_lengths(code_length_code_lengths, alphabet_size)?;
+            self.read_huffman_code_lengths(&code_length_code_lengths, alphabet_size)?;
 
-            HuffmanTree::build_implicit(new_code_lengths)
+            HuffmanTree::build_implicit(&self.code_lengths)
         }
     }
 
-    /// Reads huffman code lengths
+    /// Reads huffman code lengths into `self.code_lengths`
     fn read_huffman_code_lengths(
         &mut self,
-        code_length_code_lengths: Vec<u16>,
+        code_length_code_lengths: &[u16],
         num_symbols: u16,
-    ) -> Result<Vec<u16>, DecodingError> {
-        let table = HuffmanTree::build_implicit(code_length_code_lengths)?;
+    ) -> Result<(), DecodingError> {
+        let mut scratch = std::mem::take(&mut self.code_length_code);
+        if scratch.is_single_node() {
+            // first use: code-length codes are at most seven bits long
+            scratch = HuffmanTree::scratch(7);
+        }
+        let table = HuffmanTree::build_implicit_reusing(code_length_code_lengths, scratch)?;
+        let mut code_lengths = std::mem::take(&mut self.code_lengths);
+        if code_lengths.capacity() == 0 {
+            // first use: room for the largest alphabet, a green code with
+            // the largest colour cache
+            code_lengths.reserve(usize::from(ALPHABET_SIZE[0]) + (1 << 11));
+        }
+        let result = self.read_code_lengths_with(&table, num_symbols, &mut code_lengths);
+        self.code_length_code = table;
+        self.code_lengths = code_lengths;
+        result
+    }
 
+    /// Reads `num_symbols` code lengths with the code-length code `table`
+    /// into `code_lengths` (resized to fit, all zero first).
+    fn read_code_lengths_with(
+        &mut self,
+        table: &HuffmanTree,
+        num_symbols: u16,
+        code_lengths: &mut Vec<u16>,
+    ) -> Result<(), DecodingError> {
         let mut max_symbol = if self.bit_reader.read_bits::<u8>(1)? == 1 {
             let length_nbits = 2 + 2 * self.bit_reader.read_bits::<u8>(3)?;
             let max_minus_two = self.bit_reader.read_bits::<u16>(length_nbits)?;
@@ -420,7 +450,8 @@ impl<R: BufRead> LosslessDecoder<R> {
             num_symbols
         };
 
-        let mut code_lengths = vec![0; usize::from(num_symbols)];
+        code_lengths.clear();
+        code_lengths.resize(usize::from(num_symbols), 0);
         let mut prev_code_len = 8; //default code length
 
         let mut symbol = 0;
@@ -469,7 +500,7 @@ impl<R: BufRead> LosslessDecoder<R> {
             }
         }
 
-        Ok(code_lengths)
+        Ok(())
     }
 
     /// Decodes the image data using the huffman trees and either of the 3 methods of decoding
