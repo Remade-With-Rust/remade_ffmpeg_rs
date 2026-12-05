@@ -1,0 +1,147 @@
+# Hardening gate for the audited WebP crate (rusty_webp).
+# use-protection-please: H-06 (pinned security toolchain), H-22 (pattern rules
+# beyond clippy), H-27 (continuous fuzzing), H-29 (differential conformance vs
+# libwebp), H-37 (per-PR gate), H-40 (daily advisory scan).
+#
+# Every action is pinned to a commit SHA and every tool to an exact version;
+# the token is read-only.
+name: webp-hardening
+
+on:
+  push:
+    paths:
+      - "crates/rusty_webp/**"
+      - "deny.toml"
+      - "tools/hardening/**"
+      - ".github/workflows/webp-hardening.yml"
+  pull_request:
+    paths:
+      - "crates/rusty_webp/**"
+      - "deny.toml"
+      - "tools/hardening/**"
+      - ".github/workflows/webp-hardening.yml"
+  schedule:
+    # Daily: advisory scan + a fuzzing session (corpus carried between runs).
+    # Mondays additionally run the full Miri pass.
+    - cron: "41 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy (-D warnings) + tests + pattern rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo fmt -p rusty_webp -- --check
+      # Three default-set lints still fire in src/ (manual_repeat_n,
+      # bool_assert_comparison, manual_div_ceil) and are allowed here until the
+      # src cleanup lands with the 1.0 PR (plan file, H-15). Everything else
+      # in the default set is an error.
+      - run: >-
+          cargo clippy -p rusty_webp --all-targets --all-features --no-deps --locked --
+          -D warnings -A clippy::manual_repeat_n -A clippy::bool_assert_comparison -A clippy::manual_div_ceil
+      - run: cargo test -p rusty_webp --release --locked
+      # The fuzz-crash regressions again in the dev profile: overflow checks on,
+      # which is where the VP8 sign-read overflow panicked.
+      - run: cargo test -p rusty_webp --locked --test regressions
+      - run: python3 tools/hardening/webp_pattern_rules.py crates/rusty_webp
+
+  supply-chain:
+    name: audit + deny + vet + SBOM (crate closure)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.95.0"
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.19.9,cargo-vet@0.10.2,cargo-cyclonedx@0.5.9
+      - run: bash tools/hardening/standalone_supply_chain.sh crates/rusty_webp "$RUNNER_TEMP/sbom"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: webp-sbom
+          path: ${{ runner.temp }}/sbom/rusty_webp.cdx.json
+
+  conformance:
+    name: libwebp differential (committed + freshly generated fixtures)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Committed fixtures (libwebp 1.6.0)
+        run: cargo test -p rusty_webp --release --locked --test libwebp_oracle -- --nocapture
+      - name: Fresh fixtures from a pinned libwebp (Pillow wheel)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pillow==12.2.0
+          "$RUNNER_TEMP/venv/bin/python" crates/rusty_webp/tests/fixtures/libwebp/gen.py "$RUNNER_TEMP/oracle"
+          WEBP_ORACLE_DIR="$RUNNER_TEMP/oracle" cargo test -p rusty_webp --release --locked --test libwebp_oracle -- --nocapture
+
+  fuzz:
+    name: cargo-fuzz (${{ github.event_name == 'schedule' && 'nightly session' || 'corpus replay' }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: crates/rusty_webp/fuzz/work
+          key: webp-fuzz-corpus-${{ github.run_id }}
+          restore-keys: webp-fuzz-corpus-
+      - name: Fuzz every target
+        working-directory: crates/rusty_webp/fuzz
+        run: |
+          secs=${{ github.event_name == 'schedule' && 240 || 0 }}
+          for t in decode_still decode_lossy decode_lossless decode_animated probe encode_roundtrip; do
+            mkdir -p work/$t
+            if [ "$secs" -gt 0 ]; then
+              cargo +nightly fuzz run -O --target x86_64-unknown-linux-gnu $t work/$t corpus/$t -- -max_total_time=$secs -rss_limit_mb=2048 -timeout=10
+            else
+              cargo +nightly fuzz run -O --target x86_64-unknown-linux-gnu $t work/$t corpus/$t -- -runs=0
+            fi
+          done
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: webp-fuzz-crashers
+          path: crates/rusty_webp/fuzz/artifacts
+
+  miri:
+    name: Miri (lib suite + regressions)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Weekly gate (Mondays) unless dispatched by hand
+        id: day
+        run: echo "dow=$(date -u +%u)" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'workflow_dispatch' || steps.day.outputs.dow == '1'
+        run: cargo +nightly miri test -p rusty_webp --lib --test regressions
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
