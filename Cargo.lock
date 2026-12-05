@@ -6228,7 +6228,7 @@ version = "0.3.0"
 
 [[package]]
 name = "rusty_webp"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "byteorder-lite",
  "quick-error",
