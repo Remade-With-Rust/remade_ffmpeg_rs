@@ -118,7 +118,7 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
 - `send_frame`, `receive_packet` and `finish` are the three calls underneath; `encode` is
   `send_frame` then `receive_packet`.
 - Packets come out a little behind the frames. The encoder keeps `Config::output_delay`
-  pictures back (2 by default, 0 for the low-latency tunings) so that the GPU encodes one
+  pictures back (by default 8 when B-frames or lookahead may be on, 2 when they are off, 0 for the low-latency tunings) so that the GPU encodes one
   frame while the next is uploaded; B-frames and lookahead hold more. So the first calls to
   `encode` return `None`, and `finish` then `receive_packet` hands out the rest. The delay
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
@@ -396,22 +396,23 @@ driver call. Whole process pinned to one logical CPU (affinity mask 0x4), 10 rou
 | Cell (1920x1080, 1,800 frames) | Wall, ours / FFmpeg (ours faster in) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
 |---|---|---|---|---|
 | HEVC P1 Main, no B-frames, QP 27 | **0.58** (10 of 10) | 0.55 | 1.02 (0.92..1.49) | 731 / 468 |
-| HEVC P4 Main 10 (P010), 2 B-frames, default output delay 2 | 0.92 (6 of 10) | 0.55 | 1.05 (0.85..1.17) | 308 / 279 |
-| ... with `output_delay = Some(8)` | **0.63** (9 of 10) | 0.60 | 0.99 (0.86..1.34) | 445 / 275 |
+| HEVC P4 Main 10 (P010), 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 0.92 (6 of 10) | 0.55 | 1.05 (0.85..1.17) | 308 / 279 |
+| ... with output delay 8 (the default since 0.5.0) | **0.63** (9 of 10) | 0.60 | 0.99 (0.86..1.34) | 445 / 275 |
 | HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0 (the latency default) | 1.59 (0 of 10) | 0.62 | 1.00 (0.92..1.06) | 322 / 516 |
 | ... with `output_delay = Some(2)` | **0.76** (10 of 10) | 0.63 | 1.02 (0.89..1.11) | 659 / 527 |
 | H.264 P1 Main, no B-frames | **0.75** (10 of 10) | 0.59 | 1.00 (0.94..1.13) | 747 / 549 |
-| H.264 P4 High, 2 B-frames, default output delay 2 | 1.20 (2 of 10) | 0.57 | 1.02 (0.66..1.11) | 371 / 481 |
-| ... with `output_delay = Some(8)` | 1.03 (2 of 10) | 1.09 | 1.01 (0.93..1.10) | 455 / 461 |
+| H.264 P4 High, 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 1.20 (2 of 10) | 0.57 | 1.02 (0.66..1.11) | 371 / 481 |
+| ... with output delay 8 (the default since 0.5.0) | 1.03 (2 of 10) | 1.09 | 1.01 (0.93..1.10) | 455 / 461 |
 | AV1 P1 8-bit, no B-frames, QP 100 | **0.59** (10 of 10) | 0.56 | 1.02 (0.91..1.09) | 786 / 461 |
-| AV1 P4 10-bit (P010), 2 B-frames, default output delay 2 | 1.28 (1 of 10) | 0.55 | 1.05 (0.94..1.23) | 221 / 293 |
-| ... with `output_delay = Some(8)` | **0.72** (10 of 10) | 0.67 | 1.01 (0.96..1.06) | 417 / 295 |
+| AV1 P4 10-bit (P010), 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 1.28 (1 of 10) | 0.55 | 1.05 (0.94..1.23) | 221 / 293 |
+| ... with output delay 8 (the default since 0.5.0) | **0.72** (10 of 10) | 0.67 | 1.01 (0.96..1.06) | 417 / 295 |
 
 Without B-frames this crate is faster than FFmpeg in all three codecs. With B-frames the
-Windows driver needs more pictures in flight than the default output delay of 2 keeps.
-The defaults were tuned under WSL, where 2 was enough. FFmpeg keeps about 11 in flight.
-With `output_delay = Some(8)`, HEVC and AV1 come out ahead and H.264 at parity. The stream
-does not change.
+Windows driver needs more pictures in flight than an output delay of 2 keeps (0.4's default,
+tuned under WSL; FFmpeg keeps about 11 in flight). Since 0.5.0 the default is 8 whenever
+B-frames or lookahead may be on, and HEVC and AV1 come out ahead and H.264 at parity. The
+stream does not change. These numbers are provisional: another process was timing GPU decode
+on the same card during part of the runs; they will be re-measured on a quiet GPU.
 
 The ULL row with delay 0 is the latency configuration: each packet comes back before the
 next frame is sent (see `nvenc_lowlat`; P1 at 1080p is 1.5 ms per frame at p50). FFmpeg

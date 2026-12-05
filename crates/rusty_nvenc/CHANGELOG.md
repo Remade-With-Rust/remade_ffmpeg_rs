@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.4.0...rusty_nvenc-v0.5.0) - 2026-12-05
+
+### Highlights
+
+- **Windows x86-64.** `Encoder`, `Session` and `CudaContext` now work natively on Windows. `nvEncodeAPI64.dll` and `nvcuda.dll` are loaded from System32 only, so a DLL planted beside the program or in the working directory is never picked up. On an RTX 4060 Laptop (driver 616.64) the output is byte-identical to FFmpeg 9.1's encoders: HEVC 46 of 46 at constant QP and 24 of 24 with rate control, H.264 14 of 14, AV1 14 of 14.
+- **Bitrate rate control.** `RateControl::Cbr` and `RateControl::Vbr` with a VBV buffer size, `Bitrate::one_frame_vbv` for low-latency streaming, and `Bitrate::initial_qp`.
+- **Keyframes on request.** `Frame::force_keyframe` makes exactly that frame an IDR, carrying its parameter sets. `Config::INFINITE_GOP` turns off scheduled keyframes.
+- **Low-latency controls.** `Config::zero_reorder_delay`, with the ultra-low-latency tuning. HEVC 1080p60 at P1 with CBR and a one-frame VBV measured 1.51 / 2.08 / 2.75 ms per frame (p50 / p99 / max), upload included.
+- **`Encoder::reconfigure`** changes bitrate and VBV size in place, with no new session and no keyframe. It accepts CBR and VBR.
+
+### Changed
+
+- **The default output delay is 8 when B-frames or lookahead may be on.** That covers `b_frames` left to the preset, any B-frames, and P6/P7. It stays 2 when `b_frames = Some(0)` on P1-P5, and 0 for the low-latency tunings. On native Windows the old default of 2 left the GPU waiting: at 1080p with two B-frames it took 1.20-1.28 times FFmpeg's wall time, against 0.63-1.03 with 8. No byte of any stream changes. New constant: `Config::REORDER_OUTPUT_DELAY`.
+
+### Added
+
+- Examples `nvenc_lowlat` (per-frame latency of a low-latency configuration) and `nvenc_bench`, plus `TESTING-WINDOWS.md` for testers.
+- A Windows CI job: build, clippy `-D warnings` and tests, without a GPU.
+
+### Notes
+
+- The driver lets IDRs exceed a one-frame VBV by 1.16-1.31 times. FFmpeg's stream is the same bytes.
+- The Windows speed table in the README is provisional: another process was timing GPU decode on the same card during part of the runs.
+- Not yet: D3D11 texture input.
+
 ## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.3.0...rusty_nvenc-v0.4.0) - 2026-12-04
 
 ### Highlights

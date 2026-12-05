@@ -476,9 +476,12 @@ pub struct Config {
     pub av1: Av1Options,
     /// How many pictures the encoder keeps back while the GPU works on
     /// them: `Encoder::receive_packet` hands a picture out only once this
-    /// many newer ones have been started. `None` is
-    /// [`Config::DEFAULT_OUTPUT_DELAY`] for the high-quality tuning and 0
-    /// for the low-latency tunings; at most [`Config::MAX_OUTPUT_DELAY`].
+    /// many newer ones have been started. `None` is 0 for the low-latency
+    /// tunings; otherwise [`Config::DEFAULT_OUTPUT_DELAY`] when B-frames are
+    /// off (`b_frames = Some(0)`) on a preset without lookahead (P1-P5), and
+    /// [`Config::REORDER_OUTPUT_DELAY`] when the stream may reorder or look
+    /// ahead (B-frames on or left to the preset, or P6/P7). At most
+    /// [`Config::MAX_OUTPUT_DELAY`].
     ///
     /// It trades latency for throughput and changes no byte of the stream.
     /// At 0 every packet is collected as soon as its picture has been
@@ -496,8 +499,16 @@ pub struct Config {
 
 impl Config {
     /// The output delay of the high-quality tuning when
-    /// [`Config::output_delay`] is `None`.
+    /// [`Config::output_delay`] is `None` and the stream neither reorders
+    /// nor looks ahead.
     pub const DEFAULT_OUTPUT_DELAY: u32 = 2;
+
+    /// The output delay of the high-quality tuning when
+    /// [`Config::output_delay`] is `None` and the stream may carry B-frames
+    /// or lookahead. Measured natively on Windows (RTX 4060, H.264 P4 with
+    /// two B-frames): delay 2 took 8.9 s, 4 took 5.6 s and 8 took 3.7 s,
+    /// level with FFmpeg; the stream is identical at every delay.
+    pub const REORDER_OUTPUT_DELAY: u32 = 8;
 
     /// The largest [`Config::output_delay`].
     pub const MAX_OUTPUT_DELAY: u32 = 32;
@@ -513,7 +524,10 @@ impl Config {
     pub fn effective_output_delay(&self) -> u32 {
         self.output_delay.unwrap_or(match self.tuning {
             Tuning::LowLatency | Tuning::UltraLowLatency => 0,
-            _ => Self::DEFAULT_OUTPUT_DELAY,
+            _ if self.b_frames == Some(0) && !matches!(self.preset, Preset::P6 | Preset::P7) => {
+                Self::DEFAULT_OUTPUT_DELAY
+            }
+            _ => Self::REORDER_OUTPUT_DELAY,
         })
     }
 
@@ -1095,6 +1109,16 @@ mod tests {
     #[test]
     fn the_output_delay_defaults_by_tuning() {
         let mut c = Config::h264(1280, 720);
+        // B-frames left to the preset: the stream may reorder.
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.b_frames = Some(2);
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.b_frames = Some(0);
+        assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
+        // P6/P7 look ahead even without B-frames.
+        c.preset = Preset::P7;
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.preset = Preset::P1;
         assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
         c.tuning = Tuning::LowLatency;
         assert_eq!(c.effective_output_delay(), 0);
