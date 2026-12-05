@@ -256,3 +256,8 @@ does it.
   hierarchical B-frames, adaptive quantization and lookahead knobs, HDR metadata, multi-GPU
   selection beyond `Config::device` (a CUDA ordinal).
 - Width and height must be even.
+- **Throughput with B-frames wants `output_delay = Some(8)` on Windows.** The default (2)
+  was tuned under WSL. On native Windows with B-frames it leaves the GPU waiting: at 1080p,
+  1.2 to 1.3 times FFmpeg's wall time, against 0.63 to 1.03 with 8. Bytes do not change.
+  The low-latency tunings default to 0, which is right for per-frame latency, but it halves
+  throughput.

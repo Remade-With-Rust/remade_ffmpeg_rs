@@ -6,7 +6,9 @@ AV1 8- and 10-bit, at constant QP; AV1 2026-12-03). The rest of B6, and B8 onwar
 started. Section 10 lists what B0 to B2 found that differs from this plan as first written,
 section 11 what B3 to B5 found, section 12 what the first speed hunt found, section 13 the part
 of B6 that is built (decode timestamps), section 14 what HEVC found, section 15 what AV1 found;
-the census is `nvenc-abi-census.md`.
+the census is `nvenc-abi-census.md`. Section 16 plans the native Windows x86-64 port (W1 to W8, HEVC first), and section 17
+records what it found (2026-12-05, draft PR #307): HEVC, H.264 and AV1 byte-identical to
+FFmpeg natively, CBR/VBR with a VBV buffer, forced IDR and `Encoder::reconfigure`.
 
 ## 1. What "pure Rust NVENC" means
 
@@ -1432,9 +1434,41 @@ The bitrate came within 2.0 to 2.4% under the target. Comet reported about 1.35 
 in 12.1, so the two are about level. Comet's side-by-side on its own content is the
 comparison that counts.
 
+### 17.6 W8: native speed
+
+Whole process pinned to one logical CPU (affinity mask 0x4), 10 rounds, with each round running ours, FFmpeg and FFmpeg again in rotating order; the FFmpeg pair is the null arm. FFmpeg 9.1 reads the raw 30-frame `testsrc2` clip with `-stream_loop` and `-f null`. Ours is `nvenc_bench`, under rusty_alloc, which reads the same file frame by frame and discards the packets. The bytes were checked equal to FFmpeg's in every cell (an FNV-1a hash of our stream against FFmpeg's file). Driver 616.64, RTX 4060 Laptop.
+
+| Cell (1920x1080, 1,800 frames) | Wall, ours / FFmpeg (ours faster in) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
+|---|---|---|---|---|
+| HEVC P1 Main, no B-frames, QP 27 | **0.58** (10 of 10) | 0.55 | 1.02 (0.92..1.49) | 731 / 468 |
+| HEVC P4 Main 10 (P010), 2 B-frames, default output delay 2 | 0.92 (6 of 10) | 0.55 | 1.05 (0.85..1.17) | 308 / 279 |
+| ... with `output_delay = Some(8)` | **0.63** (9 of 10) | 0.60 | 0.99 (0.86..1.34) | 445 / 275 |
+| HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0 (the latency default) | 1.59 (0 of 10) | 0.62 | 1.00 (0.92..1.06) | 322 / 516 |
+| ... with `output_delay = Some(2)` | **0.76** (10 of 10) | 0.63 | 1.02 (0.89..1.11) | 659 / 527 |
+| H.264 P1 Main, no B-frames | **0.75** (10 of 10) | 0.59 | 1.00 (0.94..1.13) | 747 / 549 |
+| H.264 P4 High, 2 B-frames, default output delay 2 | 1.20 (2 of 10) | 0.57 | 1.02 (0.66..1.11) | 371 / 481 |
+| ... with `output_delay = Some(8)` | 1.03 (2 of 10) | 1.09 | 1.01 (0.93..1.10) | 455 / 461 |
+| AV1 P1 8-bit, no B-frames, QP 100 | **0.59** (10 of 10) | 0.56 | 1.02 (0.91..1.09) | 786 / 461 |
+| AV1 P4 10-bit (P010), 2 B-frames, default output delay 2 | 1.28 (1 of 10) | 0.55 | 1.05 (0.94..1.23) | 221 / 293 |
+| ... with `output_delay = Some(8)` | **0.72** (10 of 10) | 0.67 | 1.01 (0.96..1.06) | 417 / 295 |
+
+Two findings:
+
+1. **The default output delay of 2 is too shallow on native Windows with B-frames.** In a
+   pinned sweep of single runs on H.264 P4 with 2 B-frames, delay 2 took 8.9 s, delay 4
+   5.6 s, delay 8 3.7 s and delay 16 3.7 s; FFmpeg took 3.7 s. AV1 10-bit showed the same
+   shape (7.9 s, 4.1 s, 4.1 s). Under WSL, delay 1 was the whole gain (12.2). The stream
+   does not change. Changing the default (for B-frames and lookahead, or on Windows only)
+   is a decision for Tim. Until then, set `output_delay = Some(8)` for throughput with
+   B-frames on Windows.
+2. **The first P010 arm converted bytes to `u16` on the CPU, frame by frame.** That cost
+   the HEVC Main 10 cell 1.11 against 0.92. `nvenc_bench` now reads P010 straight into the
+   16-bit buffer, as FFmpeg does.
+
 ### 17.7 Next
 
 - **D3D11 texture input** for Comet (#304).
+- **The default `output_delay` with B-frames on Windows** (17.6): Tim's call.
 - `lowDelayKeyFrameScale` as a knob, if Comet's keyframe bursts matter.
 - API 13 fields (time code skip, separate input/output bit depth) if FFmpeg's defaults are to
   be matched without flags.

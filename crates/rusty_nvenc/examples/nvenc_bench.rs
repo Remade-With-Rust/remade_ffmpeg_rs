@@ -6,8 +6,13 @@
 //! ```text
 //! nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010]
 //!     [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N]
-//!     [--gop N] [--bf N] [--cbr BPS [--vbv BITS]]
+//!     [--gop N] [--bf N] [--cbr BPS [--vbv BITS]] [--delay N]
 //! ```
+//!
+//! `--delay` is `Config::output_delay`. The low-latency tunings default to 0
+//! (each packet back before the next frame is sent, the lowest latency);
+//! FFmpeg keeps several frames in flight whatever the tuning, so a throughput
+//! comparison under ULL/LL sets `--delay 2` to match its pipelining.
 //!
 //! It prints the frame, packet and byte counts and an FNV-1a hash of the
 //! stream (work anchors: they must be the same in every run of a cell, and
@@ -36,7 +41,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010] \
          [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N] [--gop N] \
-         [--bf N] [--cbr BPS [--vbv BITS]]"
+         [--bf N] [--cbr BPS [--vbv BITS]] [--delay N]"
     );
     std::process::exit(2)
 }
@@ -120,6 +125,7 @@ fn run() -> Result<(), Error> {
             }
             "--qp" => c.rate_control = RateControl::const_qp(num() as u8),
             "--gop" => c.gop_length = Some(num()),
+            "--delay" => c.output_delay = Some(num()),
             "--bf" => c.b_frames = Some(num()),
             "--cbr" => cbr = Some(Bitrate::new(num())),
             "--vbv" => {
@@ -141,7 +147,7 @@ fn run() -> Result<(), Error> {
     let mut file = std::fs::File::open(&path).map_err(|_| Error::InvalidFrame {
         reason: "cannot open the clip",
     })?;
-    let mut raw = vec![0u8; frame_bytes];
+    let mut raw = vec![0u8; if p010 { 0 } else { frame_bytes }];
     let mut wide = vec![0u16; if p010 { samples } else { 0 }];
 
     let started = Instant::now();
@@ -155,19 +161,28 @@ fn run() -> Result<(), Error> {
         }
     };
     for i in 0..frames {
-        if file.read_exact(&mut raw).is_err() {
+        // P010 is read straight into the 16-bit buffer, as FFmpeg reads it:
+        // the file is little-endian and so is every target NVENC runs on.
+        let buffer: &mut [u8] = if p010 {
+            // SAFETY: `u16` has no padding and every bit pattern is valid, so
+            // its memory viewed as `2 * len` bytes may be written freely;
+            // the view lives only for this read.
+            unsafe {
+                core::slice::from_raw_parts_mut(wide.as_mut_ptr().cast::<u8>(), wide.len() * 2)
+            }
+        } else {
+            &mut raw
+        };
+        if file.read_exact(buffer).is_err() {
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| Error::InvalidFrame {
                     reason: "cannot rewind the clip",
                 })?;
-            file.read_exact(&mut raw).map_err(|_| Error::InvalidFrame {
+            file.read_exact(buffer).map_err(|_| Error::InvalidFrame {
                 reason: "the clip holds no whole frame of this size",
             })?;
         }
         if p010 {
-            for (s, b) in wide.iter_mut().zip(raw.chunks_exact(2)) {
-                *s = u16::from_le_bytes([b[0], b[1]]);
-            }
             let f = Frame::from_p010(&wide, width, height, i)?;
             encoder.send_frame(&f)?;
         } else {
