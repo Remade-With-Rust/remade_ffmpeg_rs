@@ -7,6 +7,12 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.2.5](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.4...rusty_mp3-v1.2.5) - 2026-12-05
+
+### Other
+
+- first hardening audit (use-protection-please), two fuzz-found decoder fixes; retire rusty_mp3 H-27 waiver ([#295](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/295))
+
 ## [1.2.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.3...rusty_mp3-v1.2.4) - 2026-12-04
 
 ### Performance
