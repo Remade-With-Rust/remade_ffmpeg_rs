@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::abi;
 use crate::caps::{BufferFormat, Profile};
-use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, Sample};
+use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, RateControl, Sample};
 use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::timestamps::DecodeTimestamps;
@@ -304,6 +304,38 @@ impl Encoder {
     #[must_use]
     pub fn output_delay(&self) -> usize {
         self.output_delay
+    }
+
+    /// Changes the rate control of the running encoder without a new
+    /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate
+    /// or VBV buffer size takes effect from the next frame sent, with no
+    /// keyframe forced and nothing else changed. Typical use is live
+    /// adaptation in a streaming host.
+    ///
+    /// Frames already sent are encoded under the old settings.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidConfig`]: the new rate control is not a bitrate mode
+    ///   ([`RateControl::Cbr`] or [`RateControl::Vbr`]), or fails the checks
+    ///   of [`Config::validate`](crate::Config::validate).
+    /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
+    /// - [`Error::Driver`]: the driver refused it (for example a switch the
+    ///   driver cannot make without a reset); the encoder keeps its old
+    ///   settings and stays usable.
+    pub fn reconfigure(&mut self, rate_control: RateControl) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder has been finished",
+            });
+        }
+        if rate_control.bitrate().is_none() {
+            return Err(Error::InvalidConfig {
+                reason: "reconfiguration takes a bitrate mode (CBR or VBR)",
+            });
+        }
+        rate_control.validate()?;
+        self.session().reconfigure_rate_control(&rate_control)
     }
 
     fn session(&self) -> &Session {

@@ -6,7 +6,7 @@
 
 use core::convert::Infallible;
 
-use crate::config::{Config, Frame, Packet, PixelFormat, Sample};
+use crate::config::{Config, Frame, Packet, PixelFormat, RateControl, Sample};
 use crate::{Driver, Error};
 
 /// A hardware H.264 or HEVC encoder. Not available on this target:
@@ -28,7 +28,7 @@ impl Encoder {
         Err(match Driver::load() {
             Err(e) => e,
             Ok(_) => Error::Unsupported {
-                reason: "encoding is only built for Linux x86-64 so far",
+                reason: "encoding is built for Linux x86-64 and Windows x86-64 only",
             },
         })
     }
@@ -131,6 +131,15 @@ impl Encoder {
     ///
     /// None on this target: the method cannot be reached.
     pub fn encode<S: Sample>(&mut self, _frame: &Frame<'_, S>) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
+    /// Changes the rate control in place.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn reconfigure(&mut self, _rate_control: RateControl) -> Result<(), Error> {
         match self.never {}
     }
 

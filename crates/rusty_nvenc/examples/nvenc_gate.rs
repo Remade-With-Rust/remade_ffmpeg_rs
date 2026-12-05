@@ -46,8 +46,8 @@
 use std::process::ExitCode;
 
 use rusty_nvenc::{
-    Av1Color, Config, Encoder, EntropyCoding, Error, Frame, Packet, PictureType, PixelFormat,
-    Preset, Profile, RateControl, Sample, Tuning,
+    Av1Color, Bitrate, Config, Encoder, EntropyCoding, Error, Frame, Packet, PictureType,
+    PixelFormat, Preset, Profile, RateControl, Sample, Tuning,
 };
 
 // Project convention: every binary that carries an encoder runs under
@@ -78,6 +78,16 @@ struct Args {
     /// negative, closer) than they are: a caller's wrong stride. The data
     /// does not move.
     lie_stride: i64,
+    /// Frames to send with `force_keyframe` set.
+    force_idr: Vec<usize>,
+    /// Bitrate rate control: `cbr` or `vbr`, applied after the flags.
+    rc: Option<String>,
+    bitrate: Option<u32>,
+    maxrate: Option<u32>,
+    bufsize: Option<u32>,
+    /// `--reconfigure FRAME:BITRATE:BUFSIZE`: change the rate control in
+    /// place before sending that frame.
+    reconfigure: Option<(usize, u32, u32)>,
 }
 
 fn usage() -> ! {
@@ -90,7 +100,7 @@ fn usage() -> ! {
          [--aud on|off] \
          [--entropy cabac|cavlc] [--t8x8 on|off] [--pic-timing on|off] \
          [--bitstream-restriction on|off] [--slices N] [--fps N] [--frames N] [--min-psnr DB] \
-         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--output-delay N] \n         [--fault NAME[=N]]"
+         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--output-delay N] \n         [--rc cbr|vbr --bitrate BPS [--maxrate BPS] [--bufsize BITS|1frame]] [--zerolatency on|off] \n         [--bp-sei on|off] [--force-idr N,M,...] [--reconfigure FRAME:BPS:BUFSIZE] [--gop N|inf] \n         [--fault NAME[=N]]"
     );
     std::process::exit(2)
 }
@@ -136,7 +146,14 @@ fn parse_args() -> Args {
         stride_pad: 0,
         late: false,
         lie_stride: 0,
+        force_idr: Vec::new(),
+        rc: None,
+        bitrate: None,
+        maxrate: None,
+        bufsize: None,
+        reconfigure: None,
     };
+    let mut one_frame_vbv = false;
     while let Some(flag) = it.next() {
         if flag == "--late" {
             args.late = true;
@@ -168,7 +185,35 @@ fn parse_args() -> Args {
                     usage()
                 }
             }
+            "--gop" if value == "inf" => args.config.gop_length = Some(Config::INFINITE_GOP),
             "--gop" => args.config.gop_length = Some(number()),
+            "--rc" => {
+                if !matches!(value.as_str(), "cbr" | "vbr") {
+                    usage()
+                }
+                args.rc = Some(value);
+            }
+            "--bitrate" => args.bitrate = Some(number()),
+            "--maxrate" => args.maxrate = Some(number()),
+            "--bufsize" if value == "1frame" => one_frame_vbv = true,
+            "--bufsize" => args.bufsize = Some(number()),
+            "--zerolatency" => args.config.zero_reorder_delay = Some(value == "on"),
+            "--bp-sei" if args.hevc => args.config.hevc.buffering_period_sei = Some(value == "on"),
+            "--bp-sei" => args.config.h264.buffering_period_sei = Some(value == "on"),
+            "--force-idr" => {
+                args.force_idr = value
+                    .split(',')
+                    .map(|t| t.parse().unwrap_or_else(|_| usage()))
+                    .collect();
+            }
+            "--reconfigure" => {
+                let v: Vec<u32> = value
+                    .split(':')
+                    .map(|t| t.parse().unwrap_or_else(|_| usage()))
+                    .collect();
+                let [f, b, s] = v[..] else { usage() };
+                args.reconfigure = Some((f as usize, b, s));
+            }
             "--bf" => args.config.b_frames = Some(number()),
             "--profile" => {
                 args.config.profile = match (value.as_str(), args.hevc, args.av1) {
@@ -223,6 +268,20 @@ fn parse_args() -> Args {
             "--fault" => set_fault(&mut args.config, &value),
             _ => usage(),
         }
+    }
+    if let Some(rc) = &args.rc {
+        let Some(average) = args.bitrate else { usage() };
+        let mut b = Bitrate::new(average);
+        b.max = args.maxrate;
+        if one_frame_vbv {
+            args.bufsize = b.one_frame_vbv(args.config.frame_rate);
+        }
+        b.vbv_buffer_size = args.bufsize;
+        args.config.rate_control = if rc == "cbr" {
+            RateControl::Cbr(b)
+        } else {
+            RateControl::Vbr(b)
+        };
     }
     args
 }
@@ -637,6 +696,20 @@ fn encode<S: Sample>(
         };
         frame.pts = 1000 + 40 * i as u64;
         frame.duration = 40;
+        frame.force_keyframe = args.force_idr.contains(&i);
+        if let Some((at, bitrate, bufsize)) = args.reconfigure {
+            if at == i {
+                let mut b = Bitrate::new(bitrate);
+                b.vbv_buffer_size = Some(bufsize);
+                b.max = args.maxrate.map(|m| m.max(bitrate));
+                let rc = if args.rc.as_deref() == Some("vbr") {
+                    RateControl::Vbr(b)
+                } else {
+                    RateControl::Cbr(b)
+                };
+                encoder.reconfigure(rc)?;
+            }
+        }
         let lie = |stride: usize| usize::try_from(stride as i64 + args.lie_stride).unwrap_or(0);
         frame.y_stride = lie(frame.y_stride);
         frame.uv_stride = lie(frame.uv_stride);
@@ -1242,6 +1315,148 @@ fn main() -> ExitCode {
             args.min_psnr
         )
     });
+
+    // ---- Forced keyframes: on the frame asked for, and decodable from ---
+    let mut extra_keyframes = 0usize;
+    for p in &packets {
+        let asked = args.force_idr.contains(&(p.frame_index as usize));
+        if p.keyframe && p.frame_index != 0 && !asked {
+            extra_keyframes += 1;
+        }
+    }
+    for &k in &args.force_idr {
+        let Some(pos) = packets.iter().position(|p| p.frame_index as usize == k) else {
+            gates.check(false, || format!("forced keyframe {k}: no such frame"));
+            continue;
+        };
+        let p = &packets[pos];
+        gates.check(p.keyframe && p.picture_type == PictureType::Idr, || {
+            format!(
+                "forced keyframe {k}: the packet is {:?}, keyframe {}",
+                p.picture_type, p.keyframe
+            )
+        });
+        // The stream cut at that packet decodes on its own, to the same
+        // pictures the whole stream gave from there on.
+        let tail = &packets[pos..];
+        let decoded = if hevc {
+            let bytes: Vec<u8> = tail.iter().flat_map(|p| p.data.iter().copied()).collect();
+            decode_hevc(&bytes).map(|(yuv, frames, _)| (yuv, frames))
+        } else if args.av1 {
+            let units: Vec<&[u8]> = tail.iter().map(|p| &p.data[..]).collect();
+            decode_av1(&units).map(|(yuv, frames, _)| (yuv, frames))
+        } else {
+            let bytes: Vec<u8> = tail.iter().flat_map(|p| p.data.iter().copied()).collect();
+            rusty_h264::Decoder::new()
+                .decode_stream(&bytes)
+                .map(|frames| {
+                    let mut yuv = Vec::new();
+                    for f in &frames {
+                        yuv.extend_from_slice(&f.y);
+                        yuv.extend_from_slice(&f.u);
+                        yuv.extend_from_slice(&f.v);
+                    }
+                    (yuv, frames.len())
+                })
+                .map_err(|e| format!("{e:?}"))
+        };
+        match decoded {
+            Ok((tail_yuv, frames)) => {
+                let want = n - k;
+                let same = yuv.len() >= want * decoded_bytes
+                    && tail_yuv[..] == yuv[yuv.len() - want * decoded_bytes..];
+                gates.check(frames == want && same, || {
+                    format!(
+                        "forced keyframe {k}: the stream cut there decoded {frames} pictures (expected {want}), identical to the whole stream's: {same}"
+                    )
+                });
+            }
+            Err(e) => gates.check(false, || {
+                format!("forced keyframe {k}: the stream cut there does not decode: {e}")
+            }),
+        }
+    }
+    if !args.force_idr.is_empty() {
+        println!(
+            "forced keyframes: {} asked for, {extra_keyframes} other keyframes after frame 0",
+            args.force_idr.len()
+        );
+    }
+
+    // ---- Rate control: the bitrate, and every picture inside the VBV ----
+    let (fps_num, fps_den) = args.config.frame_rate;
+    let frame_bits: Vec<u64> = packets.iter().map(|p| p.data.len() as u64 * 8).collect();
+    let seconds = n as f64 * f64::from(fps_den) / f64::from(fps_num);
+    let actual_bps = stream.len() as f64 * 8.0 / seconds;
+    if let Some(b) = args.config.rate_control.bitrate() {
+        let max_bits = frame_bits.iter().copied().max().unwrap_or(0);
+        println!(
+            "rate: {:.0} bit/s against a target of {} ({:+.2}%), largest picture {max_bits} bits",
+            actual_bps,
+            b.average,
+            100.0 * (actual_bps / f64::from(b.average) - 1.0)
+        );
+        if let Some(size) = b.vbv_buffer_size {
+            let size = u64::from(size);
+            // A leaky bucket in decode order: it starts as full as the
+            // initial delay says (full when unset), fills at the bitrate the
+            // HRD signals (the maximum for VBR, the average for CBR) one
+            // frame interval at a time up to its size, and each picture is
+            // taken out whole when it is decoded. An underflow is a picture
+            // that was not all there yet.
+            let fill_rate = match args.config.rate_control {
+                RateControl::Vbr(b) => b.max.unwrap_or(b.average),
+                _ => b.average,
+            };
+            let per_frame = f64::from(fill_rate) * f64::from(fps_den) / f64::from(fps_num);
+            let mut level = b.vbv_initial_delay.map_or(size as f64, f64::from);
+            let (mut underflows, mut lowest) = (0usize, f64::INFINITY);
+            for &bits in &frame_bits {
+                level -= bits as f64;
+                if level < -0.5 {
+                    underflows += 1;
+                }
+                lowest = lowest.min(level);
+                level = (level + per_frame).min(size as f64);
+            }
+            // NVENC lets a keyframe overshoot a one-frame buffer on purpose:
+            // `lowDelayKeyFrameScale` (the ratio of I to P bits under CBR
+            // with a single-frame VBV) defaults to 1 for ultra low latency
+            // and 2 for low latency. So keyframes are reported and the gate
+            // holds the other pictures to the buffer.
+            let over = packets
+                .iter()
+                .zip(&frame_bits)
+                .filter(|(p, &b)| !p.keyframe && b > size)
+                .count();
+            let key_over = packets
+                .iter()
+                .zip(&frame_bits)
+                .filter(|(p, &b)| p.keyframe && b > size)
+                .count();
+            let max_inter = packets
+                .iter()
+                .zip(&frame_bits)
+                .filter(|(p, _)| !p.keyframe)
+                .map(|(_, &b)| b)
+                .max()
+                .unwrap_or(0);
+            println!(
+                "vbv: buffer {size} bits; largest non-key picture {:.3} of it, largest picture {:.3}; {over} non-key and {key_over} key pictures larger than it; bucket low point {lowest:.0} bits, {underflows} underflows (informational)",
+                max_inter as f64 / size as f64,
+                max_bits as f64 / size as f64
+            );
+            println!("vbv_over={over}");
+            println!("vbv_key_over={key_over}");
+            println!("vbv_underflows={underflows}");
+            println!("max_frame_bits={max_bits}");
+            println!("max_inter_frame_bits={max_inter}");
+            gates.check(over == 0, || {
+                format!("{over} non-key pictures are larger than the VBV buffer of {size} bits")
+            });
+        }
+        println!("bitrate={actual_bps:.0}");
+    }
 
     println!("codec={}", args.config.codec);
     println!("bit_depth={}", if ten_bit { 10 } else { 8 });

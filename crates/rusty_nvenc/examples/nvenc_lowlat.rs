@@ -1,0 +1,402 @@
+//! Low-latency streaming configuration (issue #304's acceptance case) with
+//! per-frame encode latency.
+//!
+//! ```sh
+//! # 1080p60 HEVC, CBR 20 Mbit/s, one-frame VBV, P1, ultra low latency,
+//! # infinite GOP, no B-frames, an IDR on demand every 120 frames:
+//! cargo run --release -p rusty_nvenc --example nvenc_lowlat
+//! cargo run --release -p rusty_nvenc --example nvenc_lowlat -- \
+//!     --codec hevc --size 1920x1080 --fps 60 --bitrate 20000000 --frames 1200 \
+//!     --preset p1 --idr-every 120 --out stream.hevc
+//! # Your own frames (raw NV12, tightly packed), looped if shorter:
+//! cargo run --release -p rusty_nvenc --example nvenc_lowlat -- --input clip.nv12 --size 1920x1080
+//! ```
+//!
+//! The configuration is the one a game-streaming host runs: an HEVC (or
+//! H.264, AV1) session with a target bitrate under CBR, a VBV buffer of one
+//! frame's worth of bits, the chosen preset (P1 by default), ultra-low-latency
+//! tuning, an infinite GOP, no B-frames, zero reorder delay and no output
+//! delay, so every `encode` call returns its own packet. Keyframes come only
+//! when asked for, through `Frame::force_keyframe`.
+//!
+//! Latency is measured per frame, from the moment `Encoder::encode` is called
+//! with the frame (the host-memory NV12 frame, uploaded inside the call) to
+//! the moment it returns the frame's packet: upload, submit, GPU encode and
+//! bitstream read-back. Frame generation is outside the timed window. The
+//! first `--warmup` frames are encoded and left out of the statistics.
+//!
+//! Printed: p50, p90, p99, p99.9 and max latency in milliseconds, the mean,
+//! the frame rate the loop sustained, process CPU time per frame, the output
+//! size and bitrate, the largest picture against the VBV buffer, and whether
+//! every requested IDR landed on its frame. The last lines are `key=value`
+//! pairs for scripts. Exit status 0 when every IDR landed where asked and no
+//! non-key picture exceeded the VBV buffer, 1 otherwise, 2 on an error.
+//!
+//! Not a pinned benchmark: run it on a quiet machine, several times.
+
+use std::process::ExitCode;
+use std::time::Instant;
+
+use rusty_nvenc::{Bitrate, Codec, Config, Encoder, Error, Frame, Preset, RateControl, Tuning};
+
+// Project convention: every binary that carries an encoder runs under
+// rusty_alloc. The library never sets an allocator.
+#[global_allocator]
+static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+struct Args {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    vbv: Option<u32>,
+    preset: Preset,
+    tuning: Tuning,
+    frames: usize,
+    warmup: usize,
+    idr_every: usize,
+    input: Option<String>,
+    out: Option<String>,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: nvenc_lowlat [--codec hevc|h264|av1] [--size WxH] [--fps N] [--bitrate BPS] \
+         [--vbv BITS] [--preset p1..p7] [--tune ull|ll|hq] [--frames N] [--warmup N] \
+         [--idr-every N (0: never)] [--input clip.nv12] [--out stream]"
+    );
+    std::process::exit(2)
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        codec: Codec::Hevc,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate: 20_000_000,
+        vbv: None,
+        preset: Preset::P1,
+        tuning: Tuning::UltraLowLatency,
+        frames: 1200,
+        warmup: 30,
+        idr_every: 120,
+        input: None,
+        out: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let Some(value) = it.next() else { usage() };
+        let number = || value.parse::<u64>().unwrap_or_else(|_| usage());
+        match flag.as_str() {
+            "--codec" => {
+                a.codec = match value.as_str() {
+                    "hevc" => Codec::Hevc,
+                    "h264" => Codec::H264,
+                    "av1" => Codec::Av1,
+                    _ => usage(),
+                }
+            }
+            "--size" => {
+                let (w, h) = value.split_once('x').unwrap_or_else(|| usage());
+                a.width = w.parse().unwrap_or_else(|_| usage());
+                a.height = h.parse().unwrap_or_else(|_| usage());
+            }
+            "--fps" => a.fps = number() as u32,
+            "--bitrate" => a.bitrate = number() as u32,
+            "--vbv" => a.vbv = Some(number() as u32),
+            "--preset" => {
+                a.preset = *Preset::ALL
+                    .iter()
+                    .find(|p| p.name() == value)
+                    .unwrap_or_else(|| usage());
+            }
+            "--tune" => {
+                a.tuning = match value.as_str() {
+                    "ull" => Tuning::UltraLowLatency,
+                    "ll" => Tuning::LowLatency,
+                    "hq" => Tuning::HighQuality,
+                    _ => usage(),
+                }
+            }
+            "--frames" => a.frames = number() as usize,
+            "--warmup" => a.warmup = number() as usize,
+            "--idr-every" => a.idr_every = number() as usize,
+            "--input" => a.input = Some(value),
+            "--out" => a.out = Some(value),
+            _ => usage(),
+        }
+    }
+    a
+}
+
+/// The acceptance configuration of issue #304.
+fn config(a: &Args) -> Config {
+    let mut c = match a.codec {
+        Codec::H264 => Config::h264(a.width, a.height),
+        Codec::Av1 => Config::av1(a.width, a.height),
+        _ => Config::hevc(a.width, a.height),
+    };
+    c.frame_rate = (a.fps, 1);
+    c.preset = a.preset;
+    c.tuning = a.tuning;
+    let mut b = Bitrate::new(a.bitrate);
+    b.vbv_buffer_size = a.vbv.or_else(|| b.one_frame_vbv(c.frame_rate));
+    c.rate_control = RateControl::Cbr(b);
+    c.gop_length = Some(Config::INFINITE_GOP);
+    c.b_frames = Some(0);
+    c.zero_reorder_delay = Some(true);
+    c.output_delay = Some(0);
+    c
+}
+
+/// A few synthetic NV12 frames with motion and texture, cycled: a moving
+/// gradient, a moving block and noise, so the encoder has real work.
+fn synthetic(w: usize, h: usize, count: usize) -> Vec<Vec<u8>> {
+    let mut seed = 0x9e37_79b9u32;
+    (0..count)
+        .map(|t| {
+            let mut f = vec![0u8; w * h * 3 / 2];
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let mut v = ((x + 7 * t) / 3 + (y + 3 * t) / 5) as u8;
+                    let bx = (w / 4 + 11 * t) % (w - 128).max(1);
+                    let by = (h / 3 + 5 * t) % (h - 128).max(1);
+                    if (bx..bx + 128).contains(&x) && (by..by + 128).contains(&y) {
+                        v = 230 - ((x - bx) ^ (y - by)) as u8;
+                    }
+                    f[y * w + x] = v.wrapping_add((seed >> 28) as u8).clamp(16, 235);
+                }
+            }
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    f[w * h + y * w + 2 * x] = (100 + (x + 2 * t) / 6) as u8;
+                    f[w * h + y * w + 2 * x + 1] = (150 - (y + t) / 6) as u8;
+                }
+            }
+            f
+        })
+        .collect()
+}
+
+/// Process CPU time (user + kernel) in seconds.
+#[cfg(target_os = "windows")]
+fn cpu_seconds() -> f64 {
+    use core::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: the current-process pseudo-handle is always valid; the four
+    // pointers are to live, writable FILETIME-shaped locals.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+    }
+    let t = |f: FileTime| (u64::from(f.high) << 32 | u64::from(f.low)) as f64 * 1e-7;
+    t(k) + t(u)
+}
+
+/// Process CPU time (user + system) in seconds.
+#[cfg(target_os = "linux")]
+fn cpu_seconds() -> f64 {
+    // Fields 14 and 15 of /proc/self/stat, in clock ticks (100 per second
+    // on every Linux x86-64 kernel built with the default USER_HZ).
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let rest = &s[s.rfind(')')? + 2..];
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
+            Some(ticks / 100.0)
+        })
+        .unwrap_or(0.0)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn cpu_seconds() -> f64 {
+    0.0
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (p / 100.0 * (sorted.len() - 1) as f64).round() as usize;
+    sorted[rank.min(sorted.len() - 1)]
+}
+
+fn run(a: &Args) -> Result<bool, Error> {
+    let cfg = config(a);
+    let (w, h) = (a.width as usize, a.height as usize);
+    let frame_bytes = w * h * 3 / 2;
+    let source: Vec<Vec<u8>> = match &a.input {
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|_| Error::InvalidFrame {
+                reason: "cannot read the input file",
+            })?;
+            let frames: Vec<Vec<u8>> = data.chunks_exact(frame_bytes).map(<[u8]>::to_vec).collect();
+            if frames.is_empty() {
+                return Err(Error::InvalidFrame {
+                    reason: "the input file holds no whole NV12 frame of this size",
+                });
+            }
+            frames
+        }
+        None => synthetic(w, h, 16),
+    };
+    let vbv = cfg.rate_control.bitrate().and_then(|b| b.vbv_buffer_size);
+    println!(
+        "config: {} {}x{} @ {} fps, CBR {} bit/s, VBV {} bits, preset {}, tuning {:?}, infinite GOP, \
+         no B-frames, zero reorder delay, output delay 0; IDR every {} frames; {} frames + {} warm-up; {}",
+        cfg.codec,
+        a.width,
+        a.height,
+        a.fps,
+        a.bitrate,
+        vbv.map_or_else(|| "default".to_owned(), |v| v.to_string()),
+        a.preset.name(),
+        a.tuning,
+        a.idr_every,
+        a.frames,
+        a.warmup,
+        a.input.as_deref().unwrap_or("synthetic frames")
+    );
+
+    let mut encoder = Encoder::new(&cfg)?;
+    let mut out = a.out.as_ref().map(|_| Vec::<u8>::new());
+    let total = a.warmup + a.frames;
+    let mut latency_ms = Vec::with_capacity(a.frames);
+    let (mut bytes, mut max_bits, mut max_inter_bits, mut over) = (0u64, 0u64, 0u64, 0usize);
+    let (mut asked, mut landed, mut extra_keys) = (0usize, 0usize, 0usize);
+    let mut cpu_start = 0.0;
+    let mut wall_start = Instant::now();
+    for i in 0..total {
+        if i == a.warmup {
+            cpu_start = cpu_seconds();
+            wall_start = Instant::now();
+        }
+        let raw = &source[i % source.len()];
+        let mut frame = Frame::from_nv12(raw, a.width, a.height, i as u64)?;
+        frame.duration = 1;
+        let force = a.idr_every > 0 && i > 0 && i % a.idr_every == 0;
+        frame.force_keyframe = force;
+        let t0 = Instant::now();
+        let packet = encoder.encode(&frame)?;
+        let elapsed = t0.elapsed();
+        let Some(packet) = packet else {
+            return Err(Error::InvalidCall {
+                reason: "no packet came back for a frame with output delay 0",
+            });
+        };
+        if packet.frame_index as usize != i {
+            return Err(Error::InvalidCall {
+                reason: "a packet came back for another frame than the one sent",
+            });
+        }
+        if i >= a.warmup {
+            latency_ms.push(elapsed.as_secs_f64() * 1e3);
+            let bits = packet.data.len() as u64 * 8;
+            bytes += packet.data.len() as u64;
+            max_bits = max_bits.max(bits);
+            if !packet.keyframe {
+                max_inter_bits = max_inter_bits.max(bits);
+                if vbv.is_some_and(|v| bits > u64::from(v)) {
+                    over += 1;
+                }
+            }
+        }
+        if force {
+            asked += 1;
+            landed += usize::from(packet.keyframe);
+        } else if packet.keyframe && i > 0 {
+            extra_keys += 1;
+        }
+        if let Some(out) = out.as_mut() {
+            out.extend_from_slice(&packet.data);
+        }
+        encoder.recycle_packet(packet);
+    }
+    let wall = wall_start.elapsed().as_secs_f64();
+    let cpu = cpu_seconds() - cpu_start;
+    encoder.finish()?;
+    while encoder.receive_packet()?.is_some() {}
+    if let (Some(path), Some(data)) = (&a.out, &out) {
+        std::fs::write(path, data).map_err(|_| Error::InvalidCall {
+            reason: "cannot write the output file",
+        })?;
+        println!("wrote {} bytes to {path}", data.len());
+    }
+
+    let mut sorted = latency_ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len().max(1) as f64;
+    let mean = sorted.iter().sum::<f64>() / n;
+    let (p50, p90, p99, p999) = (
+        percentile(&sorted, 50.0),
+        percentile(&sorted, 90.0),
+        percentile(&sorted, 99.0),
+        percentile(&sorted, 99.9),
+    );
+    let max = sorted.last().copied().unwrap_or(0.0);
+    let seconds = a.frames as f64 / f64::from(a.fps);
+    let bitrate = bytes as f64 * 8.0 / seconds;
+    println!(
+        "latency per frame, ms: p50 {p50:.3}  p90 {p90:.3}  p99 {p99:.3}  p99.9 {p999:.3}  max {max:.3}  mean {mean:.3}"
+    );
+    println!(
+        "loop: {:.1} fps sustained ({:.3} ms per frame wall), CPU {:.3} ms per frame",
+        a.frames as f64 / wall,
+        wall * 1e3 / n,
+        cpu * 1e3 / n
+    );
+    println!(
+        "output: {bytes} bytes, {bitrate:.0} bit/s ({:+.1}% of target); largest picture {max_bits} bits, largest non-key {max_inter_bits} bits{}",
+        100.0 * (bitrate / f64::from(a.bitrate) - 1.0),
+        vbv.map_or_else(String::new, |v| format!(
+            " (VBV {v}: {:.3} and {:.3} of it, {over} non-key pictures over)",
+            max_bits as f64 / f64::from(v),
+            max_inter_bits as f64 / f64::from(v)
+        ))
+    );
+    println!("keyframes: {landed} of {asked} requested IDRs landed on their frame, {extra_keys} unrequested");
+    println!("latency_p50_ms={p50:.4}");
+    println!("latency_p99_ms={p99:.4}");
+    println!("latency_max_ms={max:.4}");
+    println!("latency_mean_ms={mean:.4}");
+    println!("cpu_ms_per_frame={:.4}", cpu * 1e3 / n);
+    println!("bitrate={bitrate:.0}");
+    println!("max_frame_bits={max_bits}");
+    println!("max_inter_frame_bits={max_inter_bits}");
+    println!("vbv_over={over}");
+    println!("idr_requested={asked}");
+    println!("idr_landed={landed}");
+    Ok(landed == asked && over == 0)
+}
+
+fn main() -> ExitCode {
+    let args = parse_args();
+    match run(&args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            println!("ERROR: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
