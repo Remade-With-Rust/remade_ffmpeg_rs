@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.2.3...rusty_webp-v0.2.4) - 2026-12-05
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.2.3...rusty_webp-v0.3.0) - 2026-12-05
 
 ### Other
 
