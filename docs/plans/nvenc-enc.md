@@ -1290,3 +1290,37 @@ made, by instruction.
   `-highbitdepth` to `Av1Options` (`-tile-columns`/`-tile-rows` wait for 15.2a), and writes AV1 packets to
   MP4/Matroska as they are (one temporal unit each, the sequence header in `av1C` from
   `parameter_sets()`).
+
+## 16. Windows x86-64 (plan, 2026-12-05)
+
+Native Windows encoding through the same CUDA upload path as Linux. The ABI needs nothing new:
+`src/abi/layout/windows_x86_64.in` already proves every struct for this target (section 10
+item 2), and the function pointers are `extern "system"`. What is missing is the loader, the
+CUDA library name, the platform gates in `lib.rs`, and the gates run on Windows.
+
+**Order: HEVC first** (Tim, 2026-12-05: HEVC is what the team uses internally). HEVC is brought
+up and gated, and handed to the testers (Starfire, and Comet as a Windows streaming host,
+issue #304), before H.264 and AV1 are gated on Windows. Issue #304's acceptance configuration
+is part of the HEVC bricks: an HEVC session with a target bitrate, a one-frame VBV, preset P1,
+an infinite GOP, no B-frames, ultra-low-latency tuning, and an IDR on demand.
+
+Dev machine: RTX 4060 Laptop, Windows 11, driver 616.64. WSL is down; everything runs natively.
+
+| # | Brick | Done when |
+|---|---|---|
+| W1 | **Loader.** `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` (a DLL planted in the working directory or next to the program is never picked up), `GetProcAddress`, `FreeLibrary`, `GetLastError`, declared by hand like the `dlopen` block. Loads `nvEncodeAPI64.dll` and `nvcuda.dll`. A path (one with a separator) is loaded as given with `LOAD_WITH_ALTERED_SEARCH_PATH`, for `Driver::load_from`. | `Driver::load` reports the driver's API version; a missing name is `NoDriver` with the system's message; a real DLL that is not NVENC (`kernel32.dll`) is `MissingSymbol`. |
+| W2 | **HEVC encodes on Windows.** The `Encoder`/`Session`/`CudaContext` path built for `windows` + `x86_64` as well; `encoder_stub` stays for every other target. HEVC Main from NV12, then Main 10 from P010. | An HEVC stream from `nvenc_gate` decodes in `rusty_h265` with the PSNR floor met, for NV12 and P010. |
+| W3 | **HEVC gates.** The hardware suite (`--test-threads 1`), the examples (`nvenc_gate`, `nvenc_probe`, `nvenc_leak`, `nvenc_borrow`), drop and teardown tests, fault injection; byte identity against a Windows FFmpeg with `hevc_nvenc` (section 14.2's recipe) on P1, P4, P6 and P7 with B-frames, NV12 and P010, odd sizes near the minimum. If no FFmpeg build with NVENC exists on the machine, the decoder round trip stands in and the report says so. The driver version is recorded. | Every cell byte-identical (or the substitution stated); suite green; leak flat. |
+| W4 | **Low-latency streaming for #304 (B8 in part, B6's forced keyframe and reconfiguration).** `RateControl::Cbr` and `RateControl::Vbr` with a bitrate, a maximum bitrate and a VBV buffer size; the tuning (ultra low latency) and preset P1 to P7 as they are; `gop_length` infinite; zero reorder delay; an IDR forced on one `encode` call (`Frame::force_keyframe`, which exists and becomes gated); `Encoder::reconfigure` for bitrate and VBV changes through `nvEncReconfigureEncoder` if it comes out clean, otherwise next. | Byte identity against FFmpeg at matched settings (`-rc cbr -b:v X -maxrate X -bufsize X -tune ull -zerolatency 1 -bf 0 -g -1` or the recipe the brick proves); every frame's size within the VBV; the IDR lands on exactly the frame asked for and the stream decodes from it. |
+| W5 | **Hand-off.** Pushed branch, draft PR, `crates/rusty_nvenc/TESTING-WINDOWS.md` (build and run commands, what to try, how to report, known limits, #304's acceptance recipe and its latency measurement), and an example that runs the acceptance configuration and prints per-frame latency p50/p99/max (under rusty_alloc). | Starfire can build and run it from the PR alone. |
+| W6 | **H.264 and AV1 on Windows.** The same gates as W3 for both codecs (AV1 8- and 10-bit). | As W3. |
+| W7 | **CI.** A Windows job: build, clippy, tests. No GPU, so the hardware tests skip as they do on Linux CI. | Green on the PR. |
+| W8 | **Speed.** Native Windows clock against FFmpeg at 1080p for H.264, HEVC and AV1: pinned, ABBA, null arm, output discarded, our arm under rusty_alloc. These are new numbers: the WSL numbers of sections 12 to 15 paid a host crossing on every driver call and are not compared with them. | A table with the null arm beside each row. |
+
+**Next release, not this one: D3D11 texture input.** Comet (#304) hands the encoder D3D11 NV12
+textures from the capture path; registering and mapping them (`NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX`)
+avoids the GPU-to-CPU-to-GPU round trip. It is the Windows counterpart of CUDA-memory input and
+the first thing Comet needs after this release. Section 3's `src/device/d3d11.rs` is that brick;
+it is out of scope here, by instruction.
+
+Proposed version: 0.5.0 (new platform, new public rate-control variants).
