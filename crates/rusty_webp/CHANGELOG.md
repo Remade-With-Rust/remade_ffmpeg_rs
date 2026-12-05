@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.2.3...rusty_webp-v0.3.0) - 2026-12-05
+
+### Other
+
+- *(rusty_webp)* allocation knockout 1/2: VP8 rows and partitions, lossless Huffman scratch ([#296](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/296))
+
 ## [0.2.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.2.2...rusty_webp-v0.2.3) - 2026-11-23
 
 ### Other
