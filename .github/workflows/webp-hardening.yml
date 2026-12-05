@@ -142,6 +142,9 @@ jobs:
         id: day
         run: echo "dow=$(date -u +%u)" >> "$GITHUB_OUTPUT"
       - if: github.event_name == 'workflow_dispatch' || steps.day.outputs.dow == '1'
-        run: cargo +nightly miri test -p rusty_webp --lib --test regressions
+        # The three 256x256 random-image encode tests take hours under the
+        # interpreter; the encoder is covered natively by them and by the
+        # encode_roundtrip fuzz target.
+        run: cargo +nightly miri test -p rusty_webp --lib --test regressions -- --skip roundtrip_own_decoder --skip write_webp
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
