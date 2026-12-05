@@ -933,7 +933,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         // fill starting canvas with clear color
         if self.animation.canvas.is_none() {
             self.animation.canvas = {
-                let mut canvas = vec![0; (self.width * self.height * 4) as usize];
+                let mut canvas = vec![0; canvas_len(self.width, self.height)?];
                 if let Some(color) = info.background_color.as_ref() {
                     canvas
                         .chunks_exact_mut(4)
@@ -1214,6 +1214,63 @@ mod tests {
         // All pixels are the same value
         let first_pixel = &data[..RGB_BPP];
         assert!(data.chunks_exact(3).all(|ch| ch.iter().eq(first_pixel)));
+    }
+}
+
+/// Bytes in the RGBA animation canvas of a `width` x `height` image, or
+/// `ImageTooLarge` when that does not fit `usize`. The canvas dimensions come
+/// from the file (up to 2^24 each, with only their pixel count bounded by
+/// `u32`), so the byte count is computed in `usize` with checked steps: the
+/// `u32` product used before wrapped above 4 GiB (risk R-003) and allocated
+/// a canvas smaller than the image.
+fn canvas_len(width: u32, height: u32) -> Result<usize, DecodingError> {
+    usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(DecodingError::ImageTooLarge)
+}
+
+#[cfg(test)]
+mod canvas_len_tests {
+    use super::{canvas_len, DecodingError};
+
+    #[test]
+    fn small_canvas_is_exact() {
+        assert_eq!(canvas_len(352, 288).ok(), Some(352 * 288 * 4));
+        assert_eq!(canvas_len(1, 1).ok(), Some(4));
+    }
+
+    /// R-003: 65536 x 16384 RGBA is exactly 4 GiB, which the old `u32`
+    /// product wrapped to 0. It must come out as the real byte count where
+    /// `usize` holds it, and as an error (not a wrapped size) where it does
+    /// not.
+    #[test]
+    fn canvas_above_4_gib_does_not_wrap() {
+        for (w, h) in [(65536u32, 16384u32), (40000, 30000), (16384, 16384 * 16)] {
+            let want = u64::from(w) * u64::from(h) * 4;
+            assert!(want >= 1 << 32);
+            match canvas_len(w, h) {
+                Ok(n) => assert_eq!(n as u64, want, "{w}x{h}"),
+                // only where the byte count really does not fit `usize`
+                Err(e) => assert!(
+                    usize::try_from(want).is_err() && matches!(e, DecodingError::ImageTooLarge),
+                    "{w}x{h}: {e}"
+                ),
+            }
+        }
+    }
+
+    /// The largest canvas the extended header admits (pixel count at most
+    /// `u32::MAX`) never wraps either.
+    #[test]
+    fn largest_admitted_canvas() {
+        let (w, h) = (65537u32, 65535u32); // 4_294_967_295 pixels
+        assert_eq!(u64::from(w) * u64::from(h), u64::from(u32::MAX));
+        if let Ok(n) = canvas_len(w, h) {
+            assert_eq!(n as u64, u64::from(u32::MAX) * 4);
+        }
     }
 }
 
