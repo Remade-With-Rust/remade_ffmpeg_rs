@@ -1,5 +1,5 @@
 # Dependency-update PRs, merged by a human after review (use-protection-please
-# H-14). Scoped to the dependencies of the audited MP3 and AAC crates:
+# H-14). Scoped to the dependencies of the audited MP3, AAC and WebP crates:
 # rusty_mp3 and rusty_aac have no
 # runtime dependencies (its only dev-dependency is our allocator API); the
 # adapter adds thiserror through rff-core. Widen
@@ -14,6 +14,8 @@ updates:
     allow:
       - dependency-name: "rusty_alloc-api"   # rusty_mp3 dev-dependency
       - dependency-name: "thiserror"         # rff-codec-mp3, via rff-core
+      - dependency-name: "byteorder-lite"    # rusty_webp runtime dependency
+      - dependency-name: "quick-error"       # rusty_webp runtime dependency
     labels: ["dependencies", "mp3"]
 
   # The pinned actions in the hardening workflow.

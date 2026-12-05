@@ -95,7 +95,7 @@ Evidence; excluded from the totals).
 | ID | Gate | Status | Evidence | Target |
 |---|---|---|---|---|
 | H-26 | ★ Fuzz target per public parser, decoder, or message handler | Completed | `fuzz/`: `decode`, `decode_frame` (+ `FrameHeader::parse`), `encode` (four push entry points + config), `pipelined` (two-thread == serial). 51 seeds (`fuzz/seed.py`). Campaign 2026-10-04 found 1 leak (fixed), 0 crashes | |
-| H-27 | ★ Continuous fuzzing with no open crashes | Incomplete | first campaign 2026-10-04 (~1.4M execs, 4 targets, 0 crashes after the leak fix); daily scheduled fuzzing in `.github/workflows/mp3-hardening.yml` carries the corpus between runs. **Waived** until 30 days accrue (see Waivers) | waiver expires 2026-11-04 |
+| H-27 | ★ Continuous fuzzing with no open crashes | Completed | 60 consecutive daily scheduled sessions of `.github/workflows/mp3-hardening.yml`, 2026-10-05 ([run](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/actions/runs/37297182133)) to 2026-12-04 ([run](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/actions/runs/47266282336)): the cargo-fuzz job passed in all 60, 0 crashers. Each session runs all six targets (4 codec + 2 adapter) for 240 s with the corpus carried between runs (~0.69M execs per session, e.g. 2026-11-04), on top of the 2026-10-04 campaign (~1.4M execs). Every past crasher (the band-model leak) is a regression test. Waiver retired 2026-12-04 | |
 | H-28 | Property tests cover the documented invariants | Completed | `tests/properties.rs`, dependency-free seeded properties (substitution for proptest, so the vetted dev-dependency closure stays 14/14): P1 decoder never panics on any bytes (1,500 cases), P2 pipelined == serial, P3 header parse/serialise stable over all 2^21 sync patterns, P4 encode->decode preserves rate/channels/duration, P5 chunking invariance, P6 hostile PCM. Plus unit properties (SIMD == scalar for every legal `head`, push entry points). Poison (padding bit) fails P3 |  |
 | H-29 | Mutation and/or differential testing on critical modules | Completed | differential in CI: the `conformance` job of `.github/workflows/mp3-hardening.yml` fetches the ISO 11172-4 / 13818-4 vectors and gates 16/16 ([run](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/actions/runs/37237321711)); FFmpeg 678/678 via `tools/bench`; property P2 is a pipelined-vs-serial differential |  |
 
@@ -134,7 +134,7 @@ Evidence; excluded from the totals).
 | H-38 | Releases signed, attested, and changelogged for security | Incomplete | `CHANGELOG.md` lists security changes first in every release; commits and tags not yet signed or attested |  |
 | H-39 | ★ `SECURITY.md` with a coordinated disclosure process | Completed | repo-root `SECURITY.md`: private GitHub advisory channel, 5-business-day acknowledgement, agreed disclosure timeline, scope (decoders in scope); linked from the README | |
 | H-40 | Advisory monitoring and scheduled re-audit | Completed | owner: Tim Almond; quarterly re-audit (next 2027-01-04, also in the header); advisory monitoring = daily scheduled `cargo audit` on the crate closure in `.github/workflows/mp3-hardening.yml`, plus Dependabot |  |
-| H-41 | ★ Residual risks listed and accepted; waivers time-bounded | Completed | register below: every risk has an owner, an acceptance (Tim Almond, 2026-10-04) and a review date; both waivers are time-bounded |  |
+| H-41 | ★ Residual risks listed and accepted; waivers time-bounded | Completed | register below: every risk has an owner, an acceptance (Tim Almond, 2026-10-04) and a review date; the remaining waiver (H-05) is time-bounded; the H-27 waiver was retired 2026-12-04 |  |
 
 ### Phase 12 — Compliance controls
 
@@ -167,7 +167,7 @@ project lead has committed to.
 
 | # | Gates | Work | Owner | Target | Notes |
 |---|---|---|---|---|---|
-| 1 | H-27 | Daily CI fuzzing accrues 30 days; retire the waiver | Tim Almond | 2026-11-04 | automatic once the job has run 30 days clean |
+| 1 | H-27 | ~~Daily CI fuzzing accrues 30 days; retire the waiver~~ | Tim Almond | 2026-11-04 | **done 2026-12-04**: 60/60 clean daily sessions; waiver retired |
 | 2 | H-05 | Revisit overflow checks (cheaper per-module checking, or accept the cost) | Tim Almond | 2027-04-04 | waiver expiry |
 | 3 | H-38 | Sign release tags/commits; attach provenance | | | needs a signing key policy; CHANGELOG done |
 | 4 | H-30 | Kani harnesses for the SIMD kernels' bounds | | | not v1.0-blocking |
@@ -180,7 +180,7 @@ Every open risk carries an owner, an acceptance, and a review date (H-41).
 
 | ID | Risk | Likelihood | Impact | Mitigation status | Accepted by | Review date |
 |---|---|---|---|---|---|---|
-| R-001 | A panic on a hostile stream not yet reached by fuzzing (DoS of the host) | Low | Medium | first coverage-guided campaign: ~1.4M execs over 4 targets, 0 crashes; continuous fuzzing not yet in place (H-27) | Tim Almond, 2026-10-04 | 2027-01-04 |
+| R-001 | A panic on a hostile stream not yet reached by fuzzing (DoS of the host) | Low | Medium | first coverage-guided campaign ~1.4M execs over 4 targets, then 60 clean daily CI sessions (2026-10-05 to 2026-12-04, H-27); 0 crashes | Tim Almond, 2026-10-04 | 2027-01-04 |
 | R-002 | Arithmetic wrap in release builds (overflow checks off) yields wrong PCM rather than a panic | Low | Low | overflow-checked fuzzing (~1.4M execs) and real-content runs fire no overflow; enabling checks costs 11-16% decode / 27% encode (H-05) | Tim Almond, 2026-10-04 | 2027-01-04 |
 | R-003 | SIMD kernel out-of-bounds access | Very low | High | fixed-size operands, input-independent offsets, self-masked `head`, oracle tests on x86_64 + AArch64 (qemu); no Kani proof (H-30) | Tim Almond, 2026-10-04 | 2027-01-04 |
 | R-004 | Lint debt hides a real defect | Low | Low | resolved for this crate: pedantic + nursery clean under `-D warnings` (H-15); keep it so in CI (H-37) | Tim Almond, 2026-10-04 | 2027-01-04 |
@@ -194,7 +194,7 @@ Time-bounded only. An expired waiver is an `Incomplete` gate, not a `Completed` 
 | Gate | Reason | Granted by | Expires |
 |---|---|---|---|
 | H-05 | Release overflow checks cost 11-16% decode / 27% encode for identical output. Compensating controls: overflow-checked fuzzing (no overflow fires), lint-enforced cast discipline in every untrusted-input module, saturating stream counters. | Tim Almond, 2026-10-04 | 2027-04-04 |
-| H-27 | 30 days of continuous fuzzing cannot exist on day one. Daily scheduled fuzzing in CI accrues it; ~1.4M execs, 0 open crashers at grant. | Tim Almond, 2026-10-04 | 2026-11-04 |
+| ~~H-27~~ | ~~30 days of continuous fuzzing cannot exist on day one. Daily scheduled fuzzing in CI accrues it; ~1.4M execs, 0 open crashers at grant.~~ **Retired 2026-12-04**: the gate is Completed (60/60 clean daily sessions). | Tim Almond, 2026-10-04 | ~~2026-11-04~~ retired |
 
 ---
 
@@ -208,3 +208,4 @@ Append one line per pass; never rewrite history. The trend is the point.
 | 2026-10-04 | deep | Claude | 20 / 0 / 14 (21 N/A) | 11 of 15 applicable | same-day second pass: clippy pedantic+nursery clean (H-15), cast discipline (H-17), fuzz verdict (H-18), Miri 86/0 (H-23), ASan/LSan/TSan/MSan + careful (H-24/H-25), geiger baseline (H-11); fuzzing found + fixed the band-model leak |
 | 2026-10-04 | deep | Claude | see README block | 13 of 15 + 2 waived | third pass for 1.0.0: build hardening, CI gate (pinned), pattern rules, property tests, Dependabot, owner + acceptance + waivers (Tim Almond) |
 | 2026-10-08 | survey | Claude | see README block (unchanged) | unchanged | dev-dependency rusty_alloc-api =1.1.6 → =2.2.5 with the workspace; vet store refreshed — the new target-gated `portable-atomic` (via rusty_alloc 2.x) covered by publisher trust in its GitHub trusted-publishing workflow (owner decision, Tim Almond); 15 fully audited, 0 exempted |
+| 2026-12-04 | survey | Claude | see README block | 14 of 15 + 1 waived | H-27 waiver retired: the daily cargo-fuzz job passed in all 60 scheduled sessions since 2026-10-05 (the same scheduled runs' supply-chain job failed from 2026-10-08 on vet imports that lagged rusty_alloc-api releases — a store-freshness issue, not a finding; fixed on main by #282, and the crate closure re-checked locally today: audit clean, deny ok, vet 15/15). H-27 → Completed |

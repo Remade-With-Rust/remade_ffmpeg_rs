@@ -3,7 +3,7 @@ name = "rusty_webp"
 description = "Remade FFmpeg (Rust): pure-Rust WebP codec — a performance/feature fork of image-rs/image-webp 0.2.4."
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.80.1"
+rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>", "image-rs contributors"]
@@ -28,3 +28,8 @@ quick-error = "2.0.1"
 rand = "0.8.5"
 # House rule: every bench/example measures under the allocator that ships.
 rusty_alloc-api.workspace = true
+
+[lints.rust]
+# `_benchmarks` gates the nightly `#[bench]` harness inherited from image-webp;
+# declared here so the cfg is checked rather than silently unknown.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("_benchmarks"))'] }

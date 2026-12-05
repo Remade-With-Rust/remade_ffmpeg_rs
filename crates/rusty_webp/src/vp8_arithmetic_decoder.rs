@@ -508,8 +508,10 @@ fn state_read_signed(chunks: &[[u8; 4]], state: &mut State, v: i32) -> i32 {
     // `split - 1`, with split = range - range / 2
     let split_m1 = state.range_m1 >> 1;
     let window = (state.value >> state.bit_count) as u32;
-    // -1 when the flag is set (window >= split), else 0
-    let mask = (split_m1 as i32 - window as i32) >> 31;
+    // -1 when the flag is set (window >= split), else 0. Wrapping, as
+    // libwebp's u32 `split - value`: a hostile stream can grow the window
+    // far past the range, and the plain subtraction then overflows.
+    let mask = (split_m1 as i32).wrapping_sub(window as i32) >> 31;
     state.value -= u64::from((split_m1 + 1) & mask as u32) << state.bit_count;
     state.range_m1 = state.range_m1.wrapping_add(mask as u32) | 1;
     state.bit_count -= 1;
