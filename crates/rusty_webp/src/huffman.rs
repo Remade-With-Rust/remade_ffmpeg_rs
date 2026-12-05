@@ -59,7 +59,18 @@ impl Default for HuffmanTree {
 
 impl HuffmanTree {
     /// Builds a tree implicitly, just from code lengths
-    pub(crate) fn build_implicit(code_lengths: Vec<u16>) -> Result<Self, DecodingError> {
+    pub(crate) fn build_implicit(code_lengths: &[u16]) -> Result<Self, DecodingError> {
+        Self::build_implicit_reusing(code_lengths, Self::default())
+    }
+
+    /// [`Self::build_implicit`], reusing the buffers of `old` (a tree the
+    /// caller has finished with) instead of allocating new ones. For trees
+    /// built and dropped again and again, such as the code-length code read
+    /// before every Huffman code of a lossless image.
+    pub(crate) fn build_implicit_reusing(
+        code_lengths: &[u16],
+        old: Self,
+    ) -> Result<Self, DecodingError> {
         // Count symbols and build histogram
         let mut num_symbols = 0;
         let mut code_length_hist = [0; MAX_ALLOWED_CODE_LENGTH + 1];
@@ -99,8 +110,14 @@ impl HuffmanTree {
             .sum::<u16>() as usize;
 
         // Populate decoding table
-        let mut tree = Vec::with_capacity(2 * tree_size);
-        let mut table = vec![0; table_size];
+        let (mut tree, mut table) = match old.0 {
+            HuffmanTreeInner::Tree { tree, table, .. } => (tree, table),
+            HuffmanTreeInner::Single(_) => (Vec::new(), Vec::new()),
+        };
+        tree.clear();
+        tree.reserve(2 * tree_size);
+        table.clear();
+        table.resize(table_size, 0);
         for (symbol, &length) in code_lengths.iter().enumerate() {
             if length == 0 {
                 continue;
@@ -168,17 +185,27 @@ impl HuffmanTree {
         }))
     }
 
+    /// Empty buffers to build a tree into with
+    /// [`Self::build_implicit_reusing`], its table sized for codes of up to
+    /// `max_length` bits so that no build has to grow it.
+    pub(crate) fn scratch(max_length: u8) -> Self {
+        Self(HuffmanTreeInner::Tree {
+            tree: Vec::new(),
+            table: Vec::with_capacity(1 << max_length.min(MAX_TABLE_BITS)),
+            table_mask: 0,
+        })
+    }
+
     pub(crate) const fn build_single_node(symbol: u16) -> Self {
         Self(HuffmanTreeInner::Single(symbol))
     }
 
     pub(crate) fn build_two_node(zero: u16, one: u16) -> Self {
         Self(HuffmanTreeInner::Tree {
-            tree: vec![
-                HuffmanTreeNode::Leaf(zero),
-                HuffmanTreeNode::Leaf(one),
-                HuffmanTreeNode::Empty,
-            ],
+            // Both codes are one bit long, so every table entry is a leaf
+            // and the secondary tree is never walked: it needs no nodes
+            // (nor an allocation for them).
+            tree: Vec::new(),
             table: vec![(1 << 16) | u32::from(zero), (1 << 16) | u32::from(one)],
             table_mask: 0x1,
         })
