@@ -73,3 +73,26 @@ fn anmf_alpha_frame_with_mismatched_vp8_size_is_an_error() {
     // The untouched file still decodes.
     assert!(!decode_all_frames(&original));
 }
+
+/// fuzz decode_lossy / decode_still, 2026-12-04: a hostile 1x1 lossy file
+/// (68 bytes, minimised by a mutation hunt over the libwebp fixtures) whose
+/// token partition lets the bool decoder's window outgrow its range drove
+/// `state_read_signed`'s `split_m1 as i32 - window as i32` past `i32::MIN`:
+/// "attempt to subtract with overflow" in any build with overflow checks (a
+/// host's debug build). libwebp's `VP8GetSigned` computes the same
+/// difference in wrapping `u32` arithmetic, and release builds already
+/// wrapped, so decoded output is unchanged. Meaningful under `cargo test`
+/// (dev profile, overflow checks on); CI runs this file in both profiles.
+#[test]
+fn vp8_sign_read_window_overflow_is_not_a_panic() {
+    let data = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/crashes/vp8-signed-read-overflow.webp"),
+    )
+    .unwrap();
+    let mut dec = WebPDecoder::new(Cursor::new(&data[..])).expect("header is valid");
+    let mut buf = vec![0u8; dec.output_buffer_size().unwrap()];
+    // Garbage pixels or an error are both fine; a panic is not.
+    let _ = dec.read_image(&mut buf);
+    let _ = dec.read_yuv420();
+}
