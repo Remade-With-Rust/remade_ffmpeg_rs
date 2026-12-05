@@ -1324,3 +1324,117 @@ the first thing Comet needs after this release. Section 3's `src/device/d3d11.rs
 it is out of scope here, by instruction.
 
 Proposed version: 0.5.0 (new platform, new public rate-control variants).
+
+## 17. What the Windows port found (2026-12-05)
+
+Native Windows 11, RTX 4060 Laptop, driver 616.64 (NVENC API 13.1), FFmpeg 9.1 (gyan.dev
+essentials build, which has `h264_nvenc`, `hevc_nvenc` and `av1_nvenc`) as the reference
+encoder and second decoder. Branch `feat/nvenc-windows`, draft PR #307.
+
+### 17.1 W1 and W2: what porting took
+
+- **The ABI needed nothing.** Section 10 item 2 holds: `windows_x86_64.in` proved every struct,
+  and the session, encoder and upload code ran unchanged.
+- **The loader** has four hand-declared `kernel32` functions. A bare name is loaded with
+  `LOAD_LIBRARY_SEARCH_SYSTEM32`, so the working directory, the program directory and `PATH`
+  are never searched. A test plants a file named like a DLL in the working directory and
+  checks that the load fails with "not found" (126) rather than "not a valid image" (193).
+  A path (anything with a separator) is made absolute and loaded with
+  `LOAD_WITH_ALTERED_SEARCH_PATH`, for `Driver::load_from`. Error text comes from
+  `std::io::Error::from_raw_os_error`, so `FormatMessageW` is not declared.
+- **CUDA** is `nvcuda.dll`. Its function pointers are now `extern "system"`. That is the same
+  ABI as `"C"` on both x86-64 targets, but it is what `CUDAAPI` means on Windows.
+- **Platform gates** moved from `linux + x86_64` to `x86_64 + (linux | windows)`. Two examples
+  needed porting:
+  - `nvenc_leak` read `/proc`. On Windows it reads the working set, the handle count and the
+    private commit.
+  - `nvenc_borrow` wrote to `/dev/shm`. It now uses the temporary directory.
+- **Trap: the workspace refuses to load in a sparse checkout**, because `default-members`
+  names crates that are not checked out. The worktree overrides `default-members` locally and
+  never commits it; files are staged by name.
+
+### 17.2 W3: HEVC gates
+
+All gates are `nvenc_gate` against FFmpeg 9.1, run with `cmp` on the streams and on FFmpeg's
+decode against `rusty_h265`'s.
+
+| Matrix | Cells | Byte-identical | Our decoder = FFmpeg's decode, PSNR floor, accounting |
+|---|---:|---:|---:|
+| Constant QP: P1/P4/P6/P7 x 0 to 3 B-frames x Main (NV12) / Main 10 (P010); 4 clips 322x242 to 1080p; QP 18 to 35; GOP 17 to 250; delay 0/2/5/late | 32 | 32 | 32 |
+| Extra: intra-only, 4 and 5 B-frames at P7, stride +40, AUD, 130x34 at P6 with 2 B, 132x36 at P7 with 3 B; NV12 and P010 | 14 | 14 | 14 |
+| Rate control: CBR ULL/LL at P1/P3/P4/P7 with infinite GOP, zero reorder delay and forced IDRs (640x360 at 2 Mbit/s, one-frame VBV; 1080p at 12 Mbit/s); VBR LL and HQ; CBR HQ with 3 B; CBR at 132x36; NV12 and P010 | 24 | 24 | 24 |
+
+The suite (`--include-ignored --test-threads 1 --features fault-injection`) gives 48 unit, 5
+driver, 45 hardware and 12 doctests, all passing natively. The three new hardware tests are
+the #304 acceptance case, `reconfigure` and VBR.
+
+### 17.3 W4: what matching FFmpeg's rate control took
+
+1. **CBR needed nothing hidden.** FFmpeg 9.1 does not turn on the buffering-period SEI for
+   HEVC CBR. It was guessed at first; the extra SEI was the only difference. The switch is
+   offered (`HevcOptions::buffering_period_sei`), but it is not part of the recipe.
+2. **VBR starts the rate controller at QPs 21/26/34.** FFmpeg's `set_vbr` sets
+   `enableInitialRCQP` with P = 26 and I and B derived from `i_qfactor`/`b_qfactor`. Under the
+   low-latency tunings this changes the slice data (`-init_qpP 30` changes FFmpeg's own
+   stream), while under HQ it does not. `Bitrate::initial_qp` was added; the recipe sets
+   (21, 26, 34).
+3. **Bitrate modes write `multiPass = disabled`**, as FFmpeg's `-multipass` default does.
+4. **The forced IDR needed no change.** The existing `FORCEIDR | OUTPUT_SPSPPS` flags match
+   `-forced-idr 1 -force_key_frames` byte for byte.
+5. **A one-frame VBV is the driver's target, not a hard ceiling.**
+   - IDRs come out at 1.16 to 1.31 times the buffer. This is NVENC's `lowDelayKeyFrameScale`.
+   - At 640x360 and 2 Mbit/s, P pictures run up to 1.08 times the buffer once the rate
+     controller has caught up with a target the content did not need: 11 to 17 of 57
+     pictures at P1/P3/P7. At 1080p and 12 Mbit/s no P picture exceeded it.
+   - FFmpeg's stream is the same bytes, so this is the driver.
+   - The gates report it, and `--vbv-strict` enforces it.
+
+### 17.4 W6: H.264 and AV1
+
+- **AV1: 14 of 14 byte-identical.** P1/P4/P7 with 0 and 2 B-frames, in 8-bit and 10-bit,
+  plus CBR/ULL with forced IDRs. No recipe change.
+- **H.264: 14 of 14, with `-s12m_tc 0` on FFmpeg's side.** P1/P4/P6/P7 with 0, 2 and 3
+  B-frames, Main and High, plus CBR/ULL with forced IDRs and VBR/HQ.
+  - The Windows builds (8.1.2, 9.0.2 and 9.1 all tried) default to `-s12m_tc 1`, which sets
+    `enableTimeCode`. That changes the SPS HRD's `time_offset_length`. FFmpeg also sets
+    `skipClockTimestampInsertion` per picture, an API 13 field that our 12.1 ABI does not
+    have.
+  - With `enableTimeCode` on our side, the SPS matched, but every picture timing SEI then
+    carried a zero clock timestamp (14 bytes against 8). So the knob was not shipped, and the
+    recipe turns FFmpeg's default off instead.
+  - The slices were identical in every case. FFmpeg 8.0.1 on WSL never showed this.
+
+### 17.5 Leak and latency
+
+**Leak** (`nvenc_leak`, 1280x720 H.264, 2,000 iterations after warm-up):
+- **encode** (three frames per session): working set -280 KiB over the second half;
+  commit 365 → 370 MiB, flat after 400 iterations; handles 379 → 374; GPU memory unchanged.
+- **full** (the driver and CUDA reloaded every iteration): working set +276 KiB over the
+  second half; commit 504 → 497 MiB; handles 379 → 374; GPU memory unchanged.
+- **poison control**: about 53 MB of working set, 90 MiB of GPU memory, 8 handles and
+  140 MiB of commit per forgotten encoder. The instruments can see a leak.
+
+**Latency** (`nvenc_lowlat`, #304's configuration: HEVC 1080p60, CBR 20 Mbit/s, VBV
+333,333 bits, ULL, infinite GOP, no B-frames, zero reorder delay, output delay 0, an IDR
+every 120 frames). Synthetic moving content, 1,800 frames after 30 of warm-up, unpinned,
+one run each. Each frame is timed from `encode` with a host NV12 frame to the return of its
+packet, so the upload is included.
+
+| Preset | p50 ms | p90 | p99 | p99.9 | max | CPU ms/frame | Sustained fps | Largest non-key / VBV | IDRs on their frame |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| P1 | 1.505 | 1.679 | 2.084 | 2.275 | 2.750 | 0.538 | 648 | 1.010 | 15 of 15 |
+| P3 | 2.560 | 2.853 | 3.194 | 3.542 | 3.845 | 0.616 | 382 | 1.006 | 15 of 15 |
+| P4 | 3.115 | 3.445 | 3.754 | 4.143 | 4.213 | 0.703 | 316 | 1.012 | 15 of 15 |
+| P7 | 3.467 | 3.789 | 4.108 | 4.597 | 4.886 | 0.625 | 284 | 1.007 | 15 of 15 |
+
+The bitrate came within 2.0 to 2.4% under the target. Comet reported about 1.35 ms per
+1080p P1 frame from its D3D11 path, which needs no upload. The upload measured about 0.4 ms
+in 12.1, so the two are about level. Comet's side-by-side on its own content is the
+comparison that counts.
+
+### 17.7 Next
+
+- **D3D11 texture input** for Comet (#304).
+- `lowDelayKeyFrameScale` as a knob, if Comet's keyframe bursts matter.
+- API 13 fields (time code skip, separate input/output bit depth) if FFmpeg's defaults are to
+  be matched without flags.

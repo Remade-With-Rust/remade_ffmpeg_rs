@@ -314,6 +314,28 @@ is what this crate sets too. Without it only the sequence headers differ, never 
 Tiles are not offered yet: with more than one tile FFmpeg's `-tile-columns`/`-tile-rows` and
 the same fields set here give different tile data (same headers), for a reason not found yet.
 
+### Windows (native)
+
+The same RTX 4060 Laptop and driver 616.64, on Windows 11 with no WSL, against the gyan.dev
+FFmpeg 9.1 build (its `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` are the reference, and its
+decoders are the second decoder). In every cell our decoder decoded every picture, FFmpeg's
+decode was byte-identical to ours, the PSNR floor held, and frame accounting, keyframes and
+timestamps passed.
+
+| Matrix | Byte-identical to FFmpeg |
+|---|---|
+| HEVC, constant QP: P1, P4, P6 and P7 with 0 to 3 B-frames, Main and Main 10, 322x242 to 1080p, QP 18 to 35, GOP 1 to 250, delays 0/2/5/late, 4 and 5 B-frames, padded stride, AUD, 130x34 and 132x36 | **46 of 46** |
+| HEVC, rate control: CBR (ULL and LL, P1/P3/P4/P7, one-frame VBV, infinite GOP, zero reorder delay, forced IDRs), VBR (LL, HQ), CBR with 3 B-frames, CBR at 132x36; NV12 and P010 | **24 of 24** |
+| H.264: P1, P4, P6 and P7 with 0, 2 and 3 B-frames, Main and High, CBR/ULL with forced IDRs, VBR/HQ | **14 of 14** |
+| AV1: P1, P4 and P7 with 0 and 2 B-frames, 8-bit and 10-bit, CBR/ULL with forced IDRs | **14 of 14** |
+
+Every forced IDR landed on the frame asked for, with no keyframes that were not asked for,
+and the stream cut at each one decoded on its own. The recipes are those above. VBR also
+needs FFmpeg's starting QPs (`Bitrate::initial_qp = Some((21, 26, 34))`). H.264 needs
+`-s12m_tc 0` on FFmpeg's side: the Windows builds turn on a time code by default, through a
+field newer than API 12.1. The hardware tests (45), the driver tests and the leak check pass
+natively as well.
+
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 
 | Each iteration | Resident memory | GPU memory in use | File descriptors |
@@ -325,9 +347,14 @@ The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 As a control, forgetting each encoder instead of dropping it moves every one of those
 numbers: about 2.2 MB of process memory and 37.6 MiB of GPU memory per encoder.
 
-What this evidence does not cover: other GPUs and drivers, native Linux (only WSL 2 was
-run), frame sizes other than 352x288, 640x360 and 1280x720, and anything in the "not here
-yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
+On Windows (2,000 iterations, working set, handle count, private commit): GPU memory
+unchanged in every mode, handles 379 → 374, commit flat after the first few hundred
+iterations, and working set +280 KiB over the second half in both the encode and the
+reload-everything modes. The control (forgetting each encoder) adds about 53 MB of working
+set, 90 MiB of GPU memory and 8 handles per encoder.
+
+What this evidence does not cover: other GPUs and drivers, native Linux (only WSL 2 and
+native Windows were run), and anything in the "not here yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
 on your own machine before relying on it.
 
 ## Speed

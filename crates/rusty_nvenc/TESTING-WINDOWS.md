@@ -2,7 +2,8 @@
 
 This is the guide for testing the native Windows x86-64 port (branch `feat/nvenc-windows`).
 HEVC comes first: it is what we use internally, and it is the codec that has been gated on
-Windows most heavily. H.264 and AV1 work too and are listed under "Also worth trying".
+Windows most heavily. H.264 and AV1 work too, gated against FFmpeg the same way (14 of 14
+cells each byte-identical); try them with `--codec h264|av1` on any example.
 
 What you are testing: the crate loads NVIDIA's own `nvEncodeAPI64.dll` and `nvcuda.dll` at
 run time (only from `System32`), uploads each frame through CUDA and encodes it on the GPU's
@@ -129,7 +130,16 @@ medians. Note that this path uploads from host memory; your backend maps a D3D11
 already on the GPU, which this release cannot do yet (Known limits), so expect our number to
 include roughly one 1080p NV12 upload more than yours.
 
-Reference numbers from the development machine are in the PR description.
+Reference numbers from the development machine (RTX 4060 Laptop, driver 616.64, defaults
+above, synthetic content, 1,800 frames, one unpinned run each; milliseconds per frame,
+upload included):
+
+| Preset | p50 | p99 | max | CPU per frame |
+|---|---:|---:|---:|---:|
+| P1 | 1.51 | 2.08 | 2.75 | 0.54 |
+| P3 | 2.56 | 3.19 | 3.85 | 0.62 |
+| P4 | 3.12 | 3.75 | 4.21 | 0.70 |
+| P7 | 3.47 | 4.11 | 4.89 | 0.63 |
 
 ## What to try
 
@@ -199,6 +209,11 @@ VBR matches FFmpeg's bytes only with FFmpeg's starting QPs: its `-rc vbr` always
 `-init_qpI 21 -init_qpP 26 -init_qpB 34` unless told otherwise, and under the low-latency
 tunings they change the stream. Set `Bitrate::initial_qp = Some((21, 26, 34))` (or pass
 `--init-qp 21,26,34` to `nvenc_gate`) to compare.
+
+H.264 adds `--bitstream-restriction on` on our side. The Windows FFmpeg builds also need
+`-s12m_tc 0`: their default time code changes the SPS and every picture timing SEI through an
+NVENC API 13 field that this crate (API 12.1) does not have. AV1 needs only `-f obu` and the
+constant-QP flags.
 
 ## Reporting a bug
 
