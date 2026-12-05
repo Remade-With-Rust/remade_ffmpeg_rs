@@ -12,7 +12,7 @@
 
 use byteorder_lite::{LittleEndian, ReadBytesExt};
 use std::default::Default;
-use std::io::Read;
+use std::io::{self, Read};
 
 use crate::decoder::{DecodingError, UpsamplingMethod};
 use crate::yuv;
@@ -923,6 +923,13 @@ pub struct Vp8Decoder<R> {
     partitions: [ArithmeticDecoder; 8],
     num_partitions: u8,
 
+    /// Bytes the reader holds for this frame, when the caller knows (0 when
+    /// it does not), and the bytes of it the frame header has consumed: the
+    /// last partition is read straight into its decoder's buffer, sized from
+    /// these, instead of grown from empty and copied.
+    len_hint: usize,
+    consumed: usize,
+
     segment_tree_nodes: [TreeNode; 3],
     token_probs: Box<TokenProbTreeNodes>,
 
@@ -939,13 +946,13 @@ pub struct Vp8Decoder<R> {
     // See Section 12
     // Note that the left border contains the top left pixel
     top_border_y: Vec<u8>,
-    left_border_y: Vec<u8>,
+    left_border_y: [u8; 1 + 16],
 
     top_border_u: Vec<u8>,
-    left_border_u: Vec<u8>,
+    left_border_u: [u8; 1 + 8],
 
     top_border_v: Vec<u8>,
-    left_border_v: Vec<u8>,
+    left_border_v: [u8; 1 + 8],
 
     /// Stage nanoseconds: [entropy (header+residual), predict+idct, loop filter, frame header].
     #[cfg(feature = "profile")]
@@ -989,6 +996,8 @@ impl<R: Read> Vp8Decoder<R> {
             ],
 
             num_partitions: 1,
+            len_hint: 0,
+            consumed: 0,
 
             segment_tree_nodes: SEGMENT_TREE_NODE_DEFAULTS,
             token_probs: Box::new(COEFF_PROB_NODES),
@@ -1003,13 +1012,13 @@ impl<R: Read> Vp8Decoder<R> {
             left: m,
 
             top_border_y: Vec::new(),
-            left_border_y: Vec::new(),
+            left_border_y: [129; 1 + 16],
 
             top_border_u: Vec::new(),
-            left_border_u: Vec::new(),
+            left_border_u: [129; 1 + 8],
 
             top_border_v: Vec::new(),
-            left_border_v: Vec::new(),
+            left_border_v: [129; 1 + 8],
 
             #[cfg(feature = "profile")]
             prof: [0; 4],
@@ -1064,8 +1073,10 @@ impl<R: Read> Vp8Decoder<R> {
 
     fn init_partitions(&mut self, n: usize) -> Result<(), DecodingError> {
         if n > 1 {
-            let mut sizes = vec![0; 3 * n - 3];
-            self.r.read_exact(sizes.as_mut_slice())?;
+            let mut sizes = [0u8; 3 * 7];
+            let sizes = &mut sizes[..3 * n - 3];
+            self.r.read_exact(sizes)?;
+            self.consumed += sizes.len();
 
             for (i, s) in sizes.chunks(3).enumerate() {
                 let size = { s }
@@ -1076,18 +1087,53 @@ impl<R: Read> Vp8Decoder<R> {
                 let mut buf = vec![[0; 4]; size.div_ceil(4)];
                 let bytes: &mut [u8] = buf.as_mut_slice().as_flattened_mut();
                 self.r.read_exact(&mut bytes[..size])?;
+                self.consumed += size;
                 self.partitions[i].init(buf, size)?;
             }
         }
 
-        let mut buf = Vec::new();
-        self.r.read_to_end(&mut buf)?;
-        let size = buf.len();
-        let mut chunks = vec![[0; 4]; size.div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..size].copy_from_slice(&buf);
+        let (chunks, size) = self.read_last_partition()?;
         self.partitions[n - 1].init(chunks, size)?;
 
         Ok(())
+    }
+
+    /// The rest of the reader, as the zero-padded words the arithmetic
+    /// decoder reads, and its length in bytes.
+    ///
+    /// When the caller said how many bytes the frame has, the words are
+    /// allocated once at that size and read into directly. The hint is only
+    /// a capacity (the caller bounds it by the bytes the input holds): a
+    /// shorter reader leaves the tail unread and it is trimmed off; a longer
+    /// one falls back to reading the rest and joining the two.
+    fn read_last_partition(&mut self) -> Result<(Vec<[u8; 4]>, usize), DecodingError> {
+        let hint = self.len_hint.saturating_sub(self.consumed);
+        let mut chunks = vec![[0u8; 4]; hint.div_ceil(4)];
+        let mut size = 0;
+        {
+            let bytes = &mut chunks.as_flattened_mut()[..hint];
+            while size < hint {
+                match self.r.read(&mut bytes[size..]) {
+                    Ok(0) => break,
+                    Ok(read) => size += read,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if size < hint {
+            chunks.truncate(size.div_ceil(4));
+            return Ok((chunks, size));
+        }
+        let mut rest = Vec::new();
+        self.r.read_to_end(&mut rest)?;
+        if rest.is_empty() {
+            return Ok((chunks, size));
+        }
+        let total = size + rest.len();
+        chunks.resize(total.div_ceil(4), [0; 4]);
+        chunks.as_flattened_mut()[size..total].copy_from_slice(&rest);
+        Ok((chunks, total))
     }
 
     fn read_quantization_indices(&mut self) -> Result<(), DecodingError> {
@@ -1211,6 +1257,7 @@ impl<R: Read> Vp8Decoder<R> {
         self.frame.for_display = (tag >> 4) & 1 != 0;
 
         let first_partition_size = tag >> 5;
+        self.consumed = 3;
 
         if self.frame.keyframe {
             let mut tag = [0u8; 3];
@@ -1222,6 +1269,7 @@ impl<R: Read> Vp8Decoder<R> {
 
             let w = self.r.read_u16::<LittleEndian>()?;
             let h = self.r.read_u16::<LittleEndian>()?;
+            self.consumed += 7;
 
             self.frame.width = w & 0x3FFF;
             self.frame.height = h & 0x3FFF;
@@ -1241,20 +1289,21 @@ impl<R: Read> Vp8Decoder<R> {
                 vec![0u8; usize::from(self.mbwidth) * 8 * usize::from(self.mbheight) * 8];
 
             self.top_border_y = vec![127u8; self.frame.width as usize + 4 + 16];
-            self.left_border_y = vec![129u8; 1 + 16];
+            self.left_border_y = [129; 1 + 16];
 
             // 8 pixels per macroblock
             self.top_border_u = vec![127u8; 8 * self.mbwidth as usize];
-            self.left_border_u = vec![129u8; 1 + 8];
+            self.left_border_u = [129; 1 + 8];
 
             self.top_border_v = vec![127u8; 8 * self.mbwidth as usize];
-            self.left_border_v = vec![129u8; 1 + 8];
+            self.left_border_v = [129; 1 + 8];
         }
 
         let size = first_partition_size as usize;
         let mut buf = vec![[0; 4]; size.div_ceil(4)];
         let bytes: &mut [u8] = buf.as_mut_slice().as_flattened_mut();
         self.r.read_exact(&mut bytes[..size])?;
+        self.consumed += size;
 
         // initialise binary decoder
         self.b.init(buf, size)?;
@@ -2138,6 +2187,15 @@ impl<R: Read> Vp8Decoder<R> {
         decoder.decode_frame_()
     }
 
+    /// [`Self::decode_frame`] for a reader the caller knows holds at most
+    /// `len` bytes. `len` sizes a buffer up front, so it must be bounded by
+    /// what the input can actually supply, not taken from a header alone.
+    pub(crate) fn decode_frame_with_len(r: R, len: usize) -> Result<Frame, DecodingError> {
+        let mut decoder = Self::new(r);
+        decoder.len_hint = len;
+        decoder.decode_frame_()
+    }
+
     fn decode_frame_(mut self) -> Result<Frame, DecodingError> {
         #[cfg(feature = "profile")]
         let mut t = std::time::Instant::now();
@@ -2202,9 +2260,9 @@ impl<R: Read> Vp8Decoder<R> {
                 self.macroblocks.push(mb);
             }
 
-            self.left_border_y = vec![129u8; 1 + 16];
-            self.left_border_u = vec![129u8; 1 + 8];
-            self.left_border_v = vec![129u8; 1 + 8];
+            self.left_border_y = [129; 1 + 16];
+            self.left_border_u = [129; 1 + 8];
+            self.left_border_v = [129; 1 + 8];
         }
 
         //do loop filtering
