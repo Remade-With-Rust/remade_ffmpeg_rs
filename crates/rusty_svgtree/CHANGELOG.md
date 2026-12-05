@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.4.1...rusty_svgtree-v0.4.2) - 2026-12-05
+
+### Other
+
+- updated the following local packages: rusty_webp
+
 ## [0.4.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.4.0...rusty_svgtree-v0.4.1) - 2026-12-05
 
 ### Other

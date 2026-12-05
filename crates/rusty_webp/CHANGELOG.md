@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.3.0...rusty_webp-v0.4.0) - 2026-12-05
+
+### Other
+
+- first hardening audit (use-protection-please), two fuzz-found decoder fixes; retire rusty_mp3 H-27 waiver ([#295](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/295))
+- *(rusty_webp)* allocation knockout 2/2: lossless encoder token list and tables sized once ([#297](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/297))
+
 ## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.2.3...rusty_webp-v0.3.0) - 2026-12-05
 
 ### Other
