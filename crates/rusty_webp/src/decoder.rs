@@ -894,6 +894,12 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
 
                 let frame = Vp8Decoder::decode_frame((&mut self.r).take(next_chunk_size))?;
+                // As on the VP8-only path: a frame header that disagrees with
+                // the ANMF size would index past the planes in `fill_rgba`.
+                if u32::from(frame.width) != frame_width || u32::from(frame.height) != frame_height
+                {
+                    return Err(DecodingError::InconsistentImageSizes);
+                }
 
                 let mut rgba_frame = reuse_buffer(
                     &mut self.animation.frame_scratch,
