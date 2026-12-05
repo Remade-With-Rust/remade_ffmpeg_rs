@@ -224,23 +224,30 @@ fn fill_row_fancy_with_1_uv_row<const BPP: usize>(
 /// two of those. Pixel 0 and, for even widths, the last pixel sit outside
 /// the chroma grid and mirror their single column. Plain slices throughout,
 /// so both loops vectorize.
+///
+/// Overflow: a blend is `3n + f <= 1020`, so the widest sum, `3 * 1020 +
+/// 1020 + 8 = 4088`, fits `u16` with room to spare. The sums are spelled
+/// wrapping because a build with `overflow-checks = true` would otherwise
+/// keep the second loop scalar (the compiler cannot see the bound through
+/// the `blend` buffer); they never wrap.
 fn upsample_row(near: &[u8], far: &[u8], blend: &mut [u16], out: &mut [u8]) {
     for ((b, &n), &f) in blend.iter_mut().zip(near).zip(far) {
         *b = 3 * u16::from(n) + u16::from(f);
     }
+    debug_assert!(blend.iter().all(|&b| b <= 1020));
 
     let width = out.len();
-    out[0] = ((4 * blend[0] + 8) >> 4) as u8;
+    out[0] = (blend[0].wrapping_mul(4).wrapping_add(8) >> 4) as u8;
 
     let pairs = (width - 1) / 2;
     let (b0, b1) = (&blend[..pairs], &blend[1..=pairs]);
     for ((o, &x0), &x1) in out[1..].chunks_exact_mut(2).zip(b0).zip(b1) {
-        o[0] = ((3 * x0 + x1 + 8) >> 4) as u8;
-        o[1] = ((3 * x1 + x0 + 8) >> 4) as u8;
+        o[0] = (x0.wrapping_mul(3).wrapping_add(x1).wrapping_add(8) >> 4) as u8;
+        o[1] = (x1.wrapping_mul(3).wrapping_add(x0).wrapping_add(8) >> 4) as u8;
     }
 
     if width % 2 == 0 {
-        out[width - 1] = ((4 * blend[pairs] + 8) >> 4) as u8;
+        out[width - 1] = (blend[pairs].wrapping_mul(4).wrapping_add(8) >> 4) as u8;
     }
 }
 

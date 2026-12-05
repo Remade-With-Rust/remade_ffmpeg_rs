@@ -1533,7 +1533,7 @@ impl<R: Read> Vp8Decoder<R> {
     }
 
     fn intra_predict_luma(&mut self, mbx: usize, mby: usize, mb: &MacroBlock, resdata: &[i32]) {
-        let stride = 1usize + 16 + 4;
+        let stride = LUMA_STRIDE;
         let mw = self.mbwidth as usize;
         let mut ws = create_border_luma(mbx, mby, mw, &self.top_border_y, &self.left_border_y);
 
@@ -1542,7 +1542,7 @@ impl<R: Read> Vp8Decoder<R> {
             LumaMode::H => predict_hpred::<16>(&mut ws, 1, 1, stride),
             LumaMode::TM => predict_tmpred::<16>(&mut ws, 1, 1, stride),
             LumaMode::DC => predict_dcpred::<16>(&mut ws, stride, mby != 0, mbx != 0),
-            LumaMode::B => predict_4x4(&mut ws, stride, &mb.bpred, resdata, mb.non_zero_dct),
+            LumaMode::B => predict_4x4(&mut ws, &mb.bpred, resdata, mb.non_zero_dct),
         }
 
         // `non_zero_dct` is false when no block of the macroblock has a
@@ -2363,7 +2363,19 @@ fn init_top_macroblocks(width: usize) -> Vec<MacroBlock> {
     vec![mb; mb_width]
 }
 
-fn create_border_luma(mbx: usize, mby: usize, mbw: usize, top: &[u8], left: &[u8]) -> [u8; 357] {
+/// Row stride of the luma prediction workspace: the left border pixel, 16
+/// pixels, and 4 above-right pixels.
+const LUMA_STRIDE: usize = 1 + 16 + 4;
+/// The luma prediction workspace: the border row and 16 pixel rows.
+const LUMA_WS: usize = LUMA_STRIDE * (1 + 16);
+
+fn create_border_luma(
+    mbx: usize,
+    mby: usize,
+    mbw: usize,
+    top: &[u8],
+    left: &[u8],
+) -> [u8; LUMA_WS] {
     let stride = 1usize + 16 + 4;
     let mut ws = [0u8; (1 + 16) * (1 + 16 + 4)];
 
@@ -2505,12 +2517,20 @@ fn avg2(this: u8, right: u8) -> u8 {
 // to enable SIMD and other optimizations.
 //
 // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
+//
+// Overflow: a residual is an inverse transform of dequantized coefficients
+// (a token is at most `67 + 2^11 - 1 = 2114`, a quantizer step at most 440),
+// so its magnitude stays below 2^22 and adding a pixel cannot leave `i32`.
+// The add is spelled wrapping so a build with `overflow-checks = true` keeps
+// this loop vectorized; it never wraps.
 #[allow(clippy::manual_clamp)]
+#[inline(always)]
 fn add_residue(pblock: &mut [u8], rblock: &[i32; 16], y0: usize, x0: usize, stride: usize) {
+    debug_assert!(rblock.iter().all(|r| r.unsigned_abs() < 1 << 24));
     let mut pos = y0 * stride + x0;
     for row in rblock.chunks(4) {
         for (p, &a) in pblock[pos..][..4].iter_mut().zip(row.iter()) {
-            *p = (a + i32::from(*p)).max(0).min(255) as u8;
+            *p = a.wrapping_add(i32::from(*p)).max(0).min(255) as u8;
         }
         pos += stride;
     }
@@ -2519,13 +2539,13 @@ fn add_residue(pblock: &mut [u8], rblock: &[i32; 16], y0: usize, x0: usize, stri
 /// Predicts the sixteen 4x4 luma blocks in turn, adding each one's residual
 /// (later blocks predict from it). `add_residual` is false when every
 /// residual of the macroblock is zero.
-fn predict_4x4(
-    ws: &mut [u8],
-    stride: usize,
-    modes: &[IntraMode],
-    resdata: &[i32],
-    add_residual: bool,
-) {
+///
+/// The workspace geometry is the fixed luma one (`stride` 21, 17 rows), and
+/// the block predictors and [`add_residue`] are inlined here, so every
+/// pixel offset `(y0 + r) * stride + x0 + c` is a constant-bounded value the
+/// compiler folds: no runtime index arithmetic is left to overflow-check.
+fn predict_4x4(ws: &mut [u8; LUMA_WS], modes: &[IntraMode], resdata: &[i32], add_residual: bool) {
+    let stride = LUMA_STRIDE;
     for sby in 0usize..4 {
         for sbx in 0usize..4 {
             let i = sbx + sby * 4;
@@ -2620,6 +2640,7 @@ fn predict_tmpred<const SIZE: usize>(a: &mut [u8], x0: usize, y0: usize, stride:
     }
 }
 
+#[inline(always)]
 fn predict_bdcpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let mut v = 4;
 
@@ -2639,10 +2660,12 @@ fn predict_bdcpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     }
 }
 
+#[inline(always)]
 fn topleft_pixel(a: &[u8], x0: usize, y0: usize, stride: usize) -> u8 {
     a[(y0 - 1) * stride + x0 - 1]
 }
 
+#[inline(always)]
 fn top_pixels(a: &[u8], x0: usize, y0: usize, stride: usize) -> (u8, u8, u8, u8, u8, u8, u8, u8) {
     let pos = (y0 - 1) * stride + x0;
     let a_slice = &a[pos..pos + 8];
@@ -2658,6 +2681,7 @@ fn top_pixels(a: &[u8], x0: usize, y0: usize, stride: usize) -> (u8, u8, u8, u8,
     (a0, a1, a2, a3, a4, a5, a6, a7)
 }
 
+#[inline(always)]
 fn left_pixels(a: &[u8], x0: usize, y0: usize, stride: usize) -> (u8, u8, u8, u8) {
     let l0 = a[y0 * stride + x0 - 1];
     let l1 = a[(y0 + 1) * stride + x0 - 1];
@@ -2667,6 +2691,7 @@ fn left_pixels(a: &[u8], x0: usize, y0: usize, stride: usize) -> (u8, u8, u8, u8
     (l0, l1, l2, l3)
 }
 
+#[inline(always)]
 fn edge_pixels(
     a: &[u8],
     x0: usize,
@@ -2688,6 +2713,7 @@ fn edge_pixels(
     (e0, e1, e2, e3, e4, e5, e6, e7, e8)
 }
 
+#[inline(always)]
 fn predict_bvepred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let p = topleft_pixel(a, x0, y0, stride);
     let (a0, a1, a2, a3, a4, ..) = top_pixels(a, x0, y0, stride);
@@ -2705,6 +2731,7 @@ fn predict_bvepred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     }
 }
 
+#[inline(always)]
 fn predict_bhepred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let p = topleft_pixel(a, x0, y0, stride);
     let (l0, l1, l2, l3) = left_pixels(a, x0, y0, stride);
@@ -2725,6 +2752,7 @@ fn predict_bhepred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     }
 }
 
+#[inline(always)]
 fn predict_bldpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (a0, a1, a2, a3, a4, a5, a6, a7) = top_pixels(a, x0, y0, stride);
 
@@ -2746,6 +2774,7 @@ fn predict_bldpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     }
 }
 
+#[inline(always)]
 fn predict_brdpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (e0, e1, e2, e3, e4, e5, e6, e7, e8) = edge_pixels(a, x0, y0, stride);
 
@@ -2766,6 +2795,7 @@ fn predict_brdpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     }
 }
 
+#[inline(always)]
 fn predict_bvrpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (_, e1, e2, e3, e4, e5, e6, e7, e8) = edge_pixels(a, x0, y0, stride);
 
@@ -2787,6 +2817,7 @@ fn predict_bvrpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     a[y0 * stride + x0 + 3] = avg2(e7, e8);
 }
 
+#[inline(always)]
 fn predict_bvlpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (a0, a1, a2, a3, a4, a5, a6, a7) = top_pixels(a, x0, y0, stride);
 
@@ -2808,6 +2839,7 @@ fn predict_bvlpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     a[(y0 + 3) * stride + x0 + 3] = avg3(a5, a6, a7);
 }
 
+#[inline(always)]
 fn predict_bhdpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (e0, e1, e2, e3, e4, e5, e6, e7, _) = edge_pixels(a, x0, y0, stride);
 
@@ -2829,6 +2861,7 @@ fn predict_bhdpred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     a[y0 * stride + x0 + 3] = avg3(e5, e6, e7);
 }
 
+#[inline(always)]
 fn predict_bhupred(a: &mut [u8], x0: usize, y0: usize, stride: usize) {
     let (l0, l1, l2, l3) = left_pixels(a, x0, y0, stride);
 

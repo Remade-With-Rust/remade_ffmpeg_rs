@@ -195,6 +195,8 @@ impl<R: BufRead> LosslessDecoder<R> {
         let color_cache_bits = self.read_color_cache()?;
         let color_cache = color_cache_bits.map(|bits| ColorCache {
             color_cache_bits: bits,
+            // `read_color_cache` admits 1..=11 bits only.
+            hash_shift: 32 - u32::from(bits),
             color_cache: vec![[0; 4]; 1 << bits],
         });
 
@@ -557,8 +559,8 @@ impl<R: BufRead> LosslessDecoder<R> {
                         let alpha = tree[ALPHA].read_symbol(&mut self.bit_reader)?;
                         let value = [red as u8, code as u8, blue as u8, alpha as u8];
 
-                        for i in 0..n {
-                            data[index * 4 + i * 4..][..4].copy_from_slice(&value);
+                        for px in data[index * 4..][..n * 4].chunks_exact_mut(4) {
+                            px.copy_from_slice(&value);
                         }
 
                         if let Some(color_cache) = huffman_info.color_cache.as_mut() {
@@ -584,10 +586,9 @@ impl<R: BufRead> LosslessDecoder<R> {
                 }
                 let alpha = tree[ALPHA].read_symbol(&mut self.bit_reader)? as u8;
 
-                data[index * 4] = red;
-                data[index * 4 + 1] = green;
-                data[index * 4 + 2] = blue;
-                data[index * 4 + 3] = alpha;
+                // One pixel slice: one offset computation (and its overflow
+                // check, in a checked build) instead of four.
+                data[index * 4..][..4].copy_from_slice(&[red, green, blue, alpha]);
 
                 if let Some(color_cache) = huffman_info.color_cache.as_mut() {
                     color_cache.insert([red, green, blue, alpha]);
@@ -608,8 +609,8 @@ impl<R: BufRead> LosslessDecoder<R> {
 
                 if dist == 1 {
                     let value: [u8; 4] = data[(index - dist) * 4..][..4].try_into().unwrap();
-                    for i in 0..length {
-                        data[index * 4 + i * 4..][..4].copy_from_slice(&value);
+                    for px in data[index * 4..][..length * 4].chunks_exact_mut(4) {
+                        px.copy_from_slice(&value);
                     }
                     // The spec inserts every decoded pixel. A run repeats one
                     // value, so one insert suffices — but it must happen: the
@@ -686,6 +687,10 @@ impl<R: BufRead> LosslessDecoder<R> {
     }
 
     /// Gets the copy distance from the prefix code and bitstream
+    ///
+    /// Always inlined (twice per backward reference): a build with
+    /// `overflow-checks = true` otherwise leaves it out of line.
+    #[inline(always)]
     fn get_copy_distance(
         bit_reader: &mut BitReader<R>,
         prefix_code: u16,
@@ -744,6 +749,9 @@ impl HuffmanInfo {
 #[derive(Debug, Clone)]
 struct ColorCache {
     color_cache_bits: u8,
+    /// `32 - color_cache_bits` (21..=31): the hash's right shift, computed
+    /// once so the per-pixel insert does no checked subtract or shift.
+    hash_shift: u32,
     color_cache: Vec<[u8; 4]>,
 }
 
@@ -755,7 +763,7 @@ impl ColorCache {
         // alpha to the top: two instructions instead of four byte
         // extensions, three shifts and three ORs.
         let color_u32 = u32::from_be_bytes(color).rotate_right(8);
-        let index = (0x1e35a7bdu32.wrapping_mul(color_u32)) >> (32 - self.color_cache_bits);
+        let index = (0x1e35a7bdu32.wrapping_mul(color_u32)).wrapping_shr(self.hash_shift);
         self.color_cache[index as usize] = color;
     }
 
@@ -791,8 +799,13 @@ impl<R: BufRead> BitReader<R> {
         let mut buf = self.reader.fill_buf()?;
         if buf.len() >= 8 {
             let lookahead = u64::from_le_bytes(buf[..8].try_into().unwrap());
-            self.reader.consume(usize::from((63 - self.nbits) / 8));
-            self.buffer |= lookahead << self.nbits;
+            // `self.nbits < 64` (asserted above), so neither the subtract nor
+            // the shift can leave its range. Spelled wrapping because this
+            // runs once per decoded pixel, and a build with
+            // `overflow-checks = true` would test both every time.
+            self.reader
+                .consume(usize::from(63u8.wrapping_sub(self.nbits) / 8));
+            self.buffer |= lookahead.wrapping_shl(u32::from(self.nbits));
             self.nbits |= 56;
         } else {
             while !buf.is_empty() && self.nbits < 56 {
@@ -822,7 +835,11 @@ impl<R: BufRead> BitReader<R> {
             return Err(DecodingError::BitStreamError);
         }
 
-        self.buffer >>= num;
+        // `num <= self.nbits < 64` (the buffer holds at most 63 bits), so the
+        // shift is in range: spelled wrapping so a build with
+        // `overflow-checks = true` does not test it on every symbol.
+        debug_assert!(num < 64);
+        self.buffer = self.buffer.wrapping_shr(u32::from(num));
         self.nbits -= num;
         Ok(())
     }

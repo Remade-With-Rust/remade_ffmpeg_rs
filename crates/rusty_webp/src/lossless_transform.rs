@@ -611,8 +611,13 @@ fn average2(a: u8, b: u8) -> u8 {
 /// keeping computation within lanes of `u8`.
 ///
 /// LLVM is capable of optimizing `average2` into this but not in all cases.
+///
+/// The common bits plus half the differing bits is the floor average, at
+/// most `max(a, b)`, so the add cannot overflow. It is spelled wrapping
+/// because a build with `overflow-checks = true` would otherwise test it on
+/// every byte and keep the predictor loops from vectorizing.
 fn average2_autovec(a: u8, b: u8) -> u8 {
-    (a & b) + ((a ^ b) >> 1)
+    (a & b).wrapping_add((a ^ b) >> 1)
 }
 
 /// Clamp add subtract full on one part

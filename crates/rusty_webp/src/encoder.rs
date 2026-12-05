@@ -51,13 +51,23 @@ impl<W: Write> BitWriter<W> {
     fn write_bits(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
         debug_assert!(nbits <= 64);
 
-        self.buffer |= bits << self.nbits;
-        self.nbits += nbits;
+        // `self.nbits` is below 64 between calls (asserted on the way out),
+        // so the shift is in range and `self.nbits + nbits <= 127` fits `u8`.
+        // Both are spelled wrapping so a build with `overflow-checks = true`
+        // does not test them on every symbol written; neither ever wraps.
+        debug_assert!(self.nbits < 64);
+        self.buffer |= bits.wrapping_shl(u32::from(self.nbits));
+        self.nbits = self.nbits.wrapping_add(nbits);
 
         if self.nbits >= 64 {
             self.writer.write_all(&self.buffer.to_le_bytes())?;
-            self.nbits -= 64;
-            self.buffer = bits.checked_shr(u32::from(nbits - self.nbits)).unwrap_or(0);
+            // `self.nbits >= 64` here, and what is left of it after the
+            // flush is below `nbits` (the old count was below 64): neither
+            // subtraction can go negative.
+            self.nbits = self.nbits.wrapping_sub(64);
+            self.buffer = bits
+                .checked_shr(u32::from(nbits.wrapping_sub(self.nbits)))
+                .unwrap_or(0);
         }
         debug_assert!(self.nbits < 64);
         Ok(())
@@ -586,6 +596,15 @@ impl Hists {
     }
 }
 
+/// One more occurrence of a symbol. A count is at most the number of pixels
+/// (16384 x 16384 = 2^28 at the encoder's size limit), so it cannot overflow;
+/// the increment is spelled wrapping so a build with `overflow-checks = true`
+/// does not test it for every symbol counted.
+#[inline(always)]
+fn bump(count: &mut u32) {
+    *count = count.wrapping_add(1);
+}
+
 /// Walk the tokens as the decoder will see them and count every symbol that
 /// would be written, for each of [`CACHE_CANDIDATES`] at once: one cache
 /// model per candidate, all fed from a single pass. (A pass per candidate
@@ -611,18 +630,18 @@ fn histograms(toks: &[Tok], px: &[u32]) -> [Hists; 5] {
 
                 let (plain, cached) = hists.split_at_mut(1);
                 let h = &mut plain[0];
-                h.green[g] += 1;
-                h.red[r] += 1;
-                h.blue[b] += 1;
-                h.alpha[a] += 1;
+                bump(&mut h.green[g]);
+                bump(&mut h.red[r]);
+                bump(&mut h.blue[b]);
+                bump(&mut h.alpha[a]);
                 for (h, c) in cached.iter_mut().zip(&mut caches) {
                     if let Some(idx) = c.hit(v) {
-                        h.green[280 + idx] += 1;
+                        bump(&mut h.green[280 + idx]);
                     } else {
-                        h.green[g] += 1;
-                        h.red[r] += 1;
-                        h.blue[b] += 1;
-                        h.alpha[a] += 1;
+                        bump(&mut h.green[g]);
+                        bump(&mut h.red[r]);
+                        bump(&mut h.blue[b]);
+                        bump(&mut h.alpha[a]);
                         c.insert(v);
                     }
                 }
@@ -632,8 +651,8 @@ fn histograms(toks: &[Tok], px: &[u32]) -> [Hists; 5] {
                 let (ls, le, _) = prefix_encode(u32::from(len));
                 let (ds, de, _) = prefix_encode(dist_code);
                 for h in &mut hists {
-                    h.green[256 + ls as usize] += 1;
-                    h.dist[ds as usize] += 1;
+                    bump(&mut h.green[256 + ls as usize]);
+                    bump(&mut h.dist[ds as usize]);
                     h.extra_bits += u64::from(le) + u64::from(de);
                 }
                 for &v in &px[pos..pos + len as usize] {
@@ -760,22 +779,31 @@ fn neighbour_rows(
     x1: usize,
     y: usize,
 ) -> NeighbourRows<'_> {
-    let n = (x1 - x0) * 4;
-    let row = (y * width + x0) * 4;
-    let above = row - width * 4;
+    // With `1 <= x0 < x1 <= width` and `1 <= y` inside a `width`-pixel-wide
+    // image, every offset below is a byte index of `pixels` (`above - 4`
+    // is pixel `x0 - 1` of row `y - 1`): no step can overflow or go
+    // negative, and each slice is bounds-checked anyway. Spelled wrapping
+    // because this runs twice per tile row, and a build with
+    // `overflow-checks = true` would test every step.
+    debug_assert!(y >= 1 && x0 >= 1 && x0 < x1 && x1 <= width);
+    let n = x1.wrapping_sub(x0).wrapping_mul(4);
+    let row = y.wrapping_mul(width).wrapping_add(x0).wrapping_mul(4);
+    let above = row.wrapping_sub(width.wrapping_mul(4));
 
     let mut tr = [0u8; 4 << PRED_BITS];
     if x1 == width {
-        tr[..n - 4].copy_from_slice(&pixels[above + 4..][..n - 4]);
-        tr[n - 4..n].copy_from_slice(&pixels[y * width * 4..][..4]);
+        let last = n.wrapping_sub(4);
+        tr[..last].copy_from_slice(&pixels[above.wrapping_add(4)..][..last]);
+        let row_start = y.wrapping_mul(width).wrapping_mul(4);
+        tr[last..n].copy_from_slice(&pixels[row_start..][..4]);
     } else {
-        tr[..n].copy_from_slice(&pixels[above + 4..][..n]);
+        tr[..n].copy_from_slice(&pixels[above.wrapping_add(4)..][..n]);
     }
     (
         &pixels[row..][..n],
-        &pixels[row - 4..][..n],
+        &pixels[row.wrapping_sub(4)..][..n],
         &pixels[above..][..n],
-        &pixels[above - 4..][..n],
+        &pixels[above.wrapping_sub(4)..][..n],
         tr,
     )
 }
@@ -786,9 +814,12 @@ fn row_residuals(mode: u8, out: &mut [u8], cur: &[u8], l: &[u8], t: &[u8], tr: &
     let n = cur.len();
     let (out, l, t, tr, tl) = (&mut out[..n], &l[..n], &t[..n], &tr[..n], &tl[..n]);
 
+    // The index comes from a bounded range rather than `enumerate`, whose
+    // counter is overflow-checked in a build with `overflow-checks = true`
+    // and that check keeps the loop from vectorizing.
     #[inline(always)]
     fn fill(out: &mut [u8], cur: &[u8], predictor: impl Fn(usize) -> u8) {
-        for (i, (o, &px)) in out.iter_mut().zip(cur).enumerate() {
+        for (i, (o, &px)) in (0..out.len()).zip(out.iter_mut().zip(cur)) {
             *o = px.wrapping_sub(predictor(i));
         }
     }
@@ -837,41 +868,58 @@ fn row_costs(costs: &mut [u32; 14], cur: &[u8], l: &[u8], t: &[u8], tr: &[u8], t
     let n = cur.len();
     let (l, t, tr, tl) = (&l[..n], &t[..n], &tr[..n], &tl[..n]);
 
+    // A row is at most `4 << PRED_BITS` = 64 bytes and a residual costs at
+    // most 128, so the sum is at most 8192: the add cannot overflow. It is
+    // spelled wrapping, and the index comes from a bounded range rather than
+    // `enumerate`, because with `overflow-checks = true` either check keeps
+    // the loop from vectorizing.
     #[inline(always)]
     fn sum(cur: &[u8], predictor: impl Fn(usize) -> u8) -> u32 {
+        debug_assert!(cur.len() <= 4 << PRED_BITS);
         let mut cost = 0u32;
-        for (i, &px) in cur.iter().enumerate() {
-            cost += residual_cost(px.wrapping_sub(predictor(i)));
+        for (i, &px) in (0..cur.len()).zip(cur) {
+            cost = cost.wrapping_add(residual_cost(px.wrapping_sub(predictor(i))));
         }
         cost
     }
 
     const OPAQUE_BLACK: [u8; 4] = [0, 0, 0, 255];
-    costs[0] += sum(cur, |i| OPAQUE_BLACK[i & 3]);
-    costs[1] += sum(cur, |i| l[i]);
-    costs[2] += sum(cur, |i| t[i]);
-    costs[3] += sum(cur, |i| tr[i]);
-    costs[4] += sum(cur, |i| tl[i]);
-    costs[5] += sum(cur, |i| avg2(avg2(l[i], tr[i]), t[i]));
-    costs[6] += sum(cur, |i| avg2(l[i], tl[i]));
-    costs[7] += sum(cur, |i| avg2(l[i], t[i]));
-    costs[8] += sum(cur, |i| avg2(tl[i], t[i]));
-    costs[9] += sum(cur, |i| avg2(t[i], tr[i]));
-    costs[10] += sum(cur, |i| avg2(avg2(l[i], tl[i]), avg2(t[i], tr[i])));
-    // select chooses a whole pixel: one pixel at a time
+    // select chooses a whole pixel: one pixel at a time. The row's cost is
+    // at most 64 * 128 (see `sum`), so the running total is spelled
+    // wrapping for the same reason.
+    let mut select = 0u32;
     for k in (0..n).step_by(4) {
         let px = |s: &[u8]| -> [u8; 4] { s[k..k + 4].try_into().unwrap() };
         let p = predict(11, px(l), px(t), px(tr), px(tl));
         for i in 0..4 {
-            costs[11] += residual_cost(cur[k + i].wrapping_sub(p[i]));
+            select = select.wrapping_add(residual_cost(cur[k + i].wrapping_sub(p[i])));
         }
     }
-    costs[12] += sum(cur, |i| {
-        casf(i16::from(l[i]), i16::from(t[i]), i16::from(tl[i]))
-    });
-    costs[13] += sum(cur, |i| {
-        cash((i16::from(l[i]) + i16::from(t[i])) / 2, i16::from(tl[i]))
-    });
+    let row = [
+        sum(cur, |i| OPAQUE_BLACK[i & 3]),
+        sum(cur, |i| l[i]),
+        sum(cur, |i| t[i]),
+        sum(cur, |i| tr[i]),
+        sum(cur, |i| tl[i]),
+        sum(cur, |i| avg2(avg2(l[i], tr[i]), t[i])),
+        sum(cur, |i| avg2(l[i], tl[i])),
+        sum(cur, |i| avg2(l[i], t[i])),
+        sum(cur, |i| avg2(tl[i], t[i])),
+        sum(cur, |i| avg2(t[i], tr[i])),
+        sum(cur, |i| avg2(avg2(l[i], tl[i]), avg2(t[i], tr[i]))),
+        select,
+        sum(cur, |i| {
+            casf(i16::from(l[i]), i16::from(t[i]), i16::from(tl[i]))
+        }),
+        sum(cur, |i| {
+            cash((i16::from(l[i]) + i16::from(t[i])) / 2, i16::from(tl[i]))
+        }),
+    ];
+    // A tile has at most 16 rows of at most 8192 each, so a tile's total
+    // stays below 2^18: wrapping, as in `sum`, and it never wraps.
+    for (cost, r) in costs.iter_mut().zip(row) {
+        *cost = cost.wrapping_add(r);
+    }
 }
 
 /// Choose one predictor per 16×16 tile (summed wrap-distance of residuals),

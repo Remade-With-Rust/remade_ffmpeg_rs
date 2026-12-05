@@ -1,6 +1,10 @@
 static CONST1: i64 = 20091;
 static CONST2: i64 = 35468;
 
+// The inverse transforms run once per coded block. They are always inlined
+// into the residual decode: a build with `overflow-checks = true` otherwise
+// leaves `idct4x4` and `idct4x4_ac3` out of line there.
+#[inline(always)]
 pub(crate) fn idct4x4(block: &mut [i32]) {
     // The intermediate results may overflow the types, so we stretch the type.
     fn fetch(block: &[i32], idx: usize) -> i64 {
@@ -64,6 +68,7 @@ pub(crate) fn idct4x4_dc(block: &mut [i32]) {
 /// transform is four multiplies instead of sixteen (libwebp's
 /// `TransformAC3`). Same results as [`idct4x4`], including its wrap to
 /// `i32` between the passes.
+#[inline(always)]
 pub(crate) fn idct4x4_ac3(block: &mut [i32]) {
     assert!(block.len() >= 16);
     let mul1 = |x: i64| x + ((x * CONST1) >> 16);

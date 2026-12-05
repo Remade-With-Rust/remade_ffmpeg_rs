@@ -271,6 +271,13 @@ codegen-units = 1
 # loops never panic), so the cost is binary size, not throughput.
 panic = "unwind"
 
+# rusty_webp's arithmetic is overflow-check clean at no measured cost (H-05,
+# crates/rusty_webp/docs/plans/use-protection-please.md): monorepo binaries
+# (rff-cli, rff-server) ship it checked. Other crates stay unchecked until each
+# is measured.
+[profile.release.package.rusty_webp]
+overflow-checks = true
+
 # tiny-skia 0.12 is only a dev-dependency: rusty_raster's differential oracle
 # (`crates/rusty_raster/tests/oracle.rs`) renders every scene with it live and
 # compares. Its `u16x16` lanes add with plain `+`, which wraps in release (the

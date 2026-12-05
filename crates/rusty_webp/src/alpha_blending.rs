@@ -20,8 +20,11 @@ fn blend_channel_nonpremult(
     let dst_channel = ((dst >> shift) & 0xff) as u8;
     let blend_unscaled =
         (u32::from(src_channel) * u32::from(src_a)) + (u32::from(dst_channel) * u32::from(dst_a));
+    // `blend_unscaled <= 255 * blend_a` and `scale = 2^24 / blend_a`, so the
+    // product is below `255 * 2^24 < 2^32` (asserted): spelled wrapping so a
+    // build with `overflow-checks = true` does not test it per channel.
     debug_assert!(u64::from(blend_unscaled) < (1u64 << 32) / u64::from(scale));
-    ((blend_unscaled * scale) >> channel_shift(3)) as u8
+    (blend_unscaled.wrapping_mul(scale) >> channel_shift(3)) as u8
 }
 
 /// Blend `src` over `dst` assuming they are NOT pre-multiplied by alpha.
