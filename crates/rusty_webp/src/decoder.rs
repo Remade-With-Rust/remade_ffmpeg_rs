@@ -359,6 +359,10 @@ pub struct WebPDecoder<R> {
 
     chunks: HashMap<WebPRiffChunk, Range<u64>>,
 
+    /// Where the reader ends: bounds the bytes a chunk can really hold, as
+    /// opposed to the size its header claims.
+    stream_end: u64,
+
     webp_decode_options: WebPDecodeOptions,
 }
 
@@ -388,8 +392,12 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             has_alpha: false,
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
             loop_duration: 0,
+            stream_end: 0,
             webp_decode_options,
         };
+        let start = decoder.r.stream_position()?;
+        decoder.stream_end = decoder.r.seek(io::SeekFrom::End(0))?;
+        decoder.r.seek(io::SeekFrom::Start(start))?;
         decoder.read_data()?;
         Ok(decoder)
     }
@@ -651,6 +659,14 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.loop_duration
     }
 
+    /// How many of the `len` bytes a chunk header claims from `start` on the
+    /// reader actually holds: a size hint that a short, hostile file cannot
+    /// inflate.
+    fn available(&self, start: u64, len: u64) -> usize {
+        let held = self.stream_end.saturating_sub(start).min(len);
+        usize::try_from(held).unwrap_or(usize::MAX)
+    }
+
     fn read_chunk(
         &mut self,
         chunk: WebPRiffChunk,
@@ -711,8 +727,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             .chunks
             .get(&WebPRiffChunk::VP8)
             .ok_or(DecodingError::ChunkMissing)?;
+        let len = self.available(range.start, range.end - range.start);
         let reader = range_reader(&mut self.r, range.start..range.end)?;
-        let frame = Vp8Decoder::decode_frame(reader)?;
+        let frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
         if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
             return Err(DecodingError::InconsistentImageSizes);
         }
@@ -758,8 +775,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .chunks
                 .get(&WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
+            let len = self.available(range.start, range.end - range.start);
             let reader = range_reader(&mut self.r, range.start..range.end)?;
-            let frame = Vp8Decoder::decode_frame(reader)?;
+            let frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
             if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
                 return Err(DecodingError::InconsistentImageSizes);
             }
@@ -847,8 +865,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
 
         let (frame, frame_has_alpha): (Vec<u8>, bool) = match chunk {
             WebPRiffChunk::VP8 => {
+                let pos = self.r.stream_position()?;
+                let len = self.available(pos, chunk_size);
                 let reader = (&mut self.r).take(chunk_size);
-                let raw_frame = Vp8Decoder::decode_frame(reader)?;
+                let raw_frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
                 if u32::from(raw_frame.width) != frame_width
                     || u32::from(raw_frame.height) != frame_height
                 {
@@ -893,7 +913,10 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     return Err(DecodingError::ChunkHeaderInvalid(next_chunk.to_fourcc()));
                 }
 
-                let frame = Vp8Decoder::decode_frame((&mut self.r).take(next_chunk_size))?;
+                let pos = self.r.stream_position()?;
+                let len = self.available(pos, next_chunk_size);
+                let frame =
+                    Vp8Decoder::decode_frame_with_len((&mut self.r).take(next_chunk_size), len)?;
 
                 let mut rgba_frame = reuse_buffer(
                     &mut self.animation.frame_scratch,
@@ -1063,6 +1086,59 @@ mod tests {
         let data = std::io::Cursor::new(bytes);
 
         let _ = WebPDecoder::new(data);
+    }
+
+    /// `red.webp` of `decode_2x2_single_color_image`: RIFF header, then a
+    /// `VP8 ` chunk whose 48 payload bytes start at offset 20.
+    const RED_2X2: [u8; 68] = [
+        0x52, 0x49, 0x46, 0x46, 0x3c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00,
+        0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe,
+        0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07,
+        0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+    ];
+
+    /// The length hint only sizes the last partition's buffer: hints that are
+    /// exact, short, long or absent all decode the same frame, and a reader
+    /// cut short behaves the same with and without one.
+    #[test]
+    fn vp8_length_hint_never_changes_the_frame() {
+        fn planes(f: crate::vp8::Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            (f.ybuf, f.ubuf, f.vbuf)
+        }
+        let vp8 = &RED_2X2[20..];
+        let want = planes(Vp8Decoder::decode_frame(vp8).unwrap());
+        for hint in [0, 1, 10, 20, 47, 48, 49, 52, 4096] {
+            let got = planes(Vp8Decoder::decode_frame_with_len(vp8, hint).unwrap());
+            assert_eq!(got, want, "hint {hint}");
+        }
+        for cut in [20, 30, 40, 45, 47] {
+            let short = &vp8[..cut];
+            let plain = Vp8Decoder::decode_frame(short).map(planes);
+            for hint in [0, cut, 48, 4096] {
+                let hinted = Vp8Decoder::decode_frame_with_len(short, hint).map(planes);
+                match (&plain, &hinted) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "cut {cut} hint {hint}"),
+                    (Err(_), Err(_)) => {}
+                    _ => panic!("cut {cut} hint {hint}: outcomes differ"),
+                }
+            }
+        }
+    }
+
+    /// A chunk header claiming far more bytes than the file holds must not
+    /// size any buffer: the hint is clamped to the end of the stream.
+    #[test]
+    fn chunk_size_claims_are_bounded_by_the_stream() {
+        let mut bytes = RED_2X2.to_vec();
+        bytes[4..8].copy_from_slice(&0x7fff_fff8u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        let mut decoder = WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(decoder.available(20, 0x7fff_fff0), bytes.len() - 20);
+        assert_eq!(decoder.available(200, 16), 0);
+        let mut data = [0; 2 * 2 * RGB_BPP];
+        decoder.read_image(&mut data).unwrap();
+        assert!(data.chunks_exact(3).all(|px| px == &data[..3]));
     }
 
     #[test]
