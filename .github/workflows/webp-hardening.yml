@@ -52,6 +52,12 @@ jobs:
           cargo clippy -p rusty_webp --all-targets --all-features --no-deps --locked --
           -D warnings -A clippy::manual_repeat_n -A clippy::bool_assert_comparison -A clippy::manual_div_ceil
       - run: cargo test -p rusty_webp --release --locked
+      # H-05: the same suite (libwebp differential included) as an optimized
+      # build with overflow checks on, the profile hosts are told is free for
+      # this crate. An env override, so the workspace profile is untouched.
+      - run: cargo test -p rusty_webp --release --locked
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
       # The fuzz-crash regressions again in the dev profile: overflow checks on,
       # which is where the VP8 sign-read overflow panicked.
       - run: cargo test -p rusty_webp --locked --test regressions

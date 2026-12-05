@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `WebPDecoder::read_frame` sizes the animation canvas in `usize` with checked steps and returns `DecodingError::ImageTooLarge` when it does not fit, instead of a `u32` product that wrapped above 4 GiB (risk R-003).
+
+### Performance
+
+- Overflow checks are now free: a build with `overflow-checks = true` decodes and encodes within the noise floor of today's unchecked release (it was 2.28x slower on lossy, 1.97x on lossy+alpha, 1.31x on animation, 1.12x on lossless and 1.28x on encode). Provably bounded lane arithmetic in the loop filter, prediction, residual add, fancy upsampling, lossless predictors and encoder cost loops is spelled `wrapping_*` with the bound written down and `debug_assert`ed; six hot helpers the checked build used to leave out of line (Huffman symbol read, copy distance, the two VP8 bit reads, two inverse transforms) are always inlined. Output is byte-identical; the unchecked build is no slower (hardening gate H-05).
+
 ## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.3.0...rusty_webp-v0.4.0) - 2026-12-05
 
 ### Other
