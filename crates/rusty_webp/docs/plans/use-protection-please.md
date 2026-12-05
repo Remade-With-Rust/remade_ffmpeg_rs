@@ -86,7 +86,7 @@ Evidence; excluded from the totals).
 
 | ID | Gate | Status | Evidence | Target |
 |---|---|---|---|---|
-| H-23 | ★ Tests pass under Miri | Incomplete | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p rusty_webp --lib --test regressions -- --skip roundtrip_own_decoder --skip write_webp` (Windows nightly) running at audit time; a first full run passed its first 7 lib tests and then spent > 1 h in `roundtrip_own_decoder` (256x256 random-image encode + decode, x2), so the three 256x256 encode tests are skipped under Miri (covered natively and by `encode_roundtrip`); weekly CI job wired with the same skips | |
+| H-23 | ★ Tests pass under Miri | Completed | `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p rusty_webp` (Windows, nightly, 2026-12-04): **31 passed, 0 failed, 0 UB** — lib 29 (15 in a first pass + the remaining 14 by name filter), `regressions` 2 (both crash inputs). 5 tests skipped under the interpreter only, each > 1 h there (the 256x256 random-image encode tests `roundtrip_own_decoder`, `write_webp`, `write_webp_exif`; the exhaustive 2^24-case `test_avg3`; the exhaustive `signed_read_matches_flag_read` state sweep) — all pass natively, as rusty_mp3 treats its long tests; 1 test is `#[ignore]` everywhere. Weekly CI Miri job runs the same set | |
 | H-24 | Critical paths pass the sanitizers (ASan/MSan/TSan) | Completed | ASan (Windows MSVC, nightly, `-Zsanitizer=address`, dev profile so overflow checks are live too, 2026-12-04): lib 34 passed / 1 ignored, `libwebp_oracle` 1 passed (34/34 bit-exact), `regressions` 2 passed — **0 AddressSanitizer reports**; the whole fuzz campaign also ran under ASan, 0 reports. MSan substituted: not available on MSVC and WSL was down; with `#![forbid(unsafe_code)]` and safe dependencies an uninitialised read is not expressible in this crate. TSan moot: no threads, no shared state | |
 | H-25 | `cargo careful test` green | Completed | `cargo +nightly careful test -p rusty_webp --lib --tests` (Windows MSVC, 2026-12-04) → exit 0: lib 34 passed / 1 ignored, `libwebp_oracle` 1 passed, `regressions` 2 passed | |
 
@@ -97,7 +97,7 @@ Evidence; excluded from the totals).
 | H-26 | ★ Fuzz target per public parser, decoder, or message handler | Completed | `fuzz/`: `decode_still` (container + `read_image`), `decode_lossy` (VP8 payload: `read_yuv420`, `read_image`, `vp8::Vp8Decoder::decode_frame`), `decode_lossless` (VP8L payload), `decode_animated` (`read_frame`, `reset_animation`, compositing), `probe` (header + ICCP/EXIF/XMP), `encode_roundtrip` (`WebPEncoder::encode` → decode must be exact). 109 seeds written by libwebp 1.6.0 (`fuzz/seed.py`) + the two crash inputs. Overflow checks + debug assertions on | |
 | H-27 | ★ Continuous fuzzing with no open crashes | Incomplete | campaign 2026-12-04 (Windows MSVC nightly, ASan, overflow checks + debug assertions): every target ran 35 min on the code it reaches after both fixes — `probe` 20.89M execs, `decode_lossless` 1.92M, `decode_still` 331k, `encode_roundtrip` 152k, `decode_animated` 132k (+208k before the sign-read fix), `decode_lossy` 124k: **0 crashes, 0 ASan reports** (~23.8M execs). Earlier short passes found the two panics (both fixed, both regression tests). Plus a mutation hunt (release + overflow checks, `catch_unwind`) over the libwebp lossy fixtures: 10.2M mutated files after the fix, 0 panics. Throughput was depressed by the shared build machine (Windows ASan; WSL unavailable). Daily scheduled fuzzing in `.github/workflows/webp-hardening.yml` (6 targets x 240 s, corpus carried) starts when this merges. **PROPOSED waiver** until 30 days accrue (see Waivers) | PROPOSED waiver, expiry 2027-01-04 |
 | H-28 | Property tests cover the documented invariants | Incomplete | invariants are checked by fuzz-target assertions (lossless round trip exact; wrong-size buffer is an error; YUV planes cover the stride; frame count bounded) but there is no seeded property suite in `tests/` yet | |
-| H-29 | Mutation and/or differential testing on critical modules | Completed | differential in CI: `tests/libwebp_oracle.rs` requires byte equality with libwebp 1.6.0's own decode on 34 fixtures (lossy q5–q98, simple filter, 1x1 to 97x61, lossless, lossy+alpha, lossless+alpha, metadata, three animations): **34/34 bit-exact** (2026-12-04, Windows; release build). The `conformance` job also regenerates the fixtures from a pinned libwebp (Pillow 12.2.0 wheel) and re-runs the test | |
+| H-29 | Mutation and/or differential testing on critical modules | Completed | differential in CI: `tests/libwebp_oracle.rs` requires byte equality with libwebp 1.6.0's own decode on 34 fixtures (lossy q5–q98, simple filter, 1x1 to 97x61, lossless, lossy+alpha, lossless+alpha, metadata, three animations): **34/34 bit-exact** (2026-12-04, Windows; release build). The `conformance` job also regenerates the fixtures from a pinned libwebp (Pillow 12.2.0 wheel, Linux: libwebp 1.6.0) and re-runs the test: 34/34 on both sets in [run 47474683344](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/actions/runs/47474683344) | |
 
 ### Phase 7 — Formal verification
 
@@ -130,7 +130,7 @@ Evidence; excluded from the totals).
 
 | ID | Gate | Status | Evidence | Target |
 |---|---|---|---|---|
-| H-37 | CI runs the hardening gate on every PR | Completed | `.github/workflows/webp-hardening.yml` on every change to the crate: fmt, clippy `-D warnings` (3 named allowances, H-15), tests, pattern rules, crate-closure audit + deny + vet + SBOM, libwebp differential, fuzz corpus replay; daily fuzzing + advisory scan, weekly Miri; actions SHA-pinned, read-only token. First run: the audit PR (link added once green) | |
+| H-37 | CI runs the hardening gate on every PR | Completed | `.github/workflows/webp-hardening.yml` on every change to the crate: fmt, clippy `-D warnings` (3 named allowances, H-15), tests, pattern rules, crate-closure audit + deny + vet + SBOM, libwebp differential, fuzz corpus replay; daily fuzzing + advisory scan, weekly Miri; actions SHA-pinned, read-only token. First green run: [47474683344](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/actions/runs/47474683344) (all jobs that run per PR) | |
 | H-38 | Releases signed, attested, and changelogged for security | Incomplete | `CHANGELOG.md` maintained by release-plz; commits and tags not signed or attested (same open item as rusty_mp3 / rusty_aac) | |
 | H-39 | ★ `SECURITY.md` with a coordinated disclosure process | Completed | repo-root `SECURITY.md`: private GitHub advisory channel, 5-business-day acknowledgement, agreed disclosure timeline, scope (decoders in scope); linked from the README "Security" section | |
 | H-40 | Advisory monitoring and scheduled re-audit | Completed | owner: Tim Almond; quarterly re-audit (next 2027-03-04, also in the header); advisory monitoring = daily scheduled `cargo audit` on the crate closure in `.github/workflows/webp-hardening.yml` | |
@@ -171,9 +171,8 @@ is the project lead's step, not the auditor's.
 | 2 | H-27 | Daily CI fuzzing accrues 30 days clean; retire the waiver | | | automatic once the job has run 30 days clean |
 | 3 | H-15, H-18, H-17 | src cleanup after the allocation round: the 3 default lints, justify or remove the 88 panicking sites (lower the R3 baseline as they go), fix the `u32` canvas product (R-003), pedantic + nursery with a reasoned allow list | | | src is frozen for the parallel allocation-optimization round |
 | 4 | H-12 | Attach the CycloneDX SBOM to the next GitHub release | | | CI already produces it |
-| 5 | H-23 | Complete the Miri row (see its Evidence) | | | the weekly CI Miri job, or a `workflow_dispatch` run |
-| 6 | H-28 | Seeded property suite (never panics on any bytes; lossless round trip; chunking) | | | not v1.0-blocking |
-| 7 | H-38 | Sign release tags/commits; attach provenance | | | portfolio-wide |
+| 5 | H-28 | Seeded property suite (never panics on any bytes; lossless round trip; chunking) | | | not v1.0-blocking |
+| 6 | H-38 | Sign release tags/commits; attach provenance | | | portfolio-wide |
 
 ---
 
@@ -211,4 +210,4 @@ Append one line per pass; never rewrite history. The trend is the point.
 
 | Date | Depth | Auditor | Completed / Scheduled / Incomplete | ★ met | Note |
 |---|---|---|---|---|---|
-| 2026-12-04 | deep | Claude | see README block | 8 of 15 applicable (4 waivers PROPOSED) | first pass: threat model, fuzz harness (6 targets, 2 panics found + fixed), libwebp differential test (34/34), vet store (30/0), pattern rules, CI gate, MSRV correction; four waivers PROPOSED, none accepted |
+| 2026-12-04 | deep | Claude | see README block | 9 of 15 applicable (4 waivers PROPOSED) | first pass: threat model, fuzz harness (6 targets, 2 panics found + fixed), libwebp differential test (34/34), vet store (30/0), pattern rules, CI gate, MSRV correction; four waivers PROPOSED, none accepted |

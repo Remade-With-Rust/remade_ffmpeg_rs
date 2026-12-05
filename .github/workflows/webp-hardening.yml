@@ -142,9 +142,13 @@ jobs:
         id: day
         run: echo "dow=$(date -u +%u)" >> "$GITHUB_OUTPUT"
       - if: github.event_name == 'workflow_dispatch' || steps.day.outputs.dow == '1'
-        # The three 256x256 random-image encode tests take hours under the
-        # interpreter; the encoder is covered natively by them and by the
-        # encode_roundtrip fuzz target.
-        run: cargo +nightly miri test -p rusty_webp --lib --test regressions -- --skip roundtrip_own_decoder --skip write_webp
+        # Skipped under the interpreter only (each takes hours there; all run
+        # natively in the check job): the three 256x256 random-image encode
+        # tests (also covered by the encode_roundtrip fuzz target), the
+        # exhaustive 2^24-case test_avg3, and the exhaustive
+        # signed_read_matches_flag_read state sweep.
+        run: >-
+          cargo +nightly miri test -p rusty_webp --lib --test regressions --
+          --skip roundtrip_own_decoder --skip write_webp --skip test_avg3 --skip signed_read_matches_flag_read
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
