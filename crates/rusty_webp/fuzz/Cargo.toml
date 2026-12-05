@@ -1,0 +1,78 @@
+# cargo-fuzz harness for rusty_webp's untrusted-input entry points (H-26).
+# Detached from the parent workspace (its own empty [workspace] table) so
+# libfuzzer-sys never enters the normal build or the cargo-deny graph.
+# libFuzzer needs clang's sanitizer runtime: Linux/macOS (WSL works), or
+# Windows MSVC nightly.
+#
+#   cargo +nightly fuzz run decode_still      # any container, first image (read_image)
+#   cargo +nightly fuzz run decode_lossy      # VP8 bitstream: RGB + raw YUV + Vp8Decoder
+#   cargo +nightly fuzz run decode_lossless   # VP8L bitstream (transforms, Huffman, LZ77)
+#   cargo +nightly fuzz run decode_animated   # ANIM/ANMF: every frame, compositing, reset
+#   cargo +nightly fuzz run probe             # header, flags and metadata accessors only
+#   cargo +nightly fuzz run encode_roundtrip  # lossless encoder on hostile pixels, exact
+#   cargo +nightly fuzz run decode_still -- -max_total_time=600   # bounded run
+#
+# Seeds: corpus/<target>/ (small real files from the crate's own encoder and
+# hand-built containers; see seed.py).
+[package]
+name = "rusty_webp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rusty_webp = { path = ".." }
+
+[[bin]]
+name = "decode_still"
+path = "fuzz_targets/decode_still.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_lossy"
+path = "fuzz_targets/decode_lossy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_lossless"
+path = "fuzz_targets/decode_lossless.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_animated"
+path = "fuzz_targets/decode_animated.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "probe"
+path = "fuzz_targets/probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode_roundtrip"
+path = "fuzz_targets/encode_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+# Overflow checks on: an arithmetic overflow on hostile input is a finding too.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
+# Detach from the parent workspace.
+[workspace]
