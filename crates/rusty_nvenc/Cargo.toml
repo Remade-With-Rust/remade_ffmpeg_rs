@@ -9,7 +9,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>"]
-description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder. H.264, HEVC (Main, Main 10 from P010) and AV1 (8- and 10-bit, RTX 40 and later) at constant QP on Linux, byte-identical to FFmpeg's h264_nvenc, hevc_nvenc and av1_nvenc at matched settings; hand-written ABI (API 12.1) proven against the C header's layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
+description = "Pure-Rust front end to NVIDIA's NVENC hardware encoder. H.264, HEVC (Main, Main 10 from P010) and AV1 (8- and 10-bit, RTX 40 and later) on Linux and Windows x86-64, at constant QP or CBR/VBR with a VBV buffer (low-latency streaming: forced IDR, infinite GOP, reconfiguration), byte-identical to FFmpeg's h264_nvenc, hevc_nvenc and av1_nvenc at matched settings; hand-written ABI (API 12.1) proven against the C header's layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
 documentation = "https://docs.rs/rusty_nvenc"
 readme = "README.md"
 keywords = ["nvenc", "nvidia", "av1", "hevc", "h264"]
@@ -27,12 +27,12 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-# docs.rs builds on Linux x86-64, the one target where everything exists.
-targets = ["x86_64-unknown-linux-gnu"]
+# docs.rs builds on the two targets where everything exists.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 # No dependencies. The driver libraries are opened at run time with
-# hand-written dlopen/dlsym declarations (src/loader.rs); there is no build
-# script.
+# hand-written dlopen/dlsym (Linux) and LoadLibraryExW/GetProcAddress
+# (Windows) declarations (src/loader.rs); there is no build script.
 [dependencies]
 
 [features]

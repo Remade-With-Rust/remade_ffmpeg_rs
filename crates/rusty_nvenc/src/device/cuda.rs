@@ -1,6 +1,6 @@
 //! A CUDA context and device memory, through the CUDA driver library loaded
-//! at run time (`libcuda.so.1`). No CUDA toolkit and no header is needed to
-//! build.
+//! at run time (`libcuda.so.1` on Linux, `nvcuda.dll` from `System32` on
+//! Windows). No CUDA toolkit and no header is needed to build.
 //!
 //! This is the slice of the CUDA driver API that NVENC input needs:
 //! initialise, pick a device, create a context, make it current around a
@@ -41,19 +41,24 @@ type CuDevice = c_int;
 type CuContext = *mut c_void;
 
 /// The CUDA driver library's name on Linux.
+#[cfg(not(target_os = "windows"))]
 const LIBRARY: &CStr = c"libcuda.so.1";
+/// The CUDA driver library's name on Windows (installed by the display
+/// driver into `System32`, the only place the loader looks for it).
+#[cfg(target_os = "windows")]
+const LIBRARY: &CStr = c"nvcuda.dll";
 
 /// The CUDA driver entry points this module calls after creation.
 struct Api {
-    device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult,
-    ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult,
-    ctx_push: unsafe extern "C" fn(CuContext) -> CuResult,
-    ctx_pop: unsafe extern "C" fn(*mut CuContext) -> CuResult,
+    device_get_name: unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult,
+    ctx_destroy: unsafe extern "system" fn(CuContext) -> CuResult,
+    ctx_push: unsafe extern "system" fn(CuContext) -> CuResult,
+    ctx_pop: unsafe extern "system" fn(*mut CuContext) -> CuResult,
     mem_alloc_pitch:
-        unsafe extern "C" fn(*mut CUdeviceptr, *mut usize, usize, usize, c_uint) -> CuResult,
-    mem_free: unsafe extern "C" fn(CUdeviceptr) -> CuResult,
-    memcpy_2d: unsafe extern "C" fn(*const CUDA_MEMCPY2D) -> CuResult,
-    mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
+        unsafe extern "system" fn(*mut CUdeviceptr, *mut usize, usize, usize, c_uint) -> CuResult,
+    mem_free: unsafe extern "system" fn(CUdeviceptr) -> CuResult,
+    memcpy_2d: unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult,
+    mem_get_info: unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult,
 }
 
 /// A CUDA context on one GPU. Destroyed on drop.
@@ -103,8 +108,10 @@ macro_rules! cuda_fn {
         // `Driver::load` places in the encode driver. The symbol is therefore
         // the CUDA driver API function of that name, whose C signature
         // (`cuda.h`) is the function-pointer type given here. Data and
-        // function pointers have the same size and representation on this
-        // target (Linux x86-64), and `address` is non-null.
+        // function pointers have the same size and representation on these
+        // targets (Linux and Windows x86-64), and `address` is non-null. The
+        // pointer type is `extern "system"`: `CUDAAPI` is `__stdcall` on
+        // Windows, which on x86-64 is the one C convention, as on Linux.
         unsafe { core::mem::transmute::<*mut c_void, $ty>(address) }
     }};
 }
@@ -124,7 +131,8 @@ impl CudaContext {
     ///
     /// # Errors
     ///
-    /// - [`Error::NoCuda`]: `libcuda.so.1` could not be opened.
+    /// - [`Error::NoCuda`]: the CUDA driver library (`libcuda.so.1`,
+    ///   `nvcuda.dll`) could not be opened.
     /// - [`Error::MissingSymbol`]: it lacks a CUDA driver API function.
     /// - [`Error::Cuda`]: a CUDA call failed; `code` is the `CUresult`.
     pub fn create(ordinal: u32) -> Result<Self, Error> {
@@ -140,50 +148,50 @@ impl CudaContext {
             &lib,
             c"cuInit",
             "cuInit",
-            unsafe extern "C" fn(c_uint) -> CuResult
+            unsafe extern "system" fn(c_uint) -> CuResult
         );
         let device_get = cuda_fn!(
             &lib,
             c"cuDeviceGet",
             "cuDeviceGet",
-            unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult
+            unsafe extern "system" fn(*mut CuDevice, c_int) -> CuResult
         );
         let ctx_create = cuda_fn!(
             &lib,
             c"cuCtxCreate_v2",
             "cuCtxCreate_v2",
-            unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult
+            unsafe extern "system" fn(*mut CuContext, c_uint, CuDevice) -> CuResult
         );
         let api = Api {
             device_get_name: cuda_fn!(
                 &lib,
                 c"cuDeviceGetName",
                 "cuDeviceGetName",
-                unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult
+                unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult
             ),
             ctx_destroy: cuda_fn!(
                 &lib,
                 c"cuCtxDestroy_v2",
                 "cuCtxDestroy_v2",
-                unsafe extern "C" fn(CuContext) -> CuResult
+                unsafe extern "system" fn(CuContext) -> CuResult
             ),
             ctx_push: cuda_fn!(
                 &lib,
                 c"cuCtxPushCurrent_v2",
                 "cuCtxPushCurrent_v2",
-                unsafe extern "C" fn(CuContext) -> CuResult
+                unsafe extern "system" fn(CuContext) -> CuResult
             ),
             ctx_pop: cuda_fn!(
                 &lib,
                 c"cuCtxPopCurrent_v2",
                 "cuCtxPopCurrent_v2",
-                unsafe extern "C" fn(*mut CuContext) -> CuResult
+                unsafe extern "system" fn(*mut CuContext) -> CuResult
             ),
             mem_alloc_pitch: cuda_fn!(
                 &lib,
                 c"cuMemAllocPitch_v2",
                 "cuMemAllocPitch_v2",
-                unsafe extern "C" fn(
+                unsafe extern "system" fn(
                     *mut CUdeviceptr,
                     *mut usize,
                     usize,
@@ -195,19 +203,19 @@ impl CudaContext {
                 &lib,
                 c"cuMemFree_v2",
                 "cuMemFree_v2",
-                unsafe extern "C" fn(CUdeviceptr) -> CuResult
+                unsafe extern "system" fn(CUdeviceptr) -> CuResult
             ),
             memcpy_2d: cuda_fn!(
                 &lib,
                 c"cuMemcpy2D_v2",
                 "cuMemcpy2D_v2",
-                unsafe extern "C" fn(*const CUDA_MEMCPY2D) -> CuResult
+                unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult
             ),
             mem_get_info: cuda_fn!(
                 &lib,
                 c"cuMemGetInfo_v2",
                 "cuMemGetInfo_v2",
-                unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult
+                unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult
             ),
         };
 

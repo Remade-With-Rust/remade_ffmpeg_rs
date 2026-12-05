@@ -18,7 +18,10 @@ fn missing_driver_is_a_typed_error() {
     // SAFETY: no library of this name exists, so nothing is loaded or run.
     let result = unsafe { Driver::load_from(name) };
     let err = result.expect_err("a library that does not exist cannot load");
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )) {
         assert!(
             matches!(&err, Error::NoDriver { library, .. } if library == name),
             "expected NoDriver, got {err:?}"
@@ -34,7 +37,10 @@ fn missing_driver_is_a_typed_error() {
 
 /// Where NVENC cannot work, `Driver::load` says so instead of failing in
 /// some other way.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 #[test]
 fn load_is_unsupported_on_this_target() {
     let err = Driver::load().expect_err("no loader on this target");
@@ -44,7 +50,10 @@ fn load_is_unsupported_on_this_target() {
 /// The encoder type exists on every target. Where NVENC cannot work, a
 /// valid configuration is refused as unsupported and an invalid one as
 /// invalid: the configuration is checked first, as on a real machine.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 #[test]
 fn encoder_is_unsupported_on_this_target() {
     use rusty_nvenc::{Config, Encoder};
@@ -65,7 +74,10 @@ fn an_invalid_config_is_refused_without_a_gpu() {
     assert!(matches!(err, Error::InvalidConfig { .. }), "{err:?}");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 mod hardware {
     use rusty_nvenc::{probe_session, ApiVersion, CudaContext, Driver};
 
@@ -76,7 +88,7 @@ mod hardware {
         let max = driver.max_supported_version();
         println!("maximum supported NVENC API version: {max}");
         assert!(max >= ApiVersion::REQUIRED);
-        assert_eq!(driver.library_name(), Driver::LIBRARY_LINUX);
+        assert_eq!(driver.library_name(), Driver::default_library());
     }
 
     #[test]

@@ -9,9 +9,10 @@
 //!
 //! # Status
 //!
-//! Early: a Linux-only H.264, HEVC and AV1 encode path, validated at
-//! constant QP, each byte-identical to FFmpeg's NVENC encoders at matched
-//! settings. The API is unstable.
+//! Early: an H.264, HEVC and AV1 encode path on Linux and Windows x86-64, at
+//! constant QP or under bitrate rate control ([`RateControl::Cbr`],
+//! [`RateControl::Vbr`]), each byte-identical to FFmpeg's NVENC encoders at
+//! matched settings. The API is unstable.
 //!
 //! - [`abi`]: the NVENC API 12.1 structs, enums, GUIDs and version constants,
 //!   each checked at compile time against the real header's layout.
@@ -21,19 +22,23 @@
 //!   frames are uploaded to.
 //! - `Session`: an encode session, and what the GPU's encoder can do
 //!   ([`CodecCapabilities`]).
-//! - [`Encoder`]: H.264, HEVC and AV1 at constant QP, from 8-bit NV12
+//! - [`Encoder`]: H.264, HEVC and AV1, from 8-bit NV12
 //!   frames, or for HEVC Main 10 and 10-bit AV1 from 10-bit P010 frames
 //!   ([`P010Frame`]). AV1 needs an RTX 40 series GPU or later.
 //!
-//! Not here yet: bitrate rate control, 4:4:4 and lossless, and Windows (the
-//! loader is a stub there).
+//! For low-latency streaming: [`Tuning::UltraLowLatency`], an infinite GOP
+//! ([`Config::INFINITE_GOP`]) with an IDR on request ([`Frame::force_keyframe`]),
+//! [`Config::zero_reorder_delay`], and bitrate changes in place
+//! (`Encoder::reconfigure`).
+//!
+//! Not here yet: D3D11 texture input on Windows, 4:4:4 and lossless.
 //!
 //! # Platforms
 //!
 //! | Target | ABI layout proof | [`Driver::load`] |
 //! |---|---|---|
 //! | Linux x86-64 | yes | loads `libnvidia-encode.so.1`; [`Encoder`] encodes |
-//! | Windows x86-64 | yes | [`Error::Unsupported`] for now (planned) |
+//! | Windows x86-64 | yes | loads `nvEncodeAPI64.dll` from `System32`; [`Encoder`] encodes |
 //! | anything else, wasm included | constants only | [`Error::Unsupported`] |
 //!
 //! The crate builds everywhere. Where NVENC cannot work, loading reports
@@ -142,46 +147,76 @@ mod version;
 pub mod probe;
 #[cfg(all(
     not(feature = "stage-timing"),
-    target_os = "linux",
-    target_arch = "x86_64"
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
 ))]
 mod probe;
 
 #[allow(unsafe_code)]
 mod loader;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 #[allow(unsafe_code)]
 mod device;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 #[allow(unsafe_code)]
 mod encoder;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 mod encoder_stub;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 #[allow(unsafe_code)]
 mod session;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 mod timestamps;
 
 pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 #[cfg(feature = "fault-injection")]
 pub use config::Fault;
 pub use config::{
-    Av1Color, Av1Options, Config, EntropyCoding, Frame, H264Options, HevcOptions, P010Frame,
-    Packet, PacketRef, PictureType, PixelFormat, RateControl, Sample,
+    Av1Color, Av1Options, Bitrate, Config, EntropyCoding, Frame, H264Options, HevcOptions,
+    P010Frame, Packet, PacketRef, PictureType, PixelFormat, RateControl, Sample,
 };
 pub use error::{Error, Status};
 pub use loader::Driver;
 pub use version::ApiVersion;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub use device::cuda::CudaContext;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub use encoder::Encoder;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 pub use encoder_stub::Encoder;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub use session::{probe_session, Session};
 
 /// Compiles the README's Rust examples as doctests, so that the page shown

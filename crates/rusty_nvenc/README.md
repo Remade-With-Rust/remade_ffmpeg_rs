@@ -5,31 +5,32 @@ no `-sys` crate, no C toolchain in the build.
 
 ## What it is
 
-- **A Linux-only H.264, HEVC and AV1 encode path, validated at constant QP.** NV12 frames
-  in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out for
-  H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
+- **H.264, HEVC and AV1 encoding on Linux x86-64 and Windows x86-64**, at constant QP or
+  under bitrate rate control (CBR, VBR, with a VBV buffer size, changeable on the fly). NV12
+  frames in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out
+  for H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
   byte-identical to FFmpeg's `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` at matched settings.
-  Linux x86-64 only.
+- **Low-latency streaming**: ultra-low-latency tuning, presets P1 to P7, an infinite GOP with
+  an IDR on exactly the frame asked for, zero reorder delay, one packet back per `encode`
+  call, and bitrate changes without a new session (`Encoder::reconfigure`).
 - **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
-  **530.41.03 or newer on Linux**. Without them every entry point returns a typed error;
-  nothing falls back to software.
+  **530.41.03 or newer on Linux, 531.61 or newer on Windows**. Without them every entry point
+  returns a typed error; nothing falls back to software.
 - **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
   closed driver library. This crate replaces the C layer above the driver, not the driver.
 - **AV1 needs an RTX 40 series GPU or later.** On an older GPU the encoder refuses an AV1
   configuration with `Error::UnsupportedConfig`.
-- **The Windows loader is a stub.** The crate builds on Windows and the ABI is proven for it,
-  but loading the driver returns `Error::Unsupported`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: bitrate rate control (VBR, CBR), 4:4:4 input, lossless, reconfiguration,
-  AV1 hierarchical GOPs and film grain.
+- Not here yet: D3D11 texture input on Windows (frames come from host memory, uploaded
+  through CUDA), 4:4:4 input, lossless, AV1 hierarchical GOPs and film grain.
 
 ## What "pure Rust" means for a hardware encoder
 
 | | The usual way | Here |
 |---|---|---|
 | Interface definitions | `nvEncodeAPI.h`, `bindgen`, a `-sys` crate | `#[repr(C)]` types written in Rust (`src/abi/`) |
-| Loading the driver | C loader, link-time dependency | `libnvidia-encode.so.1` opened at run time |
-| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` opened at run time |
+| Loading the driver | C loader, link-time dependency | `libnvidia-encode.so.1` or `nvEncodeAPI64.dll` opened at run time |
+| GPU memory for frames | CUDA toolkit headers and libraries | `libcuda.so.1` or `nvcuda.dll` opened at run time |
 | Build requirements | C compiler, libclang | none: no build script, no dependencies |
 
 A machine without an NVIDIA GPU builds and runs it; loading reports a typed error.
@@ -142,9 +143,64 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   nothing: collect packets and send the frame again.
 - Dropping an encoder at any point is safe, including with frames still inside the driver.
 
+## Low latency and rate control
+
+A game-streaming host's configuration: HEVC at a target bitrate under CBR, a VBV buffer of
+one frame's worth of bits, preset P1, ultra-low-latency tuning, an infinite GOP, no
+B-frames, and keyframes only when the client asks for one:
+
+```rust,no_run
+use rusty_nvenc::{Bitrate, Config, Encoder, Frame, Preset, RateControl, Tuning};
+
+fn stream(frames: &[Vec<u8>], asks: &[bool]) -> Result<(), rusty_nvenc::Error> {
+    let mut config = Config::hevc(1920, 1080);
+    config.frame_rate = (60, 1);
+    config.preset = Preset::P1;
+    config.tuning = Tuning::UltraLowLatency; // output delay 0: a packet per call
+    let mut bitrate = Bitrate::new(20_000_000);
+    bitrate.vbv_buffer_size = bitrate.one_frame_vbv(config.frame_rate);
+    config.rate_control = RateControl::Cbr(bitrate);
+    config.gop_length = Some(Config::INFINITE_GOP);
+    config.b_frames = Some(0);
+    config.zero_reorder_delay = Some(true);
+    let mut encoder = Encoder::new(&config)?;
+    for (i, nv12) in frames.iter().enumerate() {
+        let mut frame = Frame::from_nv12(nv12, 1920, 1080, i as u64)?;
+        frame.force_keyframe = asks[i]; // an IDR, with VPS/SPS/PPS, on this frame
+        if let Some(packet) = encoder.encode(&frame)? {
+            let _ = packet.data; // send it
+        }
+        if i == 600 {
+            // Live adaptation: no new session, no keyframe.
+            let mut lower = Bitrate::new(12_000_000);
+            lower.vbv_buffer_size = lower.one_frame_vbv(config.frame_rate);
+            encoder.reconfigure(RateControl::Cbr(lower))?;
+        }
+    }
+    Ok(())
+}
+```
+
+- `RateControl::Cbr(Bitrate)` and `RateControl::Vbr(Bitrate)`; `Bitrate` holds the average,
+  the maximum, the VBV buffer size and its initial fullness, in bits. Fields left `None` keep
+  the driver's preset values (FFmpeg instead puts twice the bitrate in the VBV buffer when
+  `-bufsize` is not given).
+- A one-frame VBV is the driver's target, not a hard ceiling: keyframes overshoot it by
+  design (NVENC's `lowDelayKeyFrameScale`; 1.16 to 1.31 times measured), and P pictures can
+  run a few per cent over once the rate controller has reached the target (up to 1.08 times
+  measured at 640x360, 2 Mbit/s). FFmpeg's stream is the same bytes.
+- `Bitrate::initial_qp` sets the QPs the rate controller starts from. FFmpeg's VBR always
+  sets (21, 26, 34), which changes the stream under the low-latency tunings; set the same to
+  match its bytes.
+- `Frame::force_keyframe` makes that frame an IDR. `Config::INFINITE_GOP` with a low-latency
+  tuning means there are no others (lookahead presets under high-quality tuning add
+  keyframes at scene cuts).
+- `Encoder::reconfigure` takes a CBR or VBR setting and applies it from the next frame;
+  fields left `None` keep the values the encoder runs with.
+
 ## Capabilities
 
-Linux only (`Session` and `CudaContext` do not exist on other targets):
+Linux and Windows x86-64 (`Session` and `CudaContext` do not exist on other targets):
 
 ```rust,ignore
 use std::sync::Arc;
@@ -258,6 +314,28 @@ is what this crate sets too. Without it only the sequence headers differ, never 
 Tiles are not offered yet: with more than one tile FFmpeg's `-tile-columns`/`-tile-rows` and
 the same fields set here give different tile data (same headers), for a reason not found yet.
 
+### Windows (native)
+
+The same RTX 4060 Laptop and driver 616.64, on Windows 11 with no WSL, against the gyan.dev
+FFmpeg 9.1 build (its `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` are the reference, and its
+decoders are the second decoder). In every cell our decoder decoded every picture, FFmpeg's
+decode was byte-identical to ours, the PSNR floor held, and frame accounting, keyframes and
+timestamps passed.
+
+| Matrix | Byte-identical to FFmpeg |
+|---|---|
+| HEVC, constant QP: P1, P4, P6 and P7 with 0 to 3 B-frames, Main and Main 10, 322x242 to 1080p, QP 18 to 35, GOP 1 to 250, delays 0/2/5/late, 4 and 5 B-frames, padded stride, AUD, 130x34 and 132x36 | **46 of 46** |
+| HEVC, rate control: CBR (ULL and LL, P1/P3/P4/P7, one-frame VBV, infinite GOP, zero reorder delay, forced IDRs), VBR (LL, HQ), CBR with 3 B-frames, CBR at 132x36; NV12 and P010 | **24 of 24** |
+| H.264: P1, P4, P6 and P7 with 0, 2 and 3 B-frames, Main and High, CBR/ULL with forced IDRs, VBR/HQ | **14 of 14** |
+| AV1: P1, P4 and P7 with 0 and 2 B-frames, 8-bit and 10-bit, CBR/ULL with forced IDRs | **14 of 14** |
+
+Every forced IDR landed on the frame asked for, with no keyframes that were not asked for,
+and the stream cut at each one decoded on its own. The recipes are those above. VBR also
+needs FFmpeg's starting QPs (`Bitrate::initial_qp = Some((21, 26, 34))`). H.264 needs
+`-s12m_tc 0` on FFmpeg's side: the Windows builds turn on a time code by default, through a
+field newer than API 12.1. The hardware tests (45), the driver tests and the leak check pass
+natively as well.
+
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 
 | Each iteration | Resident memory | GPU memory in use | File descriptors |
@@ -269,9 +347,14 @@ The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
 As a control, forgetting each encoder instead of dropping it moves every one of those
 numbers: about 2.2 MB of process memory and 37.6 MiB of GPU memory per encoder.
 
-What this evidence does not cover: other GPUs and drivers, native Linux (only WSL 2 was
-run), frame sizes other than 352x288, 640x360 and 1280x720, and anything in the "not here
-yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
+On Windows (2,000 iterations, working set, handle count, private commit): GPU memory
+unchanged in every mode, handles 379 → 374, commit flat after the first few hundred
+iterations, and working set +280 KiB over the second half in both the encode and the
+reload-everything modes. The control (forgetting each encoder) adds about 53 MB of working
+set, 90 MiB of GPU memory and 8 handles per encoder.
+
+What this evidence does not cover: other GPUs and drivers, native Linux (only WSL 2 and
+native Windows were run), and anything in the "not here yet" list. Run `cargo test --release --features fault-injection -- --ignored --test-threads 1`
 on your own machine before relying on it.
 
 ## Speed
@@ -304,6 +387,36 @@ times FFmpeg's wall time: the thread then waits for each picture before it uploa
 frame, and the GPU waits in turn. Per frame at 1080p P1 the encoder's own time is the upload
 (about 0.4 ms), the submit (0.4 ms) and reading the output (0.4 ms), all of it inside driver
 calls.
+
+### Speed on Windows (native)
+
+New numbers, not a comparison with the WSL table above: WSL paid a host crossing on every
+driver call. Whole process pinned to one logical CPU (affinity mask 0x4), 10 rounds, with each round running ours, FFmpeg and FFmpeg again in rotating order; the FFmpeg pair is the null arm. FFmpeg 9.1 reads the raw 30-frame `testsrc2` clip with `-stream_loop` and `-f null`. Ours is `nvenc_bench`, under rusty_alloc, which reads the same file frame by frame and discards the packets. The bytes were checked equal to FFmpeg's in every cell (an FNV-1a hash of our stream against FFmpeg's file). Driver 616.64, RTX 4060 Laptop.
+
+| Cell (1920x1080, 1,800 frames) | Wall, ours / FFmpeg (ours faster in) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
+|---|---|---|---|---|
+| HEVC P1 Main, no B-frames, QP 27 | **0.58** (10 of 10) | 0.55 | 1.02 (0.92..1.49) | 731 / 468 |
+| HEVC P4 Main 10 (P010), 2 B-frames, default output delay 2 | 0.92 (6 of 10) | 0.55 | 1.05 (0.85..1.17) | 308 / 279 |
+| ... with `output_delay = Some(8)` | **0.63** (9 of 10) | 0.60 | 0.99 (0.86..1.34) | 445 / 275 |
+| HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0 (the latency default) | 1.59 (0 of 10) | 0.62 | 1.00 (0.92..1.06) | 322 / 516 |
+| ... with `output_delay = Some(2)` | **0.76** (10 of 10) | 0.63 | 1.02 (0.89..1.11) | 659 / 527 |
+| H.264 P1 Main, no B-frames | **0.75** (10 of 10) | 0.59 | 1.00 (0.94..1.13) | 747 / 549 |
+| H.264 P4 High, 2 B-frames, default output delay 2 | 1.20 (2 of 10) | 0.57 | 1.02 (0.66..1.11) | 371 / 481 |
+| ... with `output_delay = Some(8)` | 1.03 (2 of 10) | 1.09 | 1.01 (0.93..1.10) | 455 / 461 |
+| AV1 P1 8-bit, no B-frames, QP 100 | **0.59** (10 of 10) | 0.56 | 1.02 (0.91..1.09) | 786 / 461 |
+| AV1 P4 10-bit (P010), 2 B-frames, default output delay 2 | 1.28 (1 of 10) | 0.55 | 1.05 (0.94..1.23) | 221 / 293 |
+| ... with `output_delay = Some(8)` | **0.72** (10 of 10) | 0.67 | 1.01 (0.96..1.06) | 417 / 295 |
+
+Without B-frames this crate is faster than FFmpeg in all three codecs. With B-frames the
+Windows driver needs more pictures in flight than the default output delay of 2 keeps.
+The defaults were tuned under WSL, where 2 was enough. FFmpeg keeps about 11 in flight.
+With `output_delay = Some(8)`, HEVC and AV1 come out ahead and H.264 at parity. The stream
+does not change.
+
+The ULL row with delay 0 is the latency configuration: each packet comes back before the
+next frame is sent (see `nvenc_lowlat`; P1 at 1080p is 1.5 ms per frame at p50). FFmpeg
+pipelines several frames whatever the tuning. Set a delay if throughput matters more than
+per-frame latency.
 
 ## Errors
 
@@ -339,13 +452,17 @@ dropped on a third; several encoders on several threads can share one `Driver` a
 
 | Target | ABI layout proof | What runs |
 |---|---|---|
-| Linux x86-64 | yes | everything above |
-| Windows x86-64 | yes | nothing yet: `Error::Unsupported` |
+| Linux x86-64 | yes | everything above; the driver from the loader's search path |
+| Windows x86-64 | yes | everything above; `nvEncodeAPI64.dll` and `nvcuda.dll` from `System32` only |
 | anything else, wasm32 included | constants only | `Error::Unsupported` |
 
 The crate builds everywhere. `Encoder`, `Config`, `Frame`, `Packet` and the capability types
 exist on every target, so code that uses them compiles everywhere; `Session` and
-`CudaContext` exist only on Linux x86-64.
+`CudaContext` exist only on Linux and Windows x86-64.
+
+On Windows a bare library name is looked for in `System32` only
+(`LOAD_LIBRARY_SEARCH_SYSTEM32`): a DLL of the same name planted next to the program or in the
+working directory is never loaded. `Driver::load_from` with a path loads that file.
 
 ## How the ABI is kept correct
 
@@ -376,7 +493,7 @@ each block with a `// SAFETY:` comment:
 
 | Module | Why |
 |---|---|
-| `loader` | `dlopen`/`dlsym`, the two calls the driver exports, `Send`/`Sync` for `Driver` |
+| `loader` | `dlopen`/`dlsym` (Linux) or `LoadLibraryExW`/`GetProcAddress` (Windows), the two calls the driver exports, `Send`/`Sync` for `Driver` |
 | `device::cuda` | calls into the CUDA driver library, `Send`/`Sync` for `CudaContext` |
 | `session` | calls through the driver's function table, reading a locked bitstream, `Send` for `Session` |
 | `encoder` | the encoder's borrow of its own session, and `Send` for `Encoder` |
@@ -396,7 +513,7 @@ The library never sets a global allocator.
 ```sh
 cargo test                       # no GPU needed
 
-# With an NVIDIA GPU, on Linux:
+# With an NVIDIA GPU, on Linux or Windows:
 cargo test --release --features fault-injection -- --ignored --test-threads 1
 cargo run --release --example nvenc_probe -- --all
 cargo run --release --example nvenc_leak -- 1000

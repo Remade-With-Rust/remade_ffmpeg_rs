@@ -2,7 +2,9 @@
 //! table.
 //!
 //! All `unsafe` in this module is here for one of three reasons: calling the
-//! dynamic loader (`dlopen`, `dlsym`, `dlclose`, `dlerror`), turning a symbol
+//! dynamic loader (`dlopen`, `dlsym`, `dlclose`, `dlerror` on Linux;
+//! `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary`, `GetLastError` on
+//! Windows), turning a symbol
 //! address into a typed function pointer, or calling one of the two functions
 //! the driver exports. Public functions uphold the invariants themselves, so
 //! callers never write `unsafe`; the one exception is [`Driver::load_from`],
@@ -51,7 +53,10 @@ mod sys {
 /// An open shared library. Closed on drop. Only ever built on a target with
 /// a loader.
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )),
     allow(dead_code)
 )]
 pub(crate) struct Library {
@@ -112,14 +117,111 @@ fn last_dl_error() -> String {
         .into_owned()
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod sys {
+    //! The four library-loading functions of `kernel32.dll`, declared by hand
+    //! (no `windows-sys` crate). `std` already links `kernel32` on Windows.
+
+    use core::ffi::{c_char, c_void};
+
+    /// Search only `%windir%\System32`, where the NVIDIA driver installs
+    /// `nvEncodeAPI64.dll` and `nvcuda.dll`. Not the program's directory,
+    /// not the current directory, not `PATH`: a DLL of the same name planted
+    /// in any of those is never loaded.
+    pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    /// For an absolute path: resolve the DLL's own dependencies from its
+    /// directory, as `dlopen` of a path does.
+    pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        pub fn FreeLibrary(module: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 impl Library {
-    /// There is no loader for this target yet.
+    /// Opens `name`. A bare name (no `\` or `/`) is searched for in
+    /// `System32` only; a path is opened as given (made absolute first).
+    pub(crate) fn open(name: &CStr) -> Result<Self, OpenError> {
+        let text = name
+            .to_str()
+            .map_err(|_| OpenError::Failed(String::from("the library name is not UTF-8")))?;
+        let is_path = text.contains(['\\', '/']);
+        let (target, flags) = if is_path {
+            let absolute = std::path::absolute(text)
+                .map_err(|e| OpenError::Failed(format!("cannot resolve the path: {e}")))?;
+            (
+                absolute.into_os_string(),
+                sys::LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        } else {
+            (
+                std::ffi::OsString::from(text),
+                sys::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        let wide: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            target.encode_wide().chain(core::iter::once(0)).collect()
+        };
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives for the
+        // whole call; the reserved `hFile` argument is null as required; the
+        // flags are documented values. Loading runs the DLL's initialisers;
+        // the callers of `open` are responsible for which library that is
+        // (see `Driver::load_from`).
+        let handle = unsafe { sys::LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), flags) };
+        match NonNull::new(handle) {
+            Some(handle) => Ok(Self { handle }),
+            None => Err(OpenError::Failed(last_os_error())),
+        }
+    }
+
+    /// The address of an exported symbol, or `None` if the library has none
+    /// by that name.
+    pub(crate) fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
+        // SAFETY: `self.handle` came from a successful `LoadLibraryExW` and is
+        // not freed before `self` drops; `name` is a valid NUL-terminated
+        // ANSI string (export names are ASCII).
+        NonNull::new(unsafe { sys::GetProcAddress(self.handle.as_ptr(), name.as_ptr()) })
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` came from a successful `LoadLibraryExW` and
+        // this is the only place it is freed. Everything that holds a
+        // pointer into the library (`Driver`, `CudaContext`) owns the
+        // `Library` and so cannot outlive this call.
+        unsafe {
+            sys::FreeLibrary(self.handle.as_ptr());
+        }
+    }
+}
+
+/// The system's message for the loader failure that just happened, with its
+/// error code.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn last_os_error() -> String {
+    // SAFETY: `GetLastError` takes no arguments and reads this thread's
+    // last-error value, which `LoadLibraryExW` has just set.
+    let code = unsafe { sys::GetLastError() };
+    // `std` turns the code into the system's text (`FormatMessageW`).
+    // Codes are DWORDs; `std` takes them as `i32` bit for bit.
+    std::io::Error::from_raw_os_error(code as i32).to_string()
+}
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
+impl Library {
+    /// There is no loader for this target.
     pub(crate) fn open(_name: &CStr) -> Result<Self, OpenError> {
-        #[cfg(target_os = "windows")]
-        const REASON: &str =
-            "the Windows driver loader is not built yet (Linux x86-64 only so far)";
-        #[cfg(not(target_os = "windows"))]
         const REASON: &str = "NVENC needs an NVIDIA driver on Linux x86-64 or Windows x86-64";
         Err(OpenError::Unsupported(REASON))
     }
@@ -200,8 +302,10 @@ impl Driver {
     /// Loads an NVENC driver library by name or path.
     ///
     /// A name without a slash is searched for as the dynamic loader always
-    /// does; a path is opened as given. A library that cannot be opened is
-    /// reported as [`Error::NoDriver`], as in [`Driver::load`].
+    /// does on Linux, and only in `System32` on Windows (so a DLL of the same
+    /// name in the program's or the current directory is never picked up); a
+    /// path is opened as given. A library that cannot be opened is reported
+    /// as [`Error::NoDriver`], as in [`Driver::load`].
     ///
     /// # Safety
     ///
@@ -308,7 +412,10 @@ impl Driver {
     /// The driver's function table. Every entry `check_function_table` names
     /// is non-null.
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn functions(&self) -> &NV_ENCODE_API_FUNCTION_LIST {
@@ -453,7 +560,10 @@ mod tests {
         let name = "librusty-nvenc-no-such-driver.so.1";
         // SAFETY: no library of this name exists, so nothing is loaded or run.
         let err = unsafe { Driver::load_from(name) }.expect_err("the library does not exist");
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if cfg!(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )) {
             match err {
                 Error::NoDriver { library, detail } => {
                     assert_eq!(library, name);
@@ -490,5 +600,62 @@ mod tests {
                 symbol: "NvEncodeAPIGetMaxSupportedVersion"
             }
         );
+    }
+
+    /// The Windows twin: `kernel32.dll` is in every process already and
+    /// exports neither NVENC entry point.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn a_library_that_is_not_nvenc_is_refused() {
+        // SAFETY: kernel32 is already loaded into every Windows process, so
+        // loading it again runs nothing; it lacks the NVENC exports, so
+        // `load_from` stops at the symbol lookup and calls nothing in it.
+        let err = unsafe { Driver::load_from("kernel32.dll") }.expect_err("kernel32 is not NVENC");
+        assert_eq!(
+            err,
+            Error::MissingSymbol {
+                library: String::from("kernel32.dll"),
+                symbol: "NvEncodeAPIGetMaxSupportedVersion"
+            }
+        );
+    }
+
+    /// A bare name is looked for in `System32` only: a DLL that exists in the
+    /// current directory under that name is not picked up.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn a_bare_name_is_not_searched_for_in_the_current_directory() {
+        let dir = std::env::current_dir().expect("current directory");
+        let name = "rusty-nvenc-planted-test.dll";
+        let planted = dir.join(name);
+        // Any file will do: if the search reached the current directory the
+        // load would fail with "not a valid Win32 application" (193), not
+        // with "not found" (126).
+        std::fs::write(&planted, b"MZ not really a DLL").expect("write the planted file");
+        // The name is looked for in System32 only, where nothing has it, so
+        // nothing is loaded or run.
+        let result = Library::open(&CString::new(name).expect("no NUL"));
+        let _ = std::fs::remove_file(&planted);
+        match result {
+            Err(OpenError::Failed(detail)) => {
+                assert!(detail.contains("126"), "expected 'not found': {detail}");
+            }
+            Err(OpenError::Unsupported(r)) => panic!("unsupported: {r}"),
+            Ok(_) => panic!("a file in the current directory was loaded"),
+        }
+        // And a path to it is opened as given (and refused as not a DLL).
+        let path = planted.to_string_lossy().into_owned();
+        std::fs::write(&planted, b"MZ not really a DLL").expect("write the planted file");
+        // The file is not a valid image, so the loader refuses it before any
+        // code in it could run.
+        let result = Library::open(&CString::new(path).expect("no NUL"));
+        let _ = std::fs::remove_file(&planted);
+        match result {
+            Err(OpenError::Failed(detail)) => {
+                assert!(!detail.contains("126"), "the path was not used: {detail}");
+            }
+            Err(OpenError::Unsupported(r)) => panic!("unsupported: {r}"),
+            Ok(_) => panic!("a file that is not a DLL was loaded"),
+        }
     }
 }

@@ -70,8 +70,6 @@ impl Sample for u16 {
 }
 
 /// How the encoder spends bits.
-///
-/// Only constant QP so far; the bitrate modes are brick B8 of the plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum RateControl {
@@ -85,6 +83,17 @@ pub enum RateControl {
         /// QP of B pictures.
         inter_b: u8,
     },
+    /// Constant bitrate (`NV_ENC_PARAMS_RC_CBR`, FFmpeg's `-rc cbr`): the
+    /// driver holds [`Bitrate::average`] and keeps every picture inside the
+    /// VBV buffer. With a buffer of one frame's worth of bits
+    /// ([`Bitrate::one_frame_vbv`]) frame sizes stay even, which is what a
+    /// low-latency streaming host wants.
+    Cbr(Bitrate),
+    /// Variable bitrate (`NV_ENC_PARAMS_RC_VBR`, FFmpeg's `-rc vbr`): the
+    /// average is a target, [`Bitrate::max`] a ceiling, and the VBV buffer
+    /// bounds the bursts. With a low-latency tuning this is NVENC's
+    /// low-latency VBR.
+    Vbr(Bitrate),
 }
 
 impl RateControl {
@@ -97,6 +106,185 @@ impl RateControl {
             inter_p: qp,
             inter_b: qp,
         }
+    }
+
+    /// Constant bitrate at `bits_per_second`, the VBV buffer left to the
+    /// driver. Set [`Bitrate::vbv_buffer_size`] for a buffer of your own.
+    #[must_use]
+    pub const fn cbr(bits_per_second: u32) -> Self {
+        Self::Cbr(Bitrate::new(bits_per_second))
+    }
+
+    /// Variable bitrate with an average of `average` and a ceiling of `max`
+    /// bits per second.
+    #[must_use]
+    pub const fn vbr(average: u32, max: u32) -> Self {
+        let mut b = Bitrate::new(average);
+        b.max = Some(max);
+        Self::Vbr(b)
+    }
+
+    /// The bitrate settings of a bitrate mode; `None` for constant QP.
+    #[must_use]
+    pub const fn bitrate(&self) -> Option<&Bitrate> {
+        match self {
+            Self::Cbr(b) | Self::Vbr(b) => Some(b),
+            Self::ConstQp { .. } => None,
+        }
+    }
+}
+
+/// The numbers of a bitrate mode ([`RateControl::Cbr`], [`RateControl::Vbr`]).
+/// Every value is in bits (per second for the rates). `None` leaves the
+/// preset's (driver's) choice in place.
+///
+/// Build one with [`Bitrate::new`] and set the fields; new settings are added
+/// without a breaking release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct Bitrate {
+    /// The target bitrate (`averageBitRate`, FFmpeg's `-b:v`).
+    pub average: u32,
+    /// The peak bitrate (`maxBitRate`, FFmpeg's `-maxrate`). For VBR, the
+    /// ceiling; at least `average`.
+    pub max: Option<u32>,
+    /// The VBV (HRD) buffer size in bits (`vbvBufferSize`, FFmpeg's
+    /// `-bufsize`). The driver keeps every picture within it. FFmpeg puts
+    /// twice the average here when `-bufsize` is not given; this crate leaves
+    /// the driver's default.
+    pub vbv_buffer_size: Option<u32>,
+    /// How full the VBV buffer is at the start, in bits (`vbvInitialDelay`),
+    /// at most the buffer size.
+    pub vbv_initial_delay: Option<u32>,
+    /// The QPs the rate controller starts from, as (intra, P, B)
+    /// (`enableInitialRCQP`, `initialRCQP`; FFmpeg's `-init_qpI`,
+    /// `-init_qpP`, `-init_qpB`). FFmpeg's VBR always sets them, by default
+    /// to (21, 26, 34); under the low-latency tunings they change the
+    /// stream, so matching FFmpeg's VBR bytes needs them.
+    pub initial_qp: Option<(u8, u8, u8)>,
+}
+
+impl Bitrate {
+    /// `average` bits per second, everything else the driver's default.
+    #[must_use]
+    pub const fn new(average: u32) -> Self {
+        Self {
+            average,
+            max: None,
+            vbv_buffer_size: None,
+            vbv_initial_delay: None,
+            initial_qp: None,
+        }
+    }
+
+    /// The size of one frame's worth of bits at this average and a frame
+    /// rate of `num / den` frames per second, rounded down and at least 1:
+    /// the "one-frame VBV" low-latency streaming uses. `None` if `num` is 0.
+    #[must_use]
+    pub const fn one_frame_vbv(&self, frame_rate: (u32, u32)) -> Option<u32> {
+        let (num, den) = frame_rate;
+        if num == 0 {
+            return None;
+        }
+        let bits = self.average as u64 * den as u64 / num as u64;
+        Some(if bits == 0 {
+            1
+        } else if bits > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            bits as u32
+        })
+    }
+
+    /// The checks [`Config::validate`] makes on a bitrate mode.
+    fn validate(&self) -> Result<(), Error> {
+        let invalid = |reason| Err(Error::InvalidConfig { reason });
+        if self.average == 0 {
+            return invalid("a bitrate mode needs a non-zero average bitrate");
+        }
+        if self.max.is_some_and(|m| m < self.average) {
+            return invalid("the maximum bitrate must be at least the average");
+        }
+        if self.vbv_buffer_size == Some(0) {
+            return invalid("the VBV buffer size must be non-zero (or None for the default)");
+        }
+        if let (Some(delay), Some(size)) = (self.vbv_initial_delay, self.vbv_buffer_size) {
+            if delay > size {
+                return invalid("the VBV initial delay must not exceed the buffer size");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RateControl {
+    /// The checks on a bitrate mode that need no codec: a non-zero average,
+    /// a maximum not below it, a non-zero VBV buffer that holds its initial
+    /// delay. A constant QP is checked against the codec by
+    /// [`Config::validate`].
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Cbr(b) | Self::Vbr(b) => b.validate(),
+            Self::ConstQp { .. } => Ok(()),
+        }
+    }
+
+    /// Writes the mode and its numbers into the preset's rate-control
+    /// parameters. Fields a [`Bitrate`] leaves `None` keep the preset's
+    /// values.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn apply(&self, rc: &mut abi::NV_ENC_RC_PARAMS) {
+        let bitrate = match *self {
+            Self::ConstQp {
+                intra,
+                inter_p,
+                inter_b,
+            } => {
+                rc.rateControlMode = abi::NV_ENC_PARAMS_RC_CONSTQP;
+                rc.constQP = NV_ENC_QP {
+                    qpInterP: u32::from(inter_p),
+                    qpInterB: u32::from(inter_b),
+                    qpIntra: u32::from(intra),
+                };
+                return;
+            }
+            Self::Cbr(b) => {
+                rc.rateControlMode = abi::NV_ENC_PARAMS_RC_CBR;
+                b
+            }
+            Self::Vbr(b) => {
+                rc.rateControlMode = abi::NV_ENC_PARAMS_RC_VBR;
+                b
+            }
+        };
+        rc.averageBitRate = bitrate.average;
+        if let Some(max) = bitrate.max {
+            rc.maxBitRate = max;
+        }
+        if let Some(size) = bitrate.vbv_buffer_size {
+            rc.vbvBufferSize = size;
+        }
+        if let Some(delay) = bitrate.vbv_initial_delay {
+            rc.vbvInitialDelay = delay;
+        }
+        if let Some((intra, inter_p, inter_b)) = bitrate.initial_qp {
+            rc.bitfields = abi::NV_ENC_RC_PARAMS::enableInitialRCQP.insert(rc.bitfields, 1);
+            rc.initialRCQP = NV_ENC_QP {
+                qpInterP: u32::from(inter_p),
+                qpInterB: u32::from(inter_b),
+                qpIntra: u32::from(intra),
+            };
+        }
+        // FFmpeg writes its `-multipass` (default: disabled) into every
+        // bitrate-mode configuration; a one-pass encode is also what low
+        // latency wants. (At constant QP the field has no effect.)
+        rc.multiPass = abi::NV_ENC_MULTI_PASS_DISABLED;
     }
 }
 
@@ -122,6 +310,9 @@ pub struct H264Options {
     pub transform_8x8: Option<bool>,
     /// Whether each picture carries a picture timing SEI message.
     pub picture_timing_sei: Option<bool>,
+    /// Whether each IDR carries a buffering period SEI message (HRD). FFmpeg
+    /// turns it on under constant bitrate.
+    pub buffering_period_sei: Option<bool>,
     /// Whether the SPS carries the bitstream restriction part of the VUI
     /// (motion vector range, reorder depth, DPB size).
     pub bitstream_restriction: Option<bool>,
@@ -138,6 +329,9 @@ pub struct H264Options {
 pub struct HevcOptions {
     /// Whether each picture carries a picture timing SEI message.
     pub picture_timing_sei: Option<bool>,
+    /// Whether each IDR carries a buffering period SEI message (HRD). FFmpeg
+    /// turns it on under constant bitrate.
+    pub buffering_period_sei: Option<bool>,
     /// The number of slices per picture.
     pub slices: Option<u32>,
     /// Whether each access unit starts with an access unit delimiter.
@@ -262,10 +456,18 @@ pub struct Config {
     /// are quantizer indices, 0 to 255.
     pub rate_control: RateControl,
     /// Distance between keyframes in frames; `None` keeps the preset's. A
-    /// distance of 1 makes every picture a keyframe.
+    /// distance of 1 makes every picture a keyframe;
+    /// [`Config::INFINITE_GOP`] makes only the first one a keyframe, and the
+    /// rest come only when asked for ([`Frame::force_keyframe`]). The
+    /// low-latency tunings default to an infinite GOP.
     pub gop_length: Option<u32>,
     /// Consecutive B-frames; `None` keeps the preset's.
     pub b_frames: Option<u32>,
+    /// Zero reorder delay (`zeroReorderDelay`, FFmpeg's `-zerolatency 1`):
+    /// the driver hands a picture out as soon as it is coded, never holding
+    /// it back for reordering. Meant for streams without B-frames; `None`
+    /// keeps the preset's.
+    pub zero_reorder_delay: Option<bool>,
     /// H.264 settings. Must be left at their defaults for another codec.
     pub h264: H264Options,
     /// HEVC settings. Must be left at their defaults for another codec.
@@ -300,6 +502,11 @@ impl Config {
     /// The largest [`Config::output_delay`].
     pub const MAX_OUTPUT_DELAY: u32 = 32;
 
+    /// A [`Config::gop_length`] that never repeats: one keyframe at the
+    /// start, the rest on request (`NVENC_INFINITE_GOPLENGTH`, FFmpeg's
+    /// `-g -1` under a low-latency tuning).
+    pub const INFINITE_GOP: u32 = abi::NVENC_INFINITE_GOPLENGTH;
+
     /// The output delay the encoder runs with: the configured one, or the
     /// tuning's default.
     #[must_use]
@@ -327,6 +534,7 @@ impl Config {
             rate_control: RateControl::const_qp(23),
             gop_length: None,
             b_frames: None,
+            zero_reorder_delay: None,
             h264: H264Options::default(),
             hevc: HevcOptions::default(),
             av1: Av1Options::default(),
@@ -430,13 +638,17 @@ impl Config {
         if self.frame_rate.0 == 0 || self.frame_rate.1 == 0 {
             return invalid("the frame rate needs a non-zero numerator and denominator");
         }
-        let RateControl::ConstQp {
-            intra,
-            inter_p,
-            inter_b,
-        } = self.rate_control;
-        if intra.max(inter_p).max(inter_b) > self.max_qp() {
-            return invalid("a QP is at most 51 for H.264 and HEVC");
+        match self.rate_control {
+            RateControl::ConstQp {
+                intra,
+                inter_p,
+                inter_b,
+            } => {
+                if intra.max(inter_p).max(inter_b) > self.max_qp() {
+                    return invalid("a QP is at most 51 for H.264 and HEVC");
+                }
+            }
+            RateControl::Cbr(_) | RateControl::Vbr(_) => self.rate_control.validate()?,
         }
         if self.h264.slices == Some(0) || self.hevc.slices == Some(0) {
             return invalid("a picture has at least one slice");
@@ -511,7 +723,10 @@ impl Config {
     /// The codec-specific part is handed in separately because it lives in a
     /// union: the caller reads it out of `config` and stores it back.
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn apply(&self, config: &mut NV_ENC_CONFIG, h264: &mut NV_ENC_CONFIG_H264) {
@@ -542,6 +757,10 @@ impl Config {
             h264.bitfields =
                 NV_ENC_CONFIG_H264::outputPictureTimingSEI.insert(h264.bitfields, u32::from(on));
         }
+        if let Some(on) = self.h264.buffering_period_sei {
+            h264.bitfields =
+                NV_ENC_CONFIG_H264::outputBufferingPeriodSEI.insert(h264.bitfields, u32::from(on));
+        }
         if let Some(on) = self.h264.bitstream_restriction {
             h264.h264VUIParameters.bitstreamRestrictionFlag = u32::from(on);
         }
@@ -556,7 +775,10 @@ impl Config {
     /// the HEVC member of the union is handed in separately, as for
     /// [`Config::apply`].
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn apply_hevc(&self, config: &mut NV_ENC_CONFIG, hevc: &mut NV_ENC_CONFIG_HEVC) {
@@ -580,6 +802,9 @@ impl Config {
         if let Some(on) = self.hevc.picture_timing_sei {
             bits = NV_ENC_CONFIG_HEVC::outputPictureTimingSEI.insert(bits, u32::from(on));
         }
+        if let Some(on) = self.hevc.buffering_period_sei {
+            bits = NV_ENC_CONFIG_HEVC::outputBufferingPeriodSEI.insert(bits, u32::from(on));
+        }
         if let Some(on) = self.hevc.access_unit_delimiters {
             bits = NV_ENC_CONFIG_HEVC::outputAUD.insert(bits, u32::from(on));
         }
@@ -595,7 +820,10 @@ impl Config {
     /// the AV1 member of the union is handed in separately, as for
     /// [`Config::apply`].
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn apply_av1(&self, config: &mut NV_ENC_CONFIG, av1: &mut NV_ENC_CONFIG_AV1) {
@@ -638,7 +866,10 @@ impl Config {
     /// The codec-independent part of [`Config::apply`],
     /// [`Config::apply_hevc`] and [`Config::apply_av1`].
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     fn apply_common(&self, config: &mut NV_ENC_CONFIG) {
@@ -661,17 +892,11 @@ impl Config {
             // between. (FFmpeg does the same for `-g 1`.)
             config.frameIntervalP = 0;
         }
-        let RateControl::ConstQp {
-            intra,
-            inter_p,
-            inter_b,
-        } = self.rate_control;
-        config.rcParams.rateControlMode = abi::NV_ENC_PARAMS_RC_CONSTQP;
-        config.rcParams.constQP = NV_ENC_QP {
-            qpInterP: u32::from(inter_p),
-            qpInterB: u32::from(inter_b),
-            qpIntra: u32::from(intra),
-        };
+        if let Some(on) = self.zero_reorder_delay {
+            config.rcParams.bitfields = abi::NV_ENC_RC_PARAMS::zeroReorderDelay
+                .insert(config.rcParams.bitfields, u32::from(on));
+        }
+        self.rate_control.apply(&mut config.rcParams);
     }
 }
 
@@ -777,7 +1002,10 @@ pub enum PictureType {
 
 impl PictureType {
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn from_abi(t: NV_ENC_PIC_TYPE) -> Self {
@@ -1303,6 +1531,110 @@ mod tests {
         c.b_frames = Some(0);
         c.apply(&mut cfg, &mut h264);
         assert_eq!((cfg.gopLength, cfg.frameIntervalP), (2, 1));
+    }
+
+    /// The bitrate modes: what is checked, and what is written over the
+    /// preset (only the fields that are set, plus one pass).
+    #[test]
+    fn bitrate_modes_validate_and_apply() {
+        let reason = |c: &Config| match c.validate() {
+            Err(Error::InvalidConfig { reason }) => reason,
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        };
+        let mut c = Config::hevc(1920, 1080);
+        c.rate_control = RateControl::cbr(20_000_000);
+        assert_eq!(c.validate(), Ok(()));
+        c.rate_control = RateControl::cbr(0);
+        assert!(reason(&c).contains("non-zero average"));
+        c.rate_control = RateControl::vbr(5_000_000, 4_000_000);
+        assert!(reason(&c).contains("at least the average"));
+        c.rate_control = RateControl::vbr(5_000_000, 5_000_000);
+        assert_eq!(c.validate(), Ok(()));
+        let mut b = Bitrate::new(8_000_000);
+        b.vbv_buffer_size = Some(0);
+        c.rate_control = RateControl::Cbr(b);
+        assert!(reason(&c).contains("VBV buffer size"));
+        b.vbv_buffer_size = Some(100_000);
+        b.vbv_initial_delay = Some(100_001);
+        c.rate_control = RateControl::Cbr(b);
+        assert!(reason(&c).contains("initial delay"));
+        b.vbv_initial_delay = Some(100_000);
+        c.rate_control = RateControl::Cbr(b);
+        assert_eq!(c.validate(), Ok(()));
+
+        // One frame's worth of bits, in the unit the driver counts.
+        let b = Bitrate::new(20_000_000);
+        assert_eq!(b.one_frame_vbv((60, 1)), Some(333_333));
+        assert_eq!(b.one_frame_vbv((60_000, 1001)), Some(333_666));
+        assert_eq!(b.one_frame_vbv((0, 1)), None);
+        assert_eq!(Bitrate::new(1).one_frame_vbv((60, 1)), Some(1), "never 0");
+
+        let mut preset = NV_ENC_CONFIG::ZERO;
+        preset.rcParams.rateControlMode = abi::NV_ENC_PARAMS_RC_VBR;
+        preset.rcParams.maxBitRate = 7;
+        preset.rcParams.vbvBufferSize = 8;
+        preset.rcParams.vbvInitialDelay = 9;
+        preset.rcParams.multiPass = abi::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        let mut hevc = NV_ENC_CONFIG_HEVC::ZERO;
+        let mut cfg = preset;
+        let mut c = Config::hevc(1920, 1080);
+        c.rate_control = RateControl::cbr(6_000_000);
+        c.apply_hevc(&mut cfg, &mut hevc);
+        let rc = cfg.rcParams;
+        assert_eq!(rc.rateControlMode, abi::NV_ENC_PARAMS_RC_CBR);
+        assert_eq!(
+            (
+                rc.averageBitRate,
+                rc.maxBitRate,
+                rc.vbvBufferSize,
+                rc.vbvInitialDelay
+            ),
+            (6_000_000, 7, 8, 9),
+            "unset fields keep the preset's"
+        );
+        assert_eq!(rc.multiPass, abi::NV_ENC_MULTI_PASS_DISABLED);
+        assert_eq!(
+            abi::NV_ENC_RC_PARAMS::zeroReorderDelay.extract(rc.bitfields),
+            0
+        );
+
+        let mut cfg = preset;
+        let mut b = Bitrate::new(6_000_000);
+        b.max = Some(9_000_000);
+        b.vbv_buffer_size = Some(100_000);
+        b.vbv_initial_delay = Some(50_000);
+        b.initial_qp = Some((21, 26, 34));
+        c.rate_control = RateControl::Vbr(b);
+        c.zero_reorder_delay = Some(true);
+        c.gop_length = Some(Config::INFINITE_GOP);
+        c.hevc.buffering_period_sei = Some(true);
+        c.apply_hevc(&mut cfg, &mut hevc);
+        let rc = cfg.rcParams;
+        assert_eq!(rc.rateControlMode, abi::NV_ENC_PARAMS_RC_VBR);
+        assert_eq!(
+            (
+                rc.averageBitRate,
+                rc.maxBitRate,
+                rc.vbvBufferSize,
+                rc.vbvInitialDelay
+            ),
+            (6_000_000, 9_000_000, 100_000, 50_000)
+        );
+        assert_eq!(
+            abi::NV_ENC_RC_PARAMS::zeroReorderDelay.extract(rc.bitfields),
+            1
+        );
+        assert_eq!(
+            abi::NV_ENC_RC_PARAMS::enableInitialRCQP.extract(rc.bitfields),
+            1
+        );
+        let q = rc.initialRCQP;
+        assert_eq!((q.qpIntra, q.qpInterP, q.qpInterB), (21, 26, 34));
+        assert_eq!((cfg.gopLength, hevc.idrPeriod), (u32::MAX, u32::MAX));
+        assert_eq!(
+            NV_ENC_CONFIG_HEVC::outputBufferingPeriodSEI.extract(hevc.bitfields),
+            1
+        );
     }
 
     #[test]
