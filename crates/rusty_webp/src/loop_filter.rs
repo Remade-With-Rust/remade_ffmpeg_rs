@@ -308,11 +308,48 @@ pub(crate) fn macroblock_filter_horizontal(
 // edge (N = 16 luma / 8 chroma lanes) as straight-line select arithmetic on
 // i16 lanes — bit-exact with the scalar versions (same integer formulas per
 // lane), which the tests below assert on random data.
+//
+// Overflow: every lane holds a centred pixel in -128..=127. The loads
+// subtract 128 from a `u8`, and every value a core computes for a lane is
+// `clamp8`ed (or is an input lane passed through). So the largest
+// intermediate is `27 * 127 + 63 = 3492` (`a27` in `mb_edge_core`), and
+// every sum, difference, product and `abs` below stays far inside `i16`.
+// The arithmetic is spelled `wrapping_*` because a build with
+// `overflow-checks = true` would otherwise put a panic branch on every lane
+// operation, and the branches keep the select loops from vectorizing
+// (measured: the loop filter ran 6x slower). It never wraps; the cores
+// `debug_assert` the lane range on entry.
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
 fn clamp8(v: i16) -> i16 {
     v.clamp(-128, 127)
+}
+
+/// `|a - b|` of two centred lanes: 0..=255.
+#[inline(always)]
+fn absdiff(a: i16, b: i16) -> i16 {
+    a.wrapping_sub(b).wrapping_abs()
+}
+
+/// The filter's edge-difference measure `2 |p0 - q0| + |p1 - q1| / 2`
+/// (at most 637).
+#[inline(always)]
+fn edge_diff(p1: i16, p0: i16, q0: i16, q1: i16) -> i16 {
+    absdiff(p0, q0)
+        .wrapping_mul(2)
+        .wrapping_add(absdiff(p1, q1) / 2)
+}
+
+/// The common adjustment's filter value `clamp8(outer + 3 (q0 - p0))`.
+#[inline(always)]
+fn base_adjust(outer: i16, p0: i16, q0: i16) -> i16 {
+    clamp8(outer.wrapping_add(q0.wrapping_sub(p0).wrapping_mul(3)))
+}
+
+/// Every lane of `t` is a centred pixel.
+fn lanes_centred<const N: usize, const R: usize>(t: &[[i16; N]; R]) -> bool {
+    t.iter().flatten().all(|v| (-128..=127).contains(v))
 }
 
 /// Normal-filter macroblock-edge core on centred (value − 128) lanes.
@@ -323,6 +360,7 @@ fn mb_edge_core<const N: usize>(
     edge_limit: u8,
     t: &mut [[i16; N]; 8],
 ) {
+    debug_assert!(lanes_centred(t));
     let il = i16::from(interior_limit);
     let el = i16::from(edge_limit);
     let hev_t = i16::from(hev_threshold);
@@ -334,32 +372,32 @@ fn mb_edge_core<const N: usize>(
         // Bitwise (not short-circuit) combining: every operand is a pure
         // comparison, and `&`/`|` keep the lane body branch-free so the whole
         // loop vectorizes as selects.
-        let fmask = (2 * (v0 - w0).abs() + (v1 - w1).abs() / 2 <= el)
-            & ((v3 - v2).abs() <= il)
-            & ((v2 - v1).abs() <= il)
-            & ((v1 - v0).abs() <= il)
-            & ((w3 - w2).abs() <= il)
-            & ((w2 - w1).abs() <= il)
-            & ((w1 - w0).abs() <= il);
-        let hev = ((v1 - v0).abs() > hev_t) | ((w1 - w0).abs() > hev_t);
+        let fmask = (edge_diff(v1, v0, w0, w1) <= el)
+            & (absdiff(v3, v2) <= il)
+            & (absdiff(v2, v1) <= il)
+            & (absdiff(v1, v0) <= il)
+            & (absdiff(w3, w2) <= il)
+            & (absdiff(w2, w1) <= il)
+            & (absdiff(w1, w0) <= il);
+        let hev = (absdiff(v1, v0) > hev_t) | (absdiff(w1, w0) > hev_t);
 
         // hev lanes: common adjust with outer taps
-        let a = clamp8(clamp8(v1 - w1) + 3 * (w0 - v0));
-        let b_ca = clamp8(a + 3) >> 3;
-        let a_ca = clamp8(a + 4) >> 3;
-        let q0_ca = clamp8(w0 - a_ca);
-        let p0_ca = clamp8(v0 + b_ca);
+        let a = base_adjust(clamp8(v1.wrapping_sub(w1)), v0, w0);
+        let b_ca = clamp8(a.wrapping_add(3)) >> 3;
+        let a_ca = clamp8(a.wrapping_add(4)) >> 3;
+        let q0_ca = clamp8(w0.wrapping_sub(a_ca));
+        let p0_ca = clamp8(v0.wrapping_add(b_ca));
 
         // non-hev lanes: full six-tap filter (w equals `a` above)
-        let a27 = clamp8((27 * a + 63) >> 7);
-        let a18 = clamp8((18 * a + 63) >> 7);
-        let a9 = clamp8((9 * a + 63) >> 7);
-        let q0_bf = clamp8(w0 - a27);
-        let p0_bf = clamp8(v0 + a27);
-        let q1_bf = clamp8(w1 - a18);
-        let p1_bf = clamp8(v1 + a18);
-        let q2_bf = clamp8(w2 - a9);
-        let p2_bf = clamp8(v2 + a9);
+        let a27 = clamp8(a.wrapping_mul(27).wrapping_add(63) >> 7);
+        let a18 = clamp8(a.wrapping_mul(18).wrapping_add(63) >> 7);
+        let a9 = clamp8(a.wrapping_mul(9).wrapping_add(63) >> 7);
+        let q0_bf = clamp8(w0.wrapping_sub(a27));
+        let p0_bf = clamp8(v0.wrapping_add(a27));
+        let q1_bf = clamp8(w1.wrapping_sub(a18));
+        let p1_bf = clamp8(v1.wrapping_add(a18));
+        let q2_bf = clamp8(w2.wrapping_sub(a9));
+        let p2_bf = clamp8(v2.wrapping_add(a9));
 
         let np0 = if hev { p0_ca } else { p0_bf };
         let nq0 = if hev { q0_ca } else { q0_bf };
@@ -384,6 +422,7 @@ fn sb_edge_core<const N: usize>(
     edge_limit: u8,
     t: &mut [[i16; N]; 8],
 ) {
+    debug_assert!(lanes_centred(t));
     let il = i16::from(interior_limit);
     let el = i16::from(edge_limit);
     let hev_t = i16::from(hev_threshold);
@@ -395,31 +434,43 @@ fn sb_edge_core<const N: usize>(
         // Bitwise (not short-circuit) combining: every operand is a pure
         // comparison, and `&`/`|` keep the lane body branch-free so the whole
         // loop vectorizes as selects.
-        let fmask = (2 * (v0 - w0).abs() + (v1 - w1).abs() / 2 <= el)
-            & ((v3 - v2).abs() <= il)
-            & ((v2 - v1).abs() <= il)
-            & ((v1 - v0).abs() <= il)
-            & ((w3 - w2).abs() <= il)
-            & ((w2 - w1).abs() <= il)
-            & ((w1 - w0).abs() <= il);
-        let hev = ((v1 - v0).abs() > hev_t) | ((w1 - w0).abs() > hev_t);
+        let fmask = (edge_diff(v1, v0, w0, w1) <= el)
+            & (absdiff(v3, v2) <= il)
+            & (absdiff(v2, v1) <= il)
+            & (absdiff(v1, v0) <= il)
+            & (absdiff(w3, w2) <= il)
+            & (absdiff(w2, w1) <= il)
+            & (absdiff(w1, w0) <= il);
+        let hev = (absdiff(v1, v0) > hev_t) | (absdiff(w1, w0) > hev_t);
 
-        let outer = if hev { clamp8(v1 - w1) } else { 0 };
-        let a = clamp8(outer + 3 * (w0 - v0));
-        let b_ca = clamp8(a + 3) >> 3;
-        let a_ca = clamp8(a + 4) >> 3;
-        let nq0 = clamp8(w0 - a_ca);
-        let np0 = clamp8(v0 + b_ca);
+        let outer = if hev { clamp8(v1.wrapping_sub(w1)) } else { 0 };
+        let a = base_adjust(outer, v0, w0);
+        let b_ca = clamp8(a.wrapping_add(3)) >> 3;
+        let a_ca = clamp8(a.wrapping_add(4)) >> 3;
+        let nq0 = clamp8(w0.wrapping_sub(a_ca));
+        let np0 = clamp8(v0.wrapping_add(b_ca));
 
-        let a3 = (a_ca + 1) >> 1;
-        let nq1 = if hev { w1 } else { clamp8(w1 - a3) };
-        let np1 = if hev { v1 } else { clamp8(v1 + a3) };
+        let a3 = a_ca.wrapping_add(1) >> 1;
+        let nq1 = if hev { w1 } else { clamp8(w1.wrapping_sub(a3)) };
+        let np1 = if hev { v1 } else { clamp8(v1.wrapping_add(a3)) };
 
         p0[i] = if fmask { np0 } else { v0 };
         q0[i] = if fmask { nq0 } else { w0 };
         p1[i] = if fmask { np1 } else { v1 };
         q1[i] = if fmask { nq1 } else { w1 };
     }
+}
+
+/// A pixel as a centred lane: -128..=127.
+#[inline(always)]
+fn centre(v: u8) -> i16 {
+    i16::from(v).wrapping_sub(128)
+}
+
+/// A centred lane (always -128..=127 here) back to its pixel.
+#[inline(always)]
+fn uncentre(v: i16) -> u8 {
+    v.wrapping_add(128) as u8
 }
 
 /// Load 8 tap rows of N contiguous columns around a horizontal edge
@@ -434,7 +485,7 @@ fn load_rows<const N: usize>(pixels: &[u8], point: usize, stride: usize) -> [[i1
     for row in &mut t {
         let src: &[u8; N] = rows.next().unwrap()[..N].try_into().unwrap();
         for i in 0..N {
-            row[i] = i16::from(src[i]) - 128;
+            row[i] = centre(src[i]);
         }
     }
     t
@@ -453,7 +504,7 @@ fn store_rows<const N: usize>(
     for (row, dst) in t[from..to].iter().zip(rows.skip(from)) {
         let dst: &mut [u8; N] = (&mut dst[..N]).try_into().unwrap();
         for i in 0..N {
-            dst[i] = (row[i] + 128) as u8;
+            dst[i] = uncentre(row[i]);
         }
     }
 }
@@ -469,7 +520,7 @@ fn load_cols<const N: usize>(pixels: &[u8], base: usize, stride: usize) -> [[i16
     for i in 0..N {
         let src: &[u8; 8] = rows.next().unwrap()[..8].try_into().unwrap();
         for (tap, &s) in t.iter_mut().zip(src) {
-            tap[i] = i16::from(s) - 128;
+            tap[i] = centre(s);
         }
     }
     t
@@ -488,7 +539,7 @@ fn store_cols<const N: usize>(
     for (i, row) in rows.take(N).enumerate() {
         let dst: &mut [u8; 8] = (&mut row[..8]).try_into().unwrap();
         for k in from..to {
-            dst[k] = (t[k][i] + 128) as u8;
+            dst[k] = uncentre(t[k][i]);
         }
     }
 }
@@ -557,16 +608,25 @@ pub(crate) fn subblock_filter_horizontal_batch<const N: usize>(
 /// writes p0 and q0. The same integer formulas per lane as
 /// [`simple_segment_vertical`].
 fn simple_edge_core<const N: usize>(edge_limit: u8, t: &mut [[i16; N]; 4]) {
+    debug_assert!(lanes_centred(t));
     let el = i16::from(edge_limit);
     let [p1, p0, q0, q1] = t;
     for i in 0..N {
         let (v1, v0, w0, w1) = (p1[i], p0[i], q0[i], q1[i]);
-        let fmask = 2 * (v0 - w0).abs() + (v1 - w1).abs() / 2 <= el;
-        let a = clamp8(clamp8(v1 - w1) + 3 * (w0 - v0));
-        let b_ca = clamp8(a + 3) >> 3;
-        let a_ca = clamp8(a + 4) >> 3;
-        p0[i] = if fmask { clamp8(v0 + b_ca) } else { v0 };
-        q0[i] = if fmask { clamp8(w0 - a_ca) } else { w0 };
+        let fmask = edge_diff(v1, v0, w0, w1) <= el;
+        let a = base_adjust(clamp8(v1.wrapping_sub(w1)), v0, w0);
+        let b_ca = clamp8(a.wrapping_add(3)) >> 3;
+        let a_ca = clamp8(a.wrapping_add(4)) >> 3;
+        p0[i] = if fmask {
+            clamp8(v0.wrapping_add(b_ca))
+        } else {
+            v0
+        };
+        q0[i] = if fmask {
+            clamp8(w0.wrapping_sub(a_ca))
+        } else {
+            w0
+        };
     }
 }
 
@@ -583,7 +643,7 @@ pub(crate) fn simple_filter_vertical_batch<const N: usize>(
     for row in &mut t {
         let src: &[u8; N] = rows.next().unwrap()[..N].try_into().unwrap();
         for i in 0..N {
-            row[i] = i16::from(src[i]) - 128;
+            row[i] = centre(src[i]);
         }
     }
     simple_edge_core(edge_limit, &mut t);
@@ -591,7 +651,7 @@ pub(crate) fn simple_filter_vertical_batch<const N: usize>(
     for (row, dst) in t[1..3].iter().zip(rows) {
         let dst: &mut [u8; N] = (&mut dst[..N]).try_into().unwrap();
         for i in 0..N {
-            dst[i] = (row[i] + 128) as u8;
+            dst[i] = uncentre(row[i]);
         }
     }
 }
@@ -609,15 +669,15 @@ pub(crate) fn simple_filter_horizontal_batch<const N: usize>(
     for i in 0..N {
         let src: &[u8; 4] = rows.next().unwrap()[..4].try_into().unwrap();
         for (tap, &s) in t.iter_mut().zip(src) {
-            tap[i] = i16::from(s) - 128;
+            tap[i] = centre(s);
         }
     }
     simple_edge_core(edge_limit, &mut t);
     let rows = pixels[base..].chunks_mut(stride);
     for (i, row) in rows.take(N).enumerate() {
         let dst: &mut [u8; 4] = (&mut row[..4]).try_into().unwrap();
-        dst[1] = (t[1][i] + 128) as u8;
-        dst[2] = (t[2][i] + 128) as u8;
+        dst[1] = uncentre(t[1][i]);
+        dst[2] = uncentre(t[2][i]);
     }
 }
 

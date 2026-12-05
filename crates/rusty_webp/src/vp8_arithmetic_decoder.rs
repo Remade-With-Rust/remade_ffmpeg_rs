@@ -633,10 +633,15 @@ impl FastDecoder<'_> {
         self.commit_if_valid(value)
     }
 
+    // The two bit cores are always inlined into the committed per-read
+    // API: a build with `overflow-checks = true` otherwise leaves them out
+    // of line (the call then costs more than the read).
+    #[inline(always)]
     fn fast_read_bit(&mut self, probability: u8) -> bool {
         state_read_bit(self.chunks, &mut self.uncommitted_state, probability)
     }
 
+    #[inline(always)]
     fn fast_read_flag(&mut self) -> bool {
         state_read_flag(self.chunks, &mut self.uncommitted_state)
     }
