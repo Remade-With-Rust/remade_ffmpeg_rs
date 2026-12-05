@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.36"
+version = "0.4.37"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5367,7 +5367,7 @@ dependencies = [
 
 [[package]]
 name = "rff-codec-webp"
-version = "0.2.34"
+version = "0.2.35"
 dependencies = [
  "rff-codec",
  "rff-core",
@@ -5615,7 +5615,7 @@ dependencies = [
 
 [[package]]
 name = "rff-format-webp"
-version = "0.2.34"
+version = "0.2.35"
 dependencies = [
  "rff-core",
  "rff-format",
@@ -5656,7 +5656,7 @@ version = "0.9.9"
 
 [[package]]
 name = "rff-server"
-version = "0.3.53"
+version = "0.3.54"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -6180,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_svgtree"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fontdb",
  "harfrust",
@@ -6228,7 +6228,7 @@ version = "0.3.0"
 
 [[package]]
 name = "rusty_webp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "byteorder-lite",
  "quick-error",
