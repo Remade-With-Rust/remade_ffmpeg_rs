@@ -359,9 +359,10 @@ pub struct WebPDecoder<R> {
 
     chunks: HashMap<WebPRiffChunk, Range<u64>>,
 
-    /// Where the reader ends: bounds the bytes a chunk can really hold, as
-    /// opposed to the size its header claims.
-    stream_end: u64,
+    /// Where the reader ends, once a decode has needed it: bounds the bytes
+    /// a chunk can really hold, as opposed to the size its header claims.
+    /// Found lazily, so that only parsing the header seeks no further.
+    stream_end: Option<u64>,
 
     webp_decode_options: WebPDecodeOptions,
 }
@@ -392,12 +393,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             has_alpha: false,
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
             loop_duration: 0,
-            stream_end: 0,
+            stream_end: None,
             webp_decode_options,
         };
-        let start = decoder.r.stream_position()?;
-        decoder.stream_end = decoder.r.seek(io::SeekFrom::End(0))?;
-        decoder.r.seek(io::SeekFrom::Start(start))?;
         decoder.read_data()?;
         Ok(decoder)
     }
@@ -659,14 +657,6 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         self.loop_duration
     }
 
-    /// How many of the `len` bytes a chunk header claims from `start` on the
-    /// reader actually holds: a size hint that a short, hostile file cannot
-    /// inflate.
-    fn available(&self, start: u64, len: u64) -> usize {
-        let held = self.stream_end.saturating_sub(start).min(len);
-        usize::try_from(held).unwrap_or(usize::MAX)
-    }
-
     fn read_chunk(
         &mut self,
         chunk: WebPRiffChunk,
@@ -727,8 +717,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             .chunks
             .get(&WebPRiffChunk::VP8)
             .ok_or(DecodingError::ChunkMissing)?;
-        let len = self.available(range.start, range.end - range.start);
-        let reader = range_reader(&mut self.r, range.start..range.end)?;
+        let (start, end) = (range.start, range.end);
+        let len = available(&mut self.r, &mut self.stream_end, start, end - start)?;
+        let reader = range_reader(&mut self.r, start..end)?;
         let frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
         if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
             return Err(DecodingError::InconsistentImageSizes);
@@ -775,8 +766,9 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .chunks
                 .get(&WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
-            let len = self.available(range.start, range.end - range.start);
-            let reader = range_reader(&mut self.r, range.start..range.end)?;
+            let (start, end) = (range.start, range.end);
+            let len = available(&mut self.r, &mut self.stream_end, start, end - start)?;
+            let reader = range_reader(&mut self.r, start..end)?;
             let frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
             if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
                 return Err(DecodingError::InconsistentImageSizes);
@@ -866,7 +858,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let (frame, frame_has_alpha): (Vec<u8>, bool) = match chunk {
             WebPRiffChunk::VP8 => {
                 let pos = self.r.stream_position()?;
-                let len = self.available(pos, chunk_size);
+                let len = available(&mut self.r, &mut self.stream_end, pos, chunk_size)?;
                 let reader = (&mut self.r).take(chunk_size);
                 let raw_frame = Vp8Decoder::decode_frame_with_len(reader, len)?;
                 if u32::from(raw_frame.width) != frame_width
@@ -914,7 +906,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 }
 
                 let pos = self.r.stream_position()?;
-                let len = self.available(pos, next_chunk_size);
+                let len = available(&mut self.r, &mut self.stream_end, pos, next_chunk_size)?;
                 let frame =
                     Vp8Decoder::decode_frame_with_len((&mut self.r).take(next_chunk_size), len)?;
 
@@ -1044,6 +1036,30 @@ fn reuse_buffer(scratch: &mut Vec<u8>, len: usize) -> Vec<u8> {
     extended::sized_buffer(std::mem::take(scratch), len)
 }
 
+/// How many of the `len` bytes a chunk header claims from `start` on the
+/// reader `r` actually holds: a size hint that a short, hostile file cannot
+/// inflate. `end` caches where the reader ends (the reader's position is
+/// left where it was).
+fn available<R: Seek>(
+    r: &mut R,
+    end: &mut Option<u64>,
+    start: u64,
+    len: u64,
+) -> Result<usize, DecodingError> {
+    let end = match *end {
+        Some(end) => end,
+        None => {
+            let here = r.stream_position()?;
+            let found = r.seek(io::SeekFrom::End(0))?;
+            r.seek(io::SeekFrom::Start(here))?;
+            *end = Some(found);
+            found
+        }
+    };
+    let held = end.saturating_sub(start).min(len);
+    Ok(usize::try_from(held).unwrap_or(usize::MAX))
+}
+
 pub(crate) fn range_reader<R: BufRead + Seek>(
     mut r: R,
     range: Range<u64>,
@@ -1134,8 +1150,13 @@ mod tests {
         bytes[4..8].copy_from_slice(&0x7fff_fff8u32.to_le_bytes());
         bytes[16..20].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
         let mut decoder = WebPDecoder::new(Cursor::new(&bytes)).unwrap();
-        assert_eq!(decoder.available(20, 0x7fff_fff0), bytes.len() - 20);
-        assert_eq!(decoder.available(200, 16), 0);
+        let (r, end) = (&mut decoder.r, &mut decoder.stream_end);
+        assert_eq!(
+            available(r, end, 20, 0x7fff_fff0).unwrap(),
+            bytes.len() - 20
+        );
+        assert_eq!(available(r, end, 200, 16).unwrap(), 0);
+        assert_eq!(*end, Some(bytes.len() as u64));
         let mut data = [0; 2 * 2 * RGB_BPP];
         decoder.read_image(&mut data).unwrap();
         assert!(data.chunks_exact(3).all(|px| px == &data[..3]));
