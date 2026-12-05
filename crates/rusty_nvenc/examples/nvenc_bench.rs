@@ -1,0 +1,199 @@
+//! Whole-process throughput arm for clocks against `ffmpeg -c:v *_nvenc`:
+//! reads a raw clip frame by frame from disk (looping it, as FFmpeg's
+//! `-stream_loop` does), encodes every frame, and discards the packets after
+//! counting them. Nothing is written.
+//!
+//! ```text
+//! nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010]
+//!     [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N]
+//!     [--gop N] [--bf N] [--cbr BPS [--vbv BITS]]
+//! ```
+//!
+//! It prints the frame, packet and byte counts and an FNV-1a hash of the
+//! stream (work anchors: they must be the same in every run of a cell, and
+//! the bytes FFmpeg's), then the wall time of the encode loop.
+//!
+//! The settings follow the FFmpeg byte-identity recipes (picture timing SEI,
+//! one slice; for H.264 also the VUI bitstream restriction), so the stream is
+//! the one `ffmpeg -c:v *_nvenc` writes at the same settings. Runs under
+//! rusty_alloc, as everything we ship does.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use rusty_nvenc::{
+    Bitrate, Codec, Config, Encoder, Error, Frame, PixelFormat, Preset, Profile, RateControl,
+    Tuning,
+};
+
+// Project convention: every binary that carries an encoder runs under
+// rusty_alloc. The library never sets an allocator.
+#[global_allocator]
+static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010] \
+         [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N] [--gop N] \
+         [--bf N] [--cbr BPS [--vbv BITS]]"
+    );
+    std::process::exit(2)
+}
+
+fn run() -> Result<(), Error> {
+    let mut it = std::env::args().skip(1);
+    let (Some(path), Some(w), Some(h), Some(n)) = (it.next(), it.next(), it.next(), it.next())
+    else {
+        usage()
+    };
+    let (Ok(width), Ok(height), Ok(frames)) =
+        (w.parse::<u32>(), h.parse::<u32>(), n.parse::<u64>())
+    else {
+        usage()
+    };
+    let rest: Vec<String> = it.collect();
+    let codec = match rest
+        .windows(2)
+        .find(|w| w[0] == "--codec")
+        .map(|w| w[1].as_str())
+    {
+        Some("hevc") => Codec::Hevc,
+        Some("av1") => Codec::Av1,
+        Some("h264") | None => Codec::H264,
+        _ => usage(),
+    };
+    let mut c = match codec {
+        Codec::Hevc => Config::hevc(width, height),
+        Codec::Av1 => Config::av1(width, height),
+        _ => Config::h264(width, height),
+    };
+    let p010 = rest.iter().any(|a| a == "--p010");
+    if p010 {
+        c.pixel_format = PixelFormat::P010;
+    }
+    match codec {
+        Codec::H264 => {
+            c.h264.picture_timing_sei = Some(true);
+            c.h264.slices = Some(1);
+            c.h264.bitstream_restriction = Some(true);
+        }
+        Codec::Hevc => {
+            c.hevc.picture_timing_sei = Some(true);
+            c.hevc.slices = Some(1);
+        }
+        _ => {}
+    }
+    let mut cbr: Option<Bitrate> = None;
+    let mut args = rest.into_iter();
+    while let Some(flag) = args.next() {
+        if flag == "--p010" {
+            continue;
+        }
+        let Some(v) = args.next() else { usage() };
+        let num = || v.parse::<u32>().unwrap_or_else(|_| usage());
+        match flag.as_str() {
+            "--codec" => {}
+            "--preset" => {
+                c.preset = *Preset::ALL
+                    .iter()
+                    .find(|p| p.name() == v)
+                    .unwrap_or_else(|| usage());
+            }
+            "--tune" => {
+                c.tuning = match v.as_str() {
+                    "hq" => Tuning::HighQuality,
+                    "ll" => Tuning::LowLatency,
+                    "ull" => Tuning::UltraLowLatency,
+                    _ => usage(),
+                }
+            }
+            "--profile" => {
+                c.profile = match (v.as_str(), codec) {
+                    ("main", Codec::H264) => Profile::H264Main,
+                    ("high", Codec::H264) => Profile::H264High,
+                    ("main", Codec::Hevc) => Profile::HevcMain,
+                    ("main10", Codec::Hevc) => Profile::HevcMain10,
+                    ("main", Codec::Av1) => Profile::Av1Main,
+                    _ => usage(),
+                }
+            }
+            "--qp" => c.rate_control = RateControl::const_qp(num() as u8),
+            "--gop" => c.gop_length = Some(num()),
+            "--bf" => c.b_frames = Some(num()),
+            "--cbr" => cbr = Some(Bitrate::new(num())),
+            "--vbv" => {
+                if let Some(b) = cbr.as_mut() {
+                    b.vbv_buffer_size = Some(num());
+                } else {
+                    usage()
+                }
+            }
+            _ => usage(),
+        }
+    }
+    if let Some(b) = cbr {
+        c.rate_control = RateControl::Cbr(b);
+    }
+
+    let samples = width as usize * height as usize * 3 / 2;
+    let frame_bytes = samples * if p010 { 2 } else { 1 };
+    let mut file = std::fs::File::open(&path).map_err(|_| Error::InvalidFrame {
+        reason: "cannot open the clip",
+    })?;
+    let mut raw = vec![0u8; frame_bytes];
+    let mut wide = vec![0u16; if p010 { samples } else { 0 }];
+
+    let started = Instant::now();
+    let mut encoder = Encoder::new(&c)?;
+    let (mut packets, mut bytes, mut hash) = (0u64, 0u64, 0xcbf2_9ce4_8422_2325u64);
+    let mut take = |data: &[u8]| {
+        packets += 1;
+        bytes += data.len() as u64;
+        for &b in data {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for i in 0..frames {
+        if file.read_exact(&mut raw).is_err() {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| Error::InvalidFrame {
+                    reason: "cannot rewind the clip",
+                })?;
+            file.read_exact(&mut raw).map_err(|_| Error::InvalidFrame {
+                reason: "the clip holds no whole frame of this size",
+            })?;
+        }
+        if p010 {
+            for (s, b) in wide.iter_mut().zip(raw.chunks_exact(2)) {
+                *s = u16::from_le_bytes([b[0], b[1]]);
+            }
+            let f = Frame::from_p010(&wide, width, height, i)?;
+            encoder.send_frame(&f)?;
+        } else {
+            let f = Frame::from_nv12(&raw, width, height, i)?;
+            encoder.send_frame(&f)?;
+        }
+        while encoder.receive_packet_with(|p| take(p.data))?.is_some() {}
+    }
+    encoder.finish()?;
+    while encoder.receive_packet_with(|p| take(p.data))?.is_some() {}
+    let wall = started.elapsed().as_secs_f64();
+    println!("frames={frames}");
+    println!("packets={packets}");
+    println!("bytes={bytes}");
+    println!("fnv={hash:016x}");
+    println!("wall_s={wall:.4}");
+    println!("fps={:.1}", frames as f64 / wall);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            println!("ERROR: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

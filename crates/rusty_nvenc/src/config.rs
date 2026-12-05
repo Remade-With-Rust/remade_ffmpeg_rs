@@ -156,6 +156,12 @@ pub struct Bitrate {
     /// How full the VBV buffer is at the start, in bits (`vbvInitialDelay`),
     /// at most the buffer size.
     pub vbv_initial_delay: Option<u32>,
+    /// The QPs the rate controller starts from, as (intra, P, B)
+    /// (`enableInitialRCQP`, `initialRCQP`; FFmpeg's `-init_qpI`,
+    /// `-init_qpP`, `-init_qpB`). FFmpeg's VBR always sets them, by default
+    /// to (21, 26, 34); under the low-latency tunings they change the
+    /// stream, so matching FFmpeg's VBR bytes needs them.
+    pub initial_qp: Option<(u8, u8, u8)>,
 }
 
 impl Bitrate {
@@ -167,6 +173,7 @@ impl Bitrate {
             max: None,
             vbv_buffer_size: None,
             vbv_initial_delay: None,
+            initial_qp: None,
         }
     }
 
@@ -265,6 +272,14 @@ impl RateControl {
         }
         if let Some(delay) = bitrate.vbv_initial_delay {
             rc.vbvInitialDelay = delay;
+        }
+        if let Some((intra, inter_p, inter_b)) = bitrate.initial_qp {
+            rc.bitfields = abi::NV_ENC_RC_PARAMS::enableInitialRCQP.insert(rc.bitfields, 1);
+            rc.initialRCQP = NV_ENC_QP {
+                qpInterP: u32::from(inter_p),
+                qpInterB: u32::from(inter_b),
+                qpIntra: u32::from(intra),
+            };
         }
         // FFmpeg writes its `-multipass` (default: disabled) into every
         // bitrate-mode configuration; a one-pass encode is also what low
@@ -1588,6 +1603,7 @@ mod tests {
         b.max = Some(9_000_000);
         b.vbv_buffer_size = Some(100_000);
         b.vbv_initial_delay = Some(50_000);
+        b.initial_qp = Some((21, 26, 34));
         c.rate_control = RateControl::Vbr(b);
         c.zero_reorder_delay = Some(true);
         c.gop_length = Some(Config::INFINITE_GOP);
@@ -1608,6 +1624,12 @@ mod tests {
             abi::NV_ENC_RC_PARAMS::zeroReorderDelay.extract(rc.bitfields),
             1
         );
+        assert_eq!(
+            abi::NV_ENC_RC_PARAMS::enableInitialRCQP.extract(rc.bitfields),
+            1
+        );
+        let q = rc.initialRCQP;
+        assert_eq!((q.qpIntra, q.qpInterP, q.qpInterB), (21, 26, 34));
         assert_eq!((cfg.gopLength, hevc.idrPeriod), (u32::MAX, u32::MAX));
         assert_eq!(
             NV_ENC_CONFIG_HEVC::outputBufferingPeriodSEI.extract(hevc.bitfields),

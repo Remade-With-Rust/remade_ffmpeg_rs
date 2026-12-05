@@ -29,8 +29,10 @@
 //! the frame rate the loop sustained, process CPU time per frame, the output
 //! size and bitrate, the largest picture against the VBV buffer, and whether
 //! every requested IDR landed on its frame. The last lines are `key=value`
-//! pairs for scripts. Exit status 0 when every IDR landed where asked and no
-//! non-key picture exceeded the VBV buffer, 1 otherwise, 2 on an error.
+//! pairs for scripts. Exit status 0 when every IDR landed where asked, 1
+//! otherwise, 2 on an error. The VBV figures are reported, not enforced:
+//! NVENC lets keyframes overshoot a one-frame buffer, and P pictures a few
+//! per cent once the rate controller has reached the target.
 //!
 //! Not a pinned benchmark: run it on a quiet machine, several times.
 
@@ -386,7 +388,7 @@ fn run(a: &Args) -> Result<bool, Error> {
     println!("vbv_over={over}");
     println!("idr_requested={asked}");
     println!("idr_landed={landed}");
-    Ok(landed == asked && over == 0)
+    Ok(landed == asked)
 }
 
 fn main() -> ExitCode {

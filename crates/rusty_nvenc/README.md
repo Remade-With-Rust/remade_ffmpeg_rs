@@ -185,9 +185,13 @@ fn stream(frames: &[Vec<u8>], asks: &[bool]) -> Result<(), rusty_nvenc::Error> {
   the maximum, the VBV buffer size and its initial fullness, in bits. Fields left `None` keep
   the driver's preset values (FFmpeg instead puts twice the bitrate in the VBV buffer when
   `-bufsize` is not given).
-- Under CBR with a one-frame buffer the driver keeps every picture except keyframes inside
-  it; keyframes may overshoot (NVENC's own `lowDelayKeyFrameScale`). FFmpeg's stream is the
-  same bytes.
+- A one-frame VBV is the driver's target, not a hard ceiling: keyframes overshoot it by
+  design (NVENC's `lowDelayKeyFrameScale`; 1.16 to 1.31 times measured), and P pictures can
+  run a few per cent over once the rate controller has reached the target (up to 1.08 times
+  measured at 640x360, 2 Mbit/s). FFmpeg's stream is the same bytes.
+- `Bitrate::initial_qp` sets the QPs the rate controller starts from. FFmpeg's VBR always
+  sets (21, 26, 34), which changes the stream under the low-latency tunings; set the same to
+  match its bytes.
 - `Frame::force_keyframe` makes that frame an IDR. `Config::INFINITE_GOP` with a low-latency
   tuning means there are no others (lookahead presets under high-quality tuning add
   keyframes at scene cuts).

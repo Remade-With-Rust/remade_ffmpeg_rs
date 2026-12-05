@@ -195,6 +195,11 @@ Rate control (CBR/VBR) is matched the same way with `--rc`, `--bitrate`, `--maxr
 `--bufsize` on our side and `-rc`, `-b:v`, `-maxrate` and `-bufsize` on FFmpeg's (no
 `-b:v 0`, no qfactor flags). A difference found this way is worth a report on its own.
 
+VBR matches FFmpeg's bytes only with FFmpeg's starting QPs: its `-rc vbr` always sets
+`-init_qpI 21 -init_qpP 26 -init_qpB 34` unless told otherwise, and under the low-latency
+tunings they change the stream. Set `Bitrate::initial_qp = Some((21, 26, 34))` (or pass
+`--init-qp 21,26,34` to `nvenc_gate`) to compare.
+
 ## Reporting a bug
 
 Open an issue on Remade-With-Rust/remade_ffmpeg_rs titled `rusty_nvenc (Windows): ...`, or
@@ -221,10 +226,14 @@ does it.
 - **The driver must be in `System32`.** A bare library name is looked for there only, so a
   DLL planted next to the program or in the working directory is never loaded. A driver
   elsewhere can be loaded by path with the `unsafe` `Driver::load_from`.
-- **Keyframes may overshoot a one-frame VBV.** Under CBR with a single-frame buffer the
-  driver lets an IDR be larger than the buffer on purpose (NVENC's `lowDelayKeyFrameScale`;
-  FFmpeg's stream is the same bytes); every other picture stays within it. On the dev
-  machine an IDR came to 1.2 to 2 times the buffer at 640x360 and 1080p.
+- **A one-frame VBV is not a hard ceiling.** Under CBR with a single-frame buffer the driver
+  lets an IDR overshoot it on purpose (NVENC's `lowDelayKeyFrameScale`): 1.16 to 1.31 times
+  the buffer on the dev machine. P pictures can run a few per cent over too, once the rate
+  controller has caught up with a target the content did not need: up to 1.08 times at
+  640x360 and 2 Mbit/s, none over at 1080p and 12 Mbit/s. FFmpeg's `hevc_nvenc` stream is the
+  same bytes, so this is the driver's rate control, not this crate. `nvenc_gate` reports it
+  (and fails on it only with `--vbv-strict`); `nvenc_lowlat` prints the largest picture
+  against the buffer.
 - **The first IDR after `reconfigure` is not forced**; ask for one with `force_keyframe` if
   the client needs it. `reconfigure` takes CBR and VBR only, not constant QP, and the driver
   may refuse a switch between modes.
