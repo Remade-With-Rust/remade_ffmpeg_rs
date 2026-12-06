@@ -33,6 +33,8 @@ pub enum Stage {
     Unlock,
     /// `nvEncUnmapInputResource`.
     Unmap,
+    /// `cuStreamSynchronize`: waiting for a queued upload.
+    UploadWait,
 }
 
 #[cfg(feature = "stage-timing")]
@@ -41,7 +43,7 @@ mod on {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    const STAGES: [(Stage, &str); 9] = [
+    const STAGES: [(Stage, &str); 10] = [
         (Stage::ContextPush, "context push"),
         (Stage::ContextPop, "context pop"),
         (Stage::Upload, "upload"),
@@ -51,12 +53,13 @@ mod on {
         (Stage::PacketCopy, "packet copy"),
         (Stage::Unlock, "unlock"),
         (Stage::Unmap, "unmap"),
+        (Stage::UploadWait, "upload wait"),
     ];
 
     #[allow(clippy::declare_interior_mutable_const)]
     const ZERO: AtomicU64 = AtomicU64::new(0);
-    static NANOS: [AtomicU64; 9] = [ZERO; 9];
-    static CALLS: [AtomicU64; 9] = [ZERO; 9];
+    static NANOS: [AtomicU64; 10] = [ZERO; 10];
+    static CALLS: [AtomicU64; 10] = [ZERO; 10];
 
     /// Runs `f`, adding its duration and one call to `stage`.
     #[inline]

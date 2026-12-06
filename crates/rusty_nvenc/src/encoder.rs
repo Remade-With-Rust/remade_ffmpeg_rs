@@ -513,25 +513,38 @@ impl Encoder {
         // of one each. If it fails, each call pushes (and reports) on its
         // own, as without it.
         let _current = surface.session().cuda().make_current().ok();
-        if let Err(e) = surface.upload(frame) {
-            slot.idle = Some(surface);
-            return Err(e);
-        }
-        let mapped = match surface.map() {
-            Ok(mapped) => mapped,
-            Err((e, surface)) => {
+        let session = surface.session();
+        let uploaded = surface.upload(frame);
+        let submitted = match uploaded {
+            Err(e) => {
                 slot.idle = Some(surface);
-                return Err(e);
-            }
-        };
-        match slot.output.submit(mapped, picture) {
-            Ok(output_ready) => Ok(output_ready),
-            Err((e, mapped)) => {
-                // The driver refused the picture, so it holds nothing.
-                slot.idle = mapped.unmap();
                 Err(e)
             }
-        }
+            // The map and the submit are made while a queued upload is
+            // still copying: the encoder reads the input on the same stream,
+            // after the copy.
+            Ok(()) => match surface.map() {
+                Err((e, surface)) => {
+                    slot.idle = Some(surface);
+                    Err(e)
+                }
+                Ok(mapped) => match slot.output.submit(mapped, picture) {
+                    Ok(output_ready) => Ok(output_ready),
+                    Err((e, mapped)) => {
+                        // The driver refused the picture, so it holds nothing.
+                        slot.idle = mapped.unmap();
+                        Err(e)
+                    }
+                },
+            },
+        };
+        // The frame is borrowed only until this returns: whatever happened
+        // above, a queued copy must have finished reading it by then.
+        // A failed wait means a broken CUDA context, which copies nothing
+        // more; after a successful submit the picture is the driver's and
+        // must be booked as sent, so the next call reports the failure.
+        let _ = session.finish_upload();
+        submitted
     }
 
     /// Takes the next encoded picture, if one is due. Blocks only for as

@@ -76,7 +76,12 @@ use crate::abi::{
 };
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
 use crate::config::{Config, Frame, PictureType, PixelFormat, RateControl, Sample};
-use crate::device::cuda::DeviceBuffer;
+use crate::device::cuda::{DeviceBuffer, Stream};
+
+/// Whether frames are uploaded on the session's own CUDA stream (queued,
+/// overlapping the map and submit calls, waited for before `send_frame`
+/// returns) instead of with a synchronous copy.
+const ASYNC_UPLOAD: bool = true;
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
 
@@ -256,6 +261,12 @@ pub struct Session {
     /// The lock parameters (1,552 bytes), kept for the same reason: each lock
     /// sets the buffer, and the driver overwrites every output field.
     lock: RefCell<Box<NV_ENC_LOCK_BITSTREAM>>,
+    /// The CUDA stream uploads are queued on, also handed to the encoder as
+    /// its input and output stream (`nvEncSetIOCudaStreams`), so that its
+    /// reading of the input is ordered after the copy. `None`: synchronous
+    /// uploads. Dropped after the encoder is destroyed (fields drop after
+    /// `Drop for Session` runs).
+    stream: Option<Stream>,
     cuda: Arc<CudaContext>,
     driver: Arc<Driver>,
 }
@@ -290,6 +301,7 @@ impl Session {
             unflushed: Cell::new(false),
             picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
             lock: RefCell::new(Box::new(NV_ENC_LOCK_BITSTREAM::ZERO)),
+            stream: None,
             cuda,
             driver,
         })
@@ -676,6 +688,9 @@ impl Session {
         } else {
             0
         };
+        if ASYNC_UPLOAD {
+            self.stream = self.open_io_stream();
+        }
         let mut kept = kept;
         kept.params.encodeConfig = &mut *kept.config;
         *self.current.borrow_mut() = Some(kept);
@@ -708,6 +723,37 @@ impl Session {
             fault: config.fault,
         });
         Ok(())
+    }
+
+    /// Creates a CUDA stream and makes it the encoder's input and output
+    /// stream. `None` if either step fails: uploads then stay synchronous,
+    /// which is always correct.
+    fn open_io_stream(&self) -> Option<Stream> {
+        let set = self.driver.functions().nvEncSetIOCudaStreams?;
+        let stream = self.cuda.create_stream().ok()?;
+        let _current = self.cuda.make_current().ok()?;
+        let handle = stream.handle_ptr();
+        // SAFETY: live, initialised session handle, context current. Both
+        // arguments point at the stream's handle, which stays at that
+        // address (boxed) and alive for as long as the session: the stream
+        // is a field of the session and drops only after the encoder is
+        // destroyed.
+        let status = unsafe { set(self.encoder.as_ptr(), handle, handle) };
+        Status(status).is_success().then_some(stream)
+    }
+
+    /// The stream uploads are queued on, if any.
+    pub(crate) fn upload_stream(&self) -> Option<&Stream> {
+        self.stream.as_ref()
+    }
+
+    /// Waits for a queued upload to finish reading the caller's frame.
+    /// Nothing to do with synchronous uploads.
+    pub(crate) fn finish_upload(&self) -> Result<(), Error> {
+        match &self.stream {
+            Some(stream) => stream.synchronize(),
+            None => Ok(()),
+        }
     }
 
     /// Changes the rate control of the running encoder in place
@@ -1043,21 +1089,24 @@ impl<'s> InputSurface<'s> {
             }
         };
         let row = width * bytes;
+        // Queued on the session's stream when it has one: the caller
+        // (`Encoder::submit`) waits for it before the frame's borrow ends.
+        let stream = self.session.upload_stream();
         if y_pitch == uv_pitch {
             // One buffer holding the luma rows and then the chroma rows at
             // one pitch (what `Frame::from_nv12` and `from_p010` make):
             // one driver call for both planes instead of two.
             if let Some(result) = self
                 .buffer
-                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height)
+                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height, stream)
             {
                 return result;
             }
         }
         self.buffer
-            .copy_rows_from_host(frame.y, y_pitch, 0, row, height)?;
+            .copy_rows_from_host(frame.y, y_pitch, 0, row, height, stream)?;
         self.buffer
-            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2)
+            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2, stream)
     }
 
     /// Maps the surface for encoding. The mapping owns the surface until it

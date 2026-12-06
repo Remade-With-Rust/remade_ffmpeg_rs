@@ -606,7 +606,10 @@ fn run(a: &Args) -> Result<bool, Error> {
     );
     println!("inter_p50_ms={:.4}", percentile(&inter_ms, 50.0));
     println!("inter_p99_ms={:.4}", percentile(&inter_ms, 99.0));
-    println!("inter_max_ms={:.4}", inter_ms.last().copied().unwrap_or(0.0));
+    println!(
+        "inter_max_ms={:.4}",
+        inter_ms.last().copied().unwrap_or(0.0)
+    );
     stages.print();
     println!("latency_p50_ms={p50:.4}");
     println!("latency_p99_ms={p99:.4}");
