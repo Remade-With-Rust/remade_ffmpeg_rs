@@ -58,6 +58,27 @@ use rusty_nvenc::{Bitrate, Codec, Config, Encoder, Error, Frame, Preset, RateCon
 #[global_allocator]
 static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
+/// A page-locked frame buffer (`--pinned 1`). `PinnedBuffer` exists only
+/// where NVENC does (Linux and Windows x86-64).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+fn pinned(encoder: &Encoder) -> Result<Box<dyn std::ops::DerefMut<Target = [u8]>>, Error> {
+    Ok(Box::new(encoder.alloc_pinned_frame::<u8>()?))
+}
+
+/// Everywhere else the stub encoder never gets this far; refuse like it does.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
+fn pinned(_encoder: &Encoder) -> Result<Box<dyn std::ops::DerefMut<Target = [u8]>>, Error> {
+    Err(Error::Unsupported {
+        reason: "pinned frame buffers need NVENC (Linux or Windows x86-64)",
+    })
+}
+
 struct Args {
     codec: Codec,
     width: u32,
@@ -477,8 +498,8 @@ fn run(a: &Args) -> Result<bool, Error> {
     let mut stages = Stages::new();
     // `--pinned 1`: each frame is copied (outside the timed window, as a
     // capture would write it) into one page-locked buffer and sent from there.
-    let mut pinned = if a.pinned {
-        Some(encoder.alloc_pinned_frame::<u8>()?)
+    let mut pinned_buf = if a.pinned {
+        Some(pinned(&encoder)?)
     } else {
         None
     };
@@ -500,9 +521,9 @@ fn run(a: &Args) -> Result<bool, Error> {
             wall_start = Instant::now();
         }
         let mut raw: &[u8] = &source[i % source.len()];
-        if let Some(buffer) = pinned.as_mut() {
+        if let Some(buffer) = pinned_buf.as_deref_mut() {
             buffer.copy_from_slice(raw);
-            raw = buffer;
+            raw = &**buffer;
         }
         let mut frame = Frame::from_nv12(raw, a.width, a.height, i as u64)?;
         frame.duration = 1;

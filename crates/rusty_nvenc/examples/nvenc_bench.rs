@@ -37,6 +37,30 @@ use rusty_nvenc::{
 #[global_allocator]
 static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
+/// A frame buffer: a `Vec` or a page-locked `PinnedBuffer`.
+type Buffer<T> = Box<dyn core::ops::DerefMut<Target = [T]>>;
+
+/// A page-locked buffer for one frame (`--pinned`). `PinnedBuffer` exists
+/// only where NVENC does (Linux and Windows x86-64).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+fn pinned<S: rusty_nvenc::Sample>(encoder: &Encoder) -> Result<Buffer<S>, Error> {
+    Ok(Box::new(encoder.alloc_pinned_frame::<S>()?))
+}
+
+/// Everywhere else the stub encoder never gets this far; refuse like it does.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
+fn pinned<S: rusty_nvenc::Sample>(_encoder: &Encoder) -> Result<Buffer<S>, Error> {
+    Err(Error::Unsupported {
+        reason: "pinned frame buffers need NVENC (Linux or Windows x86-64)",
+    })
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010] \
@@ -147,21 +171,14 @@ fn run() -> Result<(), Error> {
     let mut file = std::fs::File::open(&path).map_err(|_| Error::InvalidFrame {
         reason: "cannot open the clip",
     })?;
-    let pinned = std::env::args().any(|a| a == "--pinned");
+    let use_pinned = std::env::args().any(|a| a == "--pinned");
     let started = Instant::now();
     let mut encoder = Encoder::new(&c)?;
     // `--pinned`: the clip is read straight into page-locked buffers
     // (`Encoder::alloc_pinned_frame`), which the GPU reads by DMA.
-    type Buffer<T> = Box<dyn core::ops::DerefMut<Target = [T]>>;
-    let (mut raw, mut wide): (Buffer<u8>, Buffer<u16>) = match (pinned, p010) {
-        (true, false) => (
-            Box::new(encoder.alloc_pinned_frame::<u8>()?),
-            Box::new(Vec::new()),
-        ),
-        (true, true) => (
-            Box::new(Vec::new()),
-            Box::new(encoder.alloc_pinned_frame::<u16>()?),
-        ),
+    let (mut raw, mut wide): (Buffer<u8>, Buffer<u16>) = match (use_pinned, p010) {
+        (true, false) => (pinned::<u8>(&encoder)?, Box::new(Vec::new())),
+        (true, true) => (Box::new(Vec::new()), pinned::<u16>(&encoder)?),
         (false, false) => (Box::new(vec![0u8; frame_bytes]), Box::new(Vec::new())),
         (false, true) => (Box::new(Vec::new()), Box::new(vec![0u16; samples])),
     };
