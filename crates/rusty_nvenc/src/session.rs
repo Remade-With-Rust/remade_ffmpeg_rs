@@ -78,10 +78,6 @@ use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_N
 use crate::config::{Config, Frame, PictureType, PixelFormat, RateControl, Sample};
 use crate::device::cuda::{DeviceBuffer, Stream};
 
-/// Whether frames are uploaded on the session's own CUDA stream (queued,
-/// overlapping the map and submit calls, waited for before `send_frame`
-/// returns) instead of with a synchronous copy.
-const ASYNC_UPLOAD: bool = true;
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
 
@@ -688,9 +684,6 @@ impl Session {
         } else {
             0
         };
-        if ASYNC_UPLOAD {
-            self.stream = self.open_io_stream();
-        }
         let mut kept = kept;
         kept.params.encodeConfig = &mut *kept.config;
         *self.current.borrow_mut() = Some(kept);
@@ -725,9 +718,17 @@ impl Session {
         Ok(())
     }
 
-    /// Creates a CUDA stream and makes it the encoder's input and output
-    /// stream. `None` if either step fails: uploads then stay synchronous,
-    /// which is always correct.
+    /// Queues uploads on a CUDA stream of the session's own, which is also
+    /// made the encoder's input and output stream, so that the copy overlaps
+    /// the map and submit calls. Only worth it when the encoder holds no
+    /// other picture: the encoder's own work goes on the same stream, so with
+    /// pictures in flight (B-frames, lookahead, an output delay) a copy
+    /// would queue behind their encoding. Uploads stay synchronous, which is
+    /// always correct, if either step fails.
+    pub(crate) fn use_upload_stream(&mut self) {
+        self.stream = self.open_io_stream();
+    }
+
     fn open_io_stream(&self) -> Option<Stream> {
         let set = self.driver.functions().nvEncSetIOCudaStreams?;
         let stream = self.cuda.create_stream().ok()?;

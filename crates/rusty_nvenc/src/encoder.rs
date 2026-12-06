@@ -190,11 +190,16 @@ impl Encoder {
         }
         session.initialize(config)?;
         let init = *session.initialized()?;
+        let output_delay = config.effective_output_delay() as usize;
+        // One picture at a time (the low-latency shape): the upload can go
+        // on the encoder's stream without queueing behind other pictures.
+        if output_delay == 0 && init.b_frames == 0 && init.lookahead == 0 {
+            session.use_upload_stream();
+        }
 
         // The driver can hold one frame per B-frame and per lookahead frame
         // before it must emit; plus the frame being submitted, plus spares.
         // The output delay keeps that many announced pictures on top.
-        let output_delay = config.effective_output_delay() as usize;
         let slot_count =
             init.b_frames as usize + init.lookahead as usize + 1 + output_delay + SPARE_SLOTS;
 
