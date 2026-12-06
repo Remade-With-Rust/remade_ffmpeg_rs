@@ -263,6 +263,13 @@ pub struct Session {
     /// uploads. Dropped after the encoder is destroyed (fields drop after
     /// `Drop for Session` runs).
     stream: Option<Stream>,
+    /// A private non-blocking stream for the synchronous uploads (when
+    /// `stream` is `None`): each copy is queued on it and waited for at
+    /// once. A plain `cuMemcpy2D` from ordinary memory first synchronizes
+    /// with the context's legacy default stream, so it waited behind the
+    /// encoder's queued work (measured: 0.6 to 1.45 ms per 1080p frame with
+    /// B-frames, against 0.3 ms without). `None`: plain synchronous copies.
+    copy_stream: Option<Stream>,
     cuda: Arc<CudaContext>,
     driver: Arc<Driver>,
 }
@@ -298,6 +305,7 @@ impl Session {
             picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
             lock: RefCell::new(Box::new(NV_ENC_LOCK_BITSTREAM::ZERO)),
             stream: None,
+            copy_stream: None,
             cuda,
             driver,
         })
@@ -727,6 +735,9 @@ impl Session {
     /// always correct, if either step fails.
     pub(crate) fn use_upload_stream(&mut self) {
         self.stream = self.open_io_stream();
+        if self.stream.is_none() {
+            self.use_copy_stream();
+        }
     }
 
     fn open_io_stream(&self) -> Option<Stream> {
@@ -746,6 +757,12 @@ impl Session {
     /// The stream uploads are queued on, if any.
     pub(crate) fn upload_stream(&self) -> Option<&Stream> {
         self.stream.as_ref()
+    }
+
+    /// Makes the private stream synchronous uploads are queued on (see
+    /// `copy_stream`). Without it they use plain synchronous copies.
+    pub(crate) fn use_copy_stream(&mut self) {
+        self.copy_stream = self.cuda.create_stream().ok();
     }
 
     /// Waits for a queued upload to finish reading the caller's frame.
@@ -1090,9 +1107,31 @@ impl<'s> InputSurface<'s> {
             }
         };
         let row = width * bytes;
-        // Queued on the session's stream when it has one: the caller
+        // Queued on the encoder's stream when it has one: the caller
         // (`Encoder::submit`) waits for it before the frame's borrow ends.
-        let stream = self.session.upload_stream();
+        // Otherwise on the private copy stream, waited for right here.
+        let session = self.session;
+        let (stream, wait_here) = match (session.upload_stream(), session.copy_stream.as_ref()) {
+            (Some(s), _) => (Some(s), None),
+            (None, Some(c)) => (Some(c), Some(c)),
+            (None, None) => (None, None),
+        };
+        self.copy_planes(frame, y_pitch, uv_pitch, row, height, stream)?;
+        match wait_here {
+            Some(c) => c.synchronize(),
+            None => Ok(()),
+        }
+    }
+
+    fn copy_planes<S: Sample>(
+        &mut self,
+        frame: &Frame<'_, S>,
+        y_pitch: usize,
+        uv_pitch: usize,
+        row: usize,
+        height: usize,
+        stream: Option<&Stream>,
+    ) -> Result<(), Error> {
         if y_pitch == uv_pitch {
             // One buffer holding the luma rows and then the chroma rows at
             // one pitch (what `Frame::from_nv12` and `from_p010` make):

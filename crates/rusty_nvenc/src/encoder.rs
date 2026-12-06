@@ -195,6 +195,8 @@ impl Encoder {
         // on the encoder's stream without queueing behind other pictures.
         if output_delay == 0 && init.b_frames == 0 && init.lookahead == 0 {
             session.use_upload_stream();
+        } else {
+            session.use_copy_stream();
         }
 
         // The driver can hold one frame per B-frame and per lookahead frame
