@@ -178,9 +178,11 @@ And the examples, each with `--help`-style usage on a bad argument:
 
 ```powershell
 & $ex\nvenc_leak.exe 1000            # open/close 1,000 encoders: memory, GPU memory, handles flat
+                                     # (use 1,000 or more: 300 iterations can still show warm-up growth)
 & $ex\nvenc_leak.exe 1000 encode     # the same, encoding 3 frames each time
 & $ex\nvenc_leak.exe 6 poison        # the control: leaks on purpose, numbers must move
-& $ex\nvenc_borrow.exe               # borrowed packets against owned ones
+# Borrowed packets; compare against --mode owned and --mode recycle (sinks: discard|mux|file):
+& $ex\nvenc_borrow.exe clip.nv12 1920 1080 600 --mode borrowed --sink mux
 # Encode a raw clip and run every stream gate (accounting, our decoder, PSNR):
 & $ex\nvenc_gate.exe clip.nv12 1920 1080 out\clip --codec hevc --preset p1 --tune ull `
     --rc cbr --bitrate 20000000 --bufsize 1frame --gop inf --bf 0 --zerolatency on --force-idr 30,90

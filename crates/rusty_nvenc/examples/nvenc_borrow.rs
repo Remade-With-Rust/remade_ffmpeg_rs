@@ -276,7 +276,10 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
 fn parse() -> Args {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: nvenc_census <clip> <w> <h> <frames> [options]");
+        eprintln!(
+            "usage: nvenc_borrow <clip> <w> <h> <frames> --mode owned|recycle|borrowed \
+             --sink discard|mux|file [--verify] [census options]"
+        );
         std::process::exit(2);
     }
     let (width, height): (u32, u32) = (a[2].parse().unwrap(), a[3].parse().unwrap());
