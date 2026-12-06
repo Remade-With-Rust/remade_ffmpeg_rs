@@ -124,7 +124,12 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
   packet as early as possible, at the price of throughput (see Speed below).
 - A `Frame` borrows its two planes with their strides (in samples). It is uploaded during
-  the call; nothing is kept. A frame whose sample type is not the encoder's pixel format is
+  the call; nothing is kept. For low latency, `Encoder::alloc_pinned_frame()` gives a
+  frame-sized `PinnedBuffer` of page-locked host memory: frames written into it go to the
+  GPU by DMA, and with an output delay of 0 the copy overlaps the submit, so each packet
+  comes back sooner (see Speed). It is not a throughput feature: with frames kept in flight
+  an ordinary `Vec` is as fast or faster, because a copy from ordinary memory returns once
+  the driver has staged it. Allocate a few and reuse them. A frame whose sample type is not the encoder's pixel format is
   refused with `Error::InvalidFrame`.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from
@@ -391,33 +396,58 @@ calls.
 ### Speed on Windows (native)
 
 New numbers, not a comparison with the WSL table above: WSL paid a host crossing on every
-driver call. Whole process pinned to one logical CPU (affinity mask 0x4), 10 rounds, with each round running ours, FFmpeg and FFmpeg again in rotating order; the FFmpeg pair is the null arm. FFmpeg 9.1 reads the raw 30-frame `testsrc2` clip with `-stream_loop` and `-f null`. Ours is `nvenc_bench`, under rusty_alloc, which reads the same file frame by frame and discards the packets. The bytes were checked equal to FFmpeg's in every cell (an FNV-1a hash of our stream against FFmpeg's file). Driver 616.64, RTX 4060 Laptop.
+driver call. RTX 4060 Laptop, driver 616.64, Windows 11, FFmpeg 9.1 (gyan.dev), measured on a
+quiet GPU on 2026-12-06. Whole process pinned to one logical CPU (affinity mask 0x4); each round
+runs this crate, FFmpeg twice (the FFmpeg/FFmpeg pair is the null arm) and 0.5.0, in rotating
+order. FFmpeg reads the raw 30-frame `testsrc2` clip with `-stream_loop` and `-f null`. Ours is
+`nvenc_bench` under rusty_alloc, which reads the same file frame by frame into an ordinary `Vec`
+and discards the packets. Our bytes were checked against FFmpeg's in every cell first (an FNV-1a
+hash of our stream against FFmpeg's file).
 
 | Cell (1920x1080, 1,800 frames) | Wall, ours / FFmpeg (ours faster in) | CPU, ours / FFmpeg | Null FFmpeg / FFmpeg, median (min..max) | Whole-process fps, ours / FFmpeg |
 |---|---|---|---|---|
-| HEVC P1 Main, no B-frames, QP 27 | **0.58** (10 of 10) | 0.55 | 1.02 (0.92..1.49) | 731 / 468 |
-| HEVC P4 Main 10 (P010), 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 0.92 (6 of 10) | 0.55 | 1.05 (0.85..1.17) | 308 / 279 |
-| ... with output delay 8 (the default since 0.5.0) | **0.63** (9 of 10) | 0.60 | 0.99 (0.86..1.34) | 445 / 275 |
-| HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0 (the latency default) | 1.59 (0 of 10) | 0.62 | 1.00 (0.92..1.06) | 322 / 516 |
-| ... with `output_delay = Some(2)` | **0.76** (10 of 10) | 0.63 | 1.02 (0.89..1.11) | 659 / 527 |
-| H.264 P1 Main, no B-frames | **0.75** (10 of 10) | 0.59 | 1.00 (0.94..1.13) | 747 / 549 |
-| H.264 P4 High, 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 1.20 (2 of 10) | 0.57 | 1.02 (0.66..1.11) | 371 / 481 |
-| ... with output delay 8 (the default since 0.5.0) | 1.03 (2 of 10) | 1.09 | 1.01 (0.93..1.10) | 455 / 461 |
-| AV1 P1 8-bit, no B-frames, QP 100 | **0.59** (10 of 10) | 0.56 | 1.02 (0.91..1.09) | 786 / 461 |
-| AV1 P4 10-bit (P010), 2 B-frames, `output_delay = Some(2)` (the 0.4 default) | 1.28 (1 of 10) | 0.55 | 1.05 (0.94..1.23) | 221 / 293 |
-| ... with output delay 8 (the default since 0.5.0) | **0.72** (10 of 10) | 0.67 | 1.01 (0.96..1.06) | 417 / 295 |
+| H.264 P1 Main, no B-frames, QP 27 | **0.69** (6 of 6) | 0.63 | 1.06 (1.00..1.13) | 800 / 564 |
+| HEVC P1 Main, no B-frames, QP 27 | **0.65** (6 of 6) | 0.59 | 1.01 (0.96..1.06) | 817 / 532 |
+| AV1 P1 8-bit, no B-frames, QP 100 | **0.59** (6 of 6) | 0.58 | 1.04 (0.96..1.14) | 822 / 503 |
+| H.264 P4 High, 2 B-frames | 1.01 (1 of 10) | **0.65** | 1.00 (0.99..1.03) | 507 / 510 |
+| HEVC P4 Main 10 (P010), 2 B-frames | **0.70** (6 of 6) | 0.63 | 1.01 (0.98..1.06) | 472 / 328 |
+| AV1 P4 10-bit (P010), 2 B-frames | **0.71** (6 of 6) | 0.62 | 1.00 (0.94..1.10) | 458 / 330 |
+| HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0, against FFmpeg `-delay 0` | **0.76** (6 of 6) | 0.69 | 0.98 (0.93..1.03) | 427 / 326 |
 
-Without B-frames this crate is faster than FFmpeg in all three codecs. With B-frames the
-Windows driver needs more pictures in flight than an output delay of 2 keeps (0.4's default,
-tuned under WSL; FFmpeg keeps about 11 in flight). Since 0.5.0 the default is 8 whenever
-B-frames or lookahead may be on, and HEVC and AV1 come out ahead and H.264 at parity. The
-stream does not change. These numbers are provisional: another process was timing GPU decode
-on the same card during part of the runs; they will be re-measured on a quiet GPU.
+Default output delays throughout (2 without B-frames, 8 with them), unless the row says
+otherwise. H.264 P4 with B-frames is at parity on the clock: there the encoder engine itself is
+the limit (this crate, 0.5.0 and FFmpeg all run at 506 to 510 fps), so the only thing left to win
+was host time, which 0.6.0 cuts from 1.19 to 0.65 times FFmpeg's CPU. In every other cell this
+crate takes 0.59 to 0.76 of FFmpeg's wall time.
 
-The ULL row with delay 0 is the latency configuration: each packet comes back before the
-next frame is sent (see `nvenc_lowlat`; P1 at 1080p is 1.5 ms per frame at p50). FFmpeg
-pipelines several frames whatever the tuning. Set a delay if throughput matters more than
-per-frame latency.
+The ULL row compares the same delay on both sides. 0.5.0's README compared our delay 0 against
+FFmpeg's default, which pipelines several frames and so trades latency for throughput (1.59 then;
+2.08 now, ours 269 against FFmpeg's 537 fps): not like for like. With `output_delay = Some(2)` this
+crate pipelines too.
+
+### Latency on Windows (native)
+
+The configuration of issue #304 (Comet/Starfire): HEVC 1080p60, CBR 20 Mbit/s, one-frame VBV, ULL,
+P1, infinite GOP, an IDR every 120 frames, output delay 0, measured by `nvenc_lowlat` from the
+call to `encode` to the packet (upload, submit, encode and read-back). 1,200 frames flat out or 600
+at a real 60 fps (`--pace 60`), after 60 frames of warm-up, the median of 5 runs per arm, run in
+alternating order, same machine and day as the speed table. Milliseconds:
+
+| Arm | Flat out: p50 / p99 / max | Non-key pictures, flat out: p99 | Paced at 60 fps: p50 / p99 / max |
+|---|---|---|---|
+| 0.5.0 | 1.48 / 1.91 / 2.26 | | |
+| 0.6.0, frames in a `Vec` | 1.48 / 1.82 / 2.11 | 1.70 | 1.99 / 7.69 / 8.92 |
+| 0.6.0, frames in a `PinnedBuffer` | **1.40 / 1.70** / 2.19 | 1.59 | 1.87 / 6.32 / 9.17 |
+| ... and the example's thread in MMCSS "Games" | **1.40 / 1.68 / 2.08** | 1.59 | 1.73 / 6.84 / 9.12 |
+
+Pinned frames take 0.08 ms off the median and 0.2 ms off the p99 flat out: the copy goes by DMA
+and, with output delay 0, overlaps the map and submit on the encoder's own CUDA stream. MMCSS
+changes little flat out. Paced at 60 fps every arm's p99 rises to 6 to 8 ms; the GPU idles between
+frames (it drops to 210 MHz), which an encoder cannot change. A streaming host that needs a flat
+tail should measure with `--pace` on its own machine, and may want to try the driver's "prefer maximum
+performance" power setting. Pinned frames are a latency feature, not a throughput one: with frames
+in flight a copy from ordinary memory returns once the driver has staged it, and pinned frames
+measured 1.05 to 1.09 times slower at P1 with delay 2.
 
 ## Errors
 

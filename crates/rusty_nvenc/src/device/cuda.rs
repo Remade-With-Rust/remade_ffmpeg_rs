@@ -26,6 +26,7 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use std::sync::Arc;
 
 use crate::abi::{self, CUdeviceptr, Zeroed, CUDA_MEMCPY2D};
 use crate::config::Sample;
@@ -39,6 +40,8 @@ type CuResult = c_int;
 type CuDevice = c_int;
 /// `CUcontext`.
 type CuContext = *mut c_void;
+/// `CUstream`.
+pub(crate) type CuStream = *mut c_void;
 
 /// The CUDA driver library's name on Linux.
 #[cfg(not(target_os = "windows"))]
@@ -59,6 +62,12 @@ struct Api {
     mem_free: unsafe extern "system" fn(CUdeviceptr) -> CuResult,
     memcpy_2d: unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult,
     mem_get_info: unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult,
+    mem_host_alloc: unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
+    mem_free_host: unsafe extern "system" fn(*mut c_void) -> CuResult,
+    stream_create: unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult,
+    stream_destroy: unsafe extern "system" fn(CuStream) -> CuResult,
+    stream_synchronize: unsafe extern "system" fn(CuStream) -> CuResult,
+    memcpy_2d_async: unsafe extern "system" fn(*const CUDA_MEMCPY2D, CuStream) -> CuResult,
 }
 
 /// A CUDA context on one GPU. Destroyed on drop.
@@ -216,6 +225,42 @@ impl CudaContext {
                 c"cuMemGetInfo_v2",
                 "cuMemGetInfo_v2",
                 unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult
+            ),
+            mem_host_alloc: cuda_fn!(
+                &lib,
+                c"cuMemHostAlloc",
+                "cuMemHostAlloc",
+                unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult
+            ),
+            mem_free_host: cuda_fn!(
+                &lib,
+                c"cuMemFreeHost",
+                "cuMemFreeHost",
+                unsafe extern "system" fn(*mut c_void) -> CuResult
+            ),
+            stream_create: cuda_fn!(
+                &lib,
+                c"cuStreamCreate",
+                "cuStreamCreate",
+                unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult
+            ),
+            stream_destroy: cuda_fn!(
+                &lib,
+                c"cuStreamDestroy_v2",
+                "cuStreamDestroy_v2",
+                unsafe extern "system" fn(CuStream) -> CuResult
+            ),
+            stream_synchronize: cuda_fn!(
+                &lib,
+                c"cuStreamSynchronize",
+                "cuStreamSynchronize",
+                unsafe extern "system" fn(CuStream) -> CuResult
+            ),
+            memcpy_2d_async: cuda_fn!(
+                &lib,
+                c"cuMemcpy2DAsync_v2",
+                "cuMemcpy2DAsync_v2",
+                unsafe extern "system" fn(*const CUDA_MEMCPY2D, CuStream) -> CuResult
             ),
         };
 
@@ -379,6 +424,186 @@ impl CudaContext {
     }
 }
 
+impl CudaContext {
+    /// Allocates `len` samples of page-locked ("pinned") host memory, zeroed.
+    /// The GPU copies from it by DMA, without the staging copy the driver
+    /// makes for ordinary (pageable) memory.
+    pub(crate) fn alloc_pinned<S: Sample>(
+        self: &Arc<Self>,
+        len: usize,
+    ) -> Result<PinnedBuffer<S>, Error> {
+        let bytes = len
+            .checked_mul(core::mem::size_of::<S>())
+            .filter(|&b| b > 0 && isize::try_from(b).is_ok())
+            .ok_or(Error::Cuda {
+                call: "cuMemHostAlloc",
+                // CUDA_ERROR_INVALID_VALUE
+                code: 1,
+            })?;
+        let _current = self.make_current()?;
+        let mut ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: writes one pointer through a pointer to a live local; the
+        // size is by value and non-zero; flag 1 is CU_MEMHOSTALLOC_PORTABLE
+        // (pinned for every context, so any encoder's upload takes the DMA
+        // path); the context is current (guard above).
+        check("cuMemHostAlloc", unsafe {
+            (self.api.mem_host_alloc)(&mut ptr, bytes, 1)
+        })?;
+        let Some(ptr) = NonNull::new(ptr.cast::<S>()) else {
+            return Err(Error::Cuda {
+                call: "cuMemHostAlloc",
+                // CUDA_ERROR_OUT_OF_MEMORY: success with no memory.
+                code: 2,
+            });
+        };
+        // Owned from here: dropping `buffer` frees the memory.
+        let buffer = PinnedBuffer {
+            ptr,
+            len,
+            cuda: Arc::clone(self),
+        };
+        // SAFETY: `ptr` points at `bytes` writable bytes just allocated and
+        // owned by nobody else; page-locked host memory is ordinary CPU
+        // memory, aligned to a page (so to any `Sample`). Zeroing it makes
+        // every sample initialised before a slice is ever made of it.
+        unsafe { core::ptr::write_bytes(ptr.as_ptr().cast::<u8>(), 0, bytes) };
+        Ok(buffer)
+    }
+}
+
+impl CudaContext {
+    /// Creates a non-blocking stream on this context (it does not wait on
+    /// the legacy default stream).
+    pub(crate) fn create_stream(self: &Arc<Self>) -> Result<Stream, Error> {
+        let _current = self.make_current()?;
+        let mut handle: CuStream = core::ptr::null_mut();
+        // SAFETY: writes one handle through a pointer to a live local; flag 1
+        // is CU_STREAM_NON_BLOCKING; the context is current (guard above).
+        check("cuStreamCreate", unsafe {
+            (self.api.stream_create)(&mut handle, 1)
+        })?;
+        Ok(Stream {
+            handle: Box::new(handle),
+            cuda: Arc::clone(self),
+        })
+    }
+}
+
+/// A CUDA stream of a [`CudaContext`]. Destroyed on drop.
+pub(crate) struct Stream {
+    /// Boxed so its address is stable: NVENC takes a pointer to the handle.
+    handle: Box<CuStream>,
+    cuda: Arc<CudaContext>,
+}
+
+impl Stream {
+    /// The stream handle.
+    pub(crate) fn handle(&self) -> CuStream {
+        *self.handle
+    }
+
+    /// A pointer to the handle, as `nvEncSetIOCudaStreams` takes it; valid
+    /// for as long as the stream lives.
+    pub(crate) fn handle_ptr(&self) -> *mut c_void {
+        let ptr: *const CuStream = &*self.handle;
+        ptr.cast_mut().cast()
+    }
+
+    /// Waits until everything queued on the stream has finished.
+    pub(crate) fn synchronize(&self) -> Result<(), Error> {
+        let _current = self.cuda.make_current()?;
+        // SAFETY: a live stream of a live context, which is current.
+        let code = time(Stage::UploadWait, || unsafe {
+            (self.cuda.api.stream_synchronize)(*self.handle)
+        });
+        check("cuStreamSynchronize", code)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _current = self.cuda.make_current();
+        // SAFETY: the handle came from `cuStreamCreate` on this context,
+        // which `self.cuda` keeps alive, and is destroyed only here. Work
+        // still queued on it completes first (the API's documented
+        // behaviour for `cuStreamDestroy`).
+        unsafe {
+            (self.cuda.api.stream_destroy)(*self.handle);
+        }
+    }
+}
+
+impl core::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stream").finish_non_exhaustive()
+    }
+}
+
+/// Page-locked ("pinned") host memory for frames: a slice of samples (`u8`
+/// for NV12, `u16` for P010) that the GPU reads by DMA, without the staging
+/// copy the driver makes from ordinary memory. It lowers per-frame latency
+/// with an output delay of 0; see
+/// [`Encoder::alloc_pinned_frame`](crate::Encoder::alloc_pinned_frame).
+///
+/// Made by [`Encoder::alloc_pinned_frame`](crate::Encoder::alloc_pinned_frame);
+/// it dereferences to `[S]`, so `Frame::from_nv12(&buffer, ...)` takes it as
+/// is. Page-locked memory is a limited system resource: allocate a few
+/// buffers and reuse them, not one per frame. Freed (`cuMemFreeHost`) on
+/// drop; it keeps the CUDA context alive until then, so it may outlive the
+/// encoder that made it.
+pub struct PinnedBuffer<S: Sample = u8> {
+    ptr: NonNull<S>,
+    len: usize,
+    cuda: Arc<CudaContext>,
+}
+
+// SAFETY: the buffer owns its memory outright (nothing else holds the
+// pointer), like a `Box<[S]>`; `S` is `u8` or `u16`; the context handle is
+// `Send + Sync`, and `cuMemFreeHost` may be called from any thread.
+unsafe impl<S: Sample> Send for PinnedBuffer<S> {}
+// SAFETY: `&PinnedBuffer` gives only `&[S]`, as `&Box<[S]>` does.
+unsafe impl<S: Sample> Sync for PinnedBuffer<S> {}
+
+impl<S: Sample> core::ops::Deref for PinnedBuffer<S> {
+    type Target = [S];
+    fn deref(&self) -> &[S] {
+        // SAFETY: `ptr` points at `len` initialised samples (zeroed at
+        // allocation), owned by `self` and alive until `drop`; the borrow
+        // cannot outlive `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<S: Sample> core::ops::DerefMut for PinnedBuffer<S> {
+    fn deref_mut(&mut self) -> &mut [S] {
+        // SAFETY: as in `deref`, and `&mut self` makes the borrow unique.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<S: Sample> Drop for PinnedBuffer<S> {
+    fn drop(&mut self) {
+        // If the context cannot be made current the free may fail; nothing
+        // can be reported from `drop`, and the context frees its pinned
+        // memory when it is destroyed.
+        let _current = self.cuda.make_current();
+        // SAFETY: `ptr` came from `cuMemHostAlloc` on this context, which
+        // `self.cuda` keeps alive, and is freed only here; no slice of it
+        // outlives `self`.
+        unsafe {
+            (self.cuda.api.mem_free_host)(self.ptr.as_ptr().cast());
+        }
+    }
+}
+
+impl<S: Sample> core::fmt::Debug for PinnedBuffer<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PinnedBuffer")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for CudaContext {
     fn drop(&mut self) {
         // SAFETY: `self.context` came from `cuCtxCreate_v2`, is destroyed
@@ -479,6 +704,7 @@ impl DeviceBuffer<'_> {
         dst_row: usize,
         width_bytes: usize,
         rows: usize,
+        stream: Option<&Stream>,
     ) -> Result<(), Error> {
         // SAFETY: a `Sample` is `u8` or `u16` (the trait is sealed): plain
         // integers with no padding and no invalid bit patterns, so their
@@ -517,9 +743,14 @@ impl DeviceBuffer<'_> {
         // (checked above), which stays borrowed for the whole synchronous
         // call. It writes rows `dst_row..dst_row + rows` of this buffer,
         // which exist and are at least `width_bytes` wide (checked above).
-        // The context that owns the buffer is current (guard above).
+        // The context that owns the buffer is current (guard above). With a
+        // stream the copy is queued; the caller synchronizes the stream
+        // before `src` stops being borrowed.
         let code = time(Stage::Upload, || unsafe {
-            (self.cuda.api.memcpy_2d)(&copy)
+            match stream {
+                Some(s) => (self.cuda.api.memcpy_2d_async)(&copy, s.handle()),
+                None => (self.cuda.api.memcpy_2d)(&copy),
+            }
         });
         check("cuMemcpy2D_v2", code)
     }
@@ -539,6 +770,7 @@ impl DeviceBuffer<'_> {
         pitch: usize,
         width_bytes: usize,
         luma_rows: usize,
+        stream: Option<&Stream>,
     ) -> Option<Result<(), Error>> {
         let chroma_rows = luma_rows / 2;
         let rows = luma_rows.checked_add(chroma_rows)?;
@@ -580,9 +812,14 @@ impl DeviceBuffer<'_> {
         // borrowed for the whole synchronous call; the bytes between the
         // end of a luma row and the next row are never read. Rows
         // `0..rows` of this buffer exist and are at least `width_bytes`
-        // wide (checked above). The context is current (guard above).
+        // wide (checked above). The context is current (guard above). With
+        // a stream the copy is queued; the caller synchronizes the stream
+        // before the slices stop being borrowed.
         let code = time(Stage::Upload, || unsafe {
-            (self.cuda.api.memcpy_2d)(&copy)
+            match stream {
+                Some(s) => (self.cuda.api.memcpy_2d_async)(&copy, s.handle()),
+                None => (self.cuda.api.memcpy_2d)(&copy),
+            }
         });
         Some(check("cuMemcpy2D_v2", code))
     }

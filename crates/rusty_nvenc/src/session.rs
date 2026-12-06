@@ -76,7 +76,8 @@ use crate::abi::{
 };
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
 use crate::config::{Config, Frame, PictureType, PixelFormat, RateControl, Sample};
-use crate::device::cuda::DeviceBuffer;
+use crate::device::cuda::{DeviceBuffer, Stream};
+
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
 
@@ -218,9 +219,6 @@ pub(crate) struct Initialized {
     pub(crate) lookahead: u32,
     /// The layout of the input frames.
     pub(crate) pixel_format: PixelFormat,
-    /// For AV1, the tile columns and rows of the final configuration, which
-    /// every picture's parameters repeat; `None` for the other codecs.
-    pub(crate) av1_tiles: Option<(u32, u32)>,
     #[cfg(feature = "fault-injection")]
     fault: Option<crate::config::Fault>,
 }
@@ -251,6 +249,27 @@ pub struct Session {
     /// Whether a picture has been submitted since the last end-of-stream:
     /// the driver may be holding inputs and output buffers.
     unflushed: Cell<bool>,
+    /// The per-picture parameters (3,360 bytes), built once when the encoder
+    /// is initialised with every field that stays the same for the session;
+    /// each picture writes only its own fields over it, instead of zeroing
+    /// and rebuilding the whole block per frame.
+    picture: RefCell<Box<NV_ENC_PIC_PARAMS>>,
+    /// The lock parameters (1,552 bytes), kept for the same reason: each lock
+    /// sets the buffer, and the driver overwrites every output field.
+    lock: RefCell<Box<NV_ENC_LOCK_BITSTREAM>>,
+    /// The CUDA stream uploads are queued on, also handed to the encoder as
+    /// its input and output stream (`nvEncSetIOCudaStreams`), so that its
+    /// reading of the input is ordered after the copy. `None`: synchronous
+    /// uploads. Dropped after the encoder is destroyed (fields drop after
+    /// `Drop for Session` runs).
+    stream: Option<Stream>,
+    /// A private non-blocking stream for the synchronous uploads of an
+    /// encoder with B-frames or lookahead (when `stream` is `None`): each
+    /// copy is queued on it and waited for at once. A plain `cuMemcpy2D` from ordinary memory first synchronizes
+    /// with the context's legacy default stream, so it waited behind the
+    /// encoder's queued work (measured: 0.6 to 1.45 ms per 1080p frame with
+    /// B-frames, against 0.3 ms without). `None`: plain synchronous copies.
+    copy_stream: Option<Stream>,
     cuda: Arc<CudaContext>,
     driver: Arc<Driver>,
 }
@@ -283,6 +302,10 @@ impl Session {
             initialized: None,
             current: RefCell::new(None),
             unflushed: Cell::new(false),
+            picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
+            lock: RefCell::new(Box::new(NV_ENC_LOCK_BITSTREAM::ZERO)),
+            stream: None,
+            copy_stream: None,
             cuda,
             driver,
         })
@@ -672,6 +695,24 @@ impl Session {
         let mut kept = kept;
         kept.params.encodeConfig = &mut *kept.config;
         *self.current.borrow_mut() = Some(kept);
+        {
+            // The fields every picture of the session shares.
+            let mut p = self.picture.borrow_mut();
+            **p = NV_ENC_PIC_PARAMS::ZERO;
+            p.version = abi::NV_ENC_PIC_PARAMS_VER;
+            p.inputWidth = config.width;
+            p.inputHeight = config.height;
+            p.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
+            if let Some((columns, rows)) = av1_tiles {
+                let mut av1 = abi::NV_ENC_PIC_PARAMS_AV1::ZERO;
+                av1.numTileColumns = columns;
+                av1.numTileRows = rows;
+                p.codecPicParams.av1PicParams = av1;
+            }
+            let mut l = self.lock.borrow_mut();
+            **l = NV_ENC_LOCK_BITSTREAM::ZERO;
+            l.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
+        }
         self.initialized = Some(Initialized {
             width: config.width,
             height: config.height,
@@ -679,11 +720,58 @@ impl Session {
             b_frames: interval.saturating_sub(1),
             lookahead,
             pixel_format: config.pixel_format,
-            av1_tiles,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
         });
         Ok(())
+    }
+
+    /// Queues uploads on a CUDA stream of the session's own, which is also
+    /// made the encoder's input and output stream, so that the copy overlaps
+    /// the map and submit calls. Only worth it when the encoder holds no
+    /// other picture: the encoder's own work goes on the same stream, so with
+    /// pictures in flight (B-frames, lookahead, an output delay) a copy
+    /// would queue behind their encoding. Uploads stay synchronous, which is
+    /// always correct, if either step fails.
+    pub(crate) fn use_upload_stream(&mut self) {
+        self.stream = self.open_io_stream();
+        if self.stream.is_none() {
+            self.use_copy_stream();
+        }
+    }
+
+    fn open_io_stream(&self) -> Option<Stream> {
+        let set = self.driver.functions().nvEncSetIOCudaStreams?;
+        let stream = self.cuda.create_stream().ok()?;
+        let _current = self.cuda.make_current().ok()?;
+        let handle = stream.handle_ptr();
+        // SAFETY: live, initialised session handle, context current. Both
+        // arguments point at the stream's handle, which stays at that
+        // address (boxed) and alive for as long as the session: the stream
+        // is a field of the session and drops only after the encoder is
+        // destroyed.
+        let status = unsafe { set(self.encoder.as_ptr(), handle, handle) };
+        Status(status).is_success().then_some(stream)
+    }
+
+    /// The stream uploads are queued on, if any.
+    pub(crate) fn upload_stream(&self) -> Option<&Stream> {
+        self.stream.as_ref()
+    }
+
+    /// Makes the private stream synchronous uploads are queued on (see
+    /// `copy_stream`). Without it they use plain synchronous copies.
+    pub(crate) fn use_copy_stream(&mut self) {
+        self.copy_stream = self.cuda.create_stream().ok();
+    }
+
+    /// Waits for a queued upload to finish reading the caller's frame.
+    /// Nothing to do with synchronous uploads.
+    pub(crate) fn finish_upload(&self) -> Result<(), Error> {
+        match &self.stream {
+            Some(stream) => stream.synchronize(),
+            None => Ok(()),
+        }
     }
 
     /// Changes the rate control of the running encoder in place
@@ -848,14 +936,13 @@ impl Session {
         output: NonNull<c_void>,
         picture: &Picture,
     ) -> Result<bool, Error> {
+        // Also the check that `initialize` has built the block.
+        #[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
         let init = self.initialized()?;
         let encode = entry!(self, nvEncEncodePicture)?;
-        // On the stack (3,360 bytes): a `Box` here was a heap allocation
-        // per frame.
-        let mut params = NV_ENC_PIC_PARAMS::ZERO;
-        params.version = abi::NV_ENC_PIC_PARAMS_VER;
-        params.inputWidth = init.width;
-        params.inputHeight = init.height;
+        // The session's prebuilt block (`initialize` filled in what every
+        // picture shares); only this picture's fields are written here.
+        let mut params = self.picture.borrow_mut();
         params.inputPitch = input.pitch;
         params.encodePicFlags = if picture.force_keyframe {
             abi::NV_ENC_PIC_FLAG_FORCEIDR.0 | abi::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS.0
@@ -870,13 +957,6 @@ impl Session {
         params.inputBuffer = input.mapped.as_ptr();
         params.outputBitstream = output.as_ptr();
         params.bufferFmt = input.format;
-        params.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
-        if let Some((columns, rows)) = init.av1_tiles {
-            let mut av1 = abi::NV_ENC_PIC_PARAMS_AV1::ZERO;
-            av1.numTileColumns = columns;
-            av1.numTileRows = rows;
-            params.codecPicParams.av1PicParams = av1;
-        }
 
         #[cfg(feature = "fault-injection")]
         match init.fault {
@@ -898,7 +978,7 @@ impl Session {
         // the buffer releases neither before the output is read or the
         // session is flushed.
         let status = time(Stage::Encode, || unsafe {
-            encode(self.encoder.as_ptr(), &mut params)
+            encode(self.encoder.as_ptr(), &mut **params)
         });
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
@@ -1027,21 +1107,46 @@ impl<'s> InputSurface<'s> {
             }
         };
         let row = width * bytes;
+        // Queued on the encoder's stream when it has one: the caller
+        // (`Encoder::submit`) waits for it before the frame's borrow ends.
+        // Otherwise on the private copy stream, waited for right here.
+        let session = self.session;
+        let (stream, wait_here) = match (session.upload_stream(), session.copy_stream.as_ref()) {
+            (Some(s), _) => (Some(s), None),
+            (None, Some(c)) => (Some(c), Some(c)),
+            (None, None) => (None, None),
+        };
+        self.copy_planes(frame, y_pitch, uv_pitch, row, height, stream)?;
+        match wait_here {
+            Some(c) => c.synchronize(),
+            None => Ok(()),
+        }
+    }
+
+    fn copy_planes<S: Sample>(
+        &mut self,
+        frame: &Frame<'_, S>,
+        y_pitch: usize,
+        uv_pitch: usize,
+        row: usize,
+        height: usize,
+        stream: Option<&Stream>,
+    ) -> Result<(), Error> {
         if y_pitch == uv_pitch {
             // One buffer holding the luma rows and then the chroma rows at
             // one pitch (what `Frame::from_nv12` and `from_p010` make):
             // one driver call for both planes instead of two.
             if let Some(result) = self
                 .buffer
-                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height)
+                .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height, stream)
             {
                 return result;
             }
         }
         self.buffer
-            .copy_rows_from_host(frame.y, y_pitch, 0, row, height)?;
+            .copy_rows_from_host(frame.y, y_pitch, 0, row, height, stream)?;
         self.buffer
-            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2)
+            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2, stream)
     }
 
     /// Maps the surface for encoding. The mapping owns the surface until it
@@ -1230,9 +1335,9 @@ impl<'s> BitstreamBuffer<'s> {
             });
         }
         let lock = entry!(self.session, nvEncLockBitstream)?;
-        // On the stack (1,552 bytes), not a heap allocation per frame.
-        let mut params = NV_ENC_LOCK_BITSTREAM::ZERO;
-        params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
+        // The session's prebuilt block (version set, `doNotWait` and the
+        // other inputs zero); the driver overwrites every output field.
+        let mut params = self.session.lock.borrow_mut();
         params.outputBitstream = self.buffer.as_ptr();
         let _current = self.session.cuda.make_current()?;
         // SAFETY: live session handle, context current. `params` is a live
@@ -1241,7 +1346,7 @@ impl<'s> BitstreamBuffer<'s> {
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
         let status = time(Stage::Lock, || unsafe {
-            lock(self.session.encoder.as_ptr(), &mut params)
+            lock(self.session.encoder.as_ptr(), &mut **params)
         });
         self.session.check("nvEncLockBitstream", status)?;
         // The picture is out: the driver is done with this buffer and with

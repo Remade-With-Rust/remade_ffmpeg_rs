@@ -121,6 +121,7 @@
 //! | `CudaContext` | yes | yes | CUDA contexts are made current per thread, around each call |
 //! | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 //! | [`Encoder`] | yes | no | it owns a session and everything made from it |
+//! | `PinnedBuffer` | yes | yes | owned page-locked memory, like a `Box<[S]>` |
 //!
 //! No CUDA context is ever left current on a thread: each driver call pushes
 //! the context and pops it again, so it does not matter which thread
@@ -202,7 +203,7 @@ pub use version::ApiVersion;
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
 ))]
-pub use device::cuda::CudaContext;
+pub use device::cuda::{CudaContext, PinnedBuffer};
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")

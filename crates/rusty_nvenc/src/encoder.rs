@@ -25,7 +25,7 @@ use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, RateControl
 use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::timestamps::DecodeTimestamps;
-use crate::{CudaContext, Driver, Error};
+use crate::{CudaContext, Driver, Error, PinnedBuffer};
 
 /// Input surfaces kept beyond what the driver can hold at once, so that a
 /// caller who collects packets a little late does not stall.
@@ -190,11 +190,23 @@ impl Encoder {
         }
         session.initialize(config)?;
         let init = *session.initialized()?;
+        let output_delay = config.effective_output_delay() as usize;
+        // One picture at a time (the low-latency shape): the upload can go
+        // on the encoder's stream without queueing behind other pictures.
+        if output_delay == 0 && init.b_frames == 0 && init.lookahead == 0 {
+            session.use_upload_stream();
+        } else if init.b_frames > 0 || init.lookahead > 0 {
+            // With pictures held back for reordering, a plain copy from
+            // ordinary memory waits behind their queued encoding; the
+            // private stream does not. Without them the plain copy is
+            // faster (it returns once the driver has staged the frame),
+            // measured both ways at 1080p.
+            session.use_copy_stream();
+        }
 
         // The driver can hold one frame per B-frame and per lookahead frame
         // before it must emit; plus the frame being submitted, plus spares.
         // The output delay keeps that many announced pictures on top.
-        let output_delay = config.effective_output_delay() as usize;
         let slot_count =
             init.b_frames as usize + init.lookahead as usize + 1 + output_delay + SPARE_SLOTS;
 
@@ -284,6 +296,52 @@ impl Encoder {
     #[must_use]
     pub fn input_pitch(&self) -> u32 {
         self.input_pitch
+    }
+
+    /// Allocates page-locked ("pinned") host memory for one frame of this
+    /// encoder: `width * height * 3 / 2` samples, zeroed, tightly packed
+    /// (the luma rows then the chroma rows, `width` samples apart), which is
+    /// the layout [`Frame::from_nv12`] and [`Frame::from_p010`] take.
+    ///
+    /// Frames in pinned memory go to the GPU by DMA, without the staging copy
+    /// the driver makes from ordinary memory. It is a latency feature: with
+    /// an output delay of 0 (the low-latency tunings) the copy overlaps the
+    /// submit and each packet comes back sooner. With frames kept in flight
+    /// it does not raise throughput: a copy from ordinary memory returns once
+    /// the driver has staged it, a copy from pinned memory once it has
+    /// arrived. Write (or capture) each frame into one of a few such buffers
+    /// and reuse them; page-locked memory is a limited system resource, so do
+    /// not allocate one per frame.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame};
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// let mut encoder = Encoder::new(&Config::hevc(1920, 1080))?;
+    /// let mut buffer = encoder.alloc_pinned_frame::<u8>()?;
+    /// for i in 0..60 {
+    ///     buffer.fill(128); // the frame's NV12 samples go here
+    ///     let frame = Frame::from_nv12(&buffer, 1920, 1080, i)?;
+    ///     if let Some(packet) = encoder.encode(&frame)? {
+    ///         encoder.recycle_packet(packet);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidFrame`]: `S` is not the encoder's sample type
+    ///   (`u8` for NV12, `u16` for P010).
+    /// - [`Error::Cuda`]: the allocation failed.
+    pub fn alloc_pinned_frame<S: Sample>(&self) -> Result<PinnedBuffer<S>, Error> {
+        if S::FORMAT != self.pixel_format {
+            return Err(Error::InvalidFrame {
+                reason: "the buffer's sample type is not the encoder's pixel format",
+            });
+        }
+        let samples = self.width as usize * self.height as usize * 3 / 2;
+        self.session().cuda().alloc_pinned(samples)
     }
 
     /// How many frames [`send_frame`](Encoder::send_frame) can take before
@@ -471,25 +529,38 @@ impl Encoder {
         // of one each. If it fails, each call pushes (and reports) on its
         // own, as without it.
         let _current = surface.session().cuda().make_current().ok();
-        if let Err(e) = surface.upload(frame) {
-            slot.idle = Some(surface);
-            return Err(e);
-        }
-        let mapped = match surface.map() {
-            Ok(mapped) => mapped,
-            Err((e, surface)) => {
+        let session = surface.session();
+        let uploaded = surface.upload(frame);
+        let submitted = match uploaded {
+            Err(e) => {
                 slot.idle = Some(surface);
-                return Err(e);
-            }
-        };
-        match slot.output.submit(mapped, picture) {
-            Ok(output_ready) => Ok(output_ready),
-            Err((e, mapped)) => {
-                // The driver refused the picture, so it holds nothing.
-                slot.idle = mapped.unmap();
                 Err(e)
             }
-        }
+            // The map and the submit are made while a queued upload is
+            // still copying: the encoder reads the input on the same stream,
+            // after the copy.
+            Ok(()) => match surface.map() {
+                Err((e, surface)) => {
+                    slot.idle = Some(surface);
+                    Err(e)
+                }
+                Ok(mapped) => match slot.output.submit(mapped, picture) {
+                    Ok(output_ready) => Ok(output_ready),
+                    Err((e, mapped)) => {
+                        // The driver refused the picture, so it holds nothing.
+                        slot.idle = mapped.unmap();
+                        Err(e)
+                    }
+                },
+            },
+        };
+        // The frame is borrowed only until this returns: whatever happened
+        // above, a queued copy must have finished reading it by then.
+        // A failed wait means a broken CUDA context, which copies nothing
+        // more; after a successful submit the picture is the driver's and
+        // must be booked as sent, so the next call reports the failure.
+        let _ = session.finish_upload();
+        submitted
     }
 
     /// Takes the next encoded picture, if one is due. Blocks only for as
@@ -677,6 +748,14 @@ impl Encoder {
     ///
     /// The errors of the two calls it makes.
     pub fn encode<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<Option<Packet>, Error> {
+        // One context push for the whole frame, send and receive, instead of
+        // one for each half: the guards inside nest and push nothing.
+        //
+        // SAFETY: the session lives, unmoved, until `Encoder::drop` (see
+        // `with_session`); the guard borrowing it drops at the end of this
+        // call, long before.
+        let session: &Session = unsafe { self.session.as_ref() };
+        let _current = session.cuda().make_current().ok();
         self.send_frame(frame)?;
         self.receive_packet()
     }
