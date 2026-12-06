@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.5.0...rusty_nvenc-v0.6.0) - 2026-12-06
+
+### Highlights
+
+- **Faster than FFmpeg's NVENC encoders in 6 of 7 measured 1080p cells on native Windows, at parity in the seventh.** Quiet GPU, RTX 4060 Laptop, driver 616.64, FFmpeg 9.1, whole process pinned to one CPU, with an FFmpeg/FFmpeg null arm. Wall time against FFmpeg's: H.264/HEVC/AV1 at P1 0.69/0.65/0.59, HEVC and AV1 at P4 with B-frames 0.70/0.71, HEVC ULL CBR at output delay 0 against FFmpeg `-delay 0` 0.76. Each of those won every round. H.264 P4 with B-frames came out at 1.01 (null arm 0.99 to 1.03): the encoder engine is the limit there for every arm (506 to 510 fps), and this release cuts our CPU in that cell from 1.19 to 0.65 of FFmpeg's.
+- **Lower low-latency tail.** The #304 configuration (HEVC 1080p60, CBR, one-frame VBV, ULL, P1, output delay 0), flat out, p50/p99: 1.48/1.91 ms in 0.5.0, 1.48/1.82 ms with frames in a `Vec`, and 1.40/1.70 ms with frames in a `PinnedBuffer`.
+- 0.5.0's README compared our output delay 0 against FFmpeg's default pipelining (1.59 times). That was not like for like and has been replaced by the same-delay cell.
+
 ### Added
 
 - **New API: `Encoder::alloc_pinned_frame::<S>()` and `PinnedBuffer<S>`**: page-locked ("pinned") host memory (`cuMemHostAlloc`) for one frame, zeroed, in the layout `Frame::from_nv12` and `Frame::from_p010` take. The GPU reads frames written there by DMA, without the staging copy the driver makes from ordinary memory, which lowers per-frame latency with an output delay of 0 (the copy also overlaps the submit, below). It is not a throughput feature: with frames in flight a copy from ordinary memory returns once the driver has staged it, so an ordinary `Vec` is as fast (measured 1.05 to 1.09 times slower with pinned frames at P1, delay 2). It dereferences to `[S]`, is `Send + Sync`, and keeps the CUDA context alive, so it may outlive its encoder. Allocate a few and reuse them.
@@ -16,10 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Low-latency uploads overlap the submit.** With one picture in flight at a time (output delay 0, no B-frames, no lookahead: the ultra-low-latency shape), the frame is copied on a CUDA stream of the session's own, which is also the encoder's input stream (`nvEncSetIOCudaStreams`), so the copy runs while the picture is mapped and submitted; `send_frame` waits for the copy before it returns, so the frame is still free to reuse afterwards. Other configurations copy synchronously as before: there the encoder's queued work would hold the copy back. Falls back to synchronous copies if the stream cannot be set.
+- **With B-frames or lookahead, uploads go through a private non-blocking CUDA stream.** A plain `cuMemcpy2D` from ordinary memory first synchronizes with the context's legacy stream, so it waited behind the encoder's queued pictures: 0.6 to 1.45 ms per 1080p frame at H.264 P4 with two B-frames. On a private `CU_STREAM_NON_BLOCKING` stream, waited for at once, it is 0.19 ms plus 0.13 ms of waiting. Without B-frames the plain copy stays, because it is faster there (it returns once the driver has staged the frame); both ways were measured.
 - `encode` makes one CUDA context push for the whole call instead of one for `send_frame` and one for `receive_packet` (two driver calls fewer per frame).
 - The per-picture parameters (`NV_ENC_PIC_PARAMS`, 3,360 bytes) and the lock parameters (`NV_ENC_LOCK_BITSTREAM`, 1,552 bytes) are built once per session; each frame writes only its own fields instead of zeroing and refilling both blocks.
 
-No byte of any stream changes: byte-identical to FFmpeg 9.1 (Windows, driver 616.64) in 13 cells, H.264/HEVC/AV1, P1/P4/P6/P7, NV12 and P010, constant QP and ultra-low-latency CBR, from ordinary and from pinned memory.
+No byte of any stream changes: byte-identical to FFmpeg 9.1 (Windows, driver 616.64) in 13 cells, H.264/HEVC/AV1, P1/P4/P6/P7, NV12 and P010, constant QP and ultra-low-latency CBR, from ordinary and from pinned memory. Hardware suite 45 of 45 on Windows.
 
 ## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.4.0...rusty_nvenc-v0.5.0) - 2026-12-05
 

@@ -195,7 +195,12 @@ impl Encoder {
         // on the encoder's stream without queueing behind other pictures.
         if output_delay == 0 && init.b_frames == 0 && init.lookahead == 0 {
             session.use_upload_stream();
-        } else {
+        } else if init.b_frames > 0 || init.lookahead > 0 {
+            // With pictures held back for reordering, a plain copy from
+            // ordinary memory waits behind their queued encoding; the
+            // private stream does not. Without them the plain copy is
+            // faster (it returns once the driver has staged the frame),
+            // measured both ways at 1080p.
             session.use_copy_stream();
         }
 

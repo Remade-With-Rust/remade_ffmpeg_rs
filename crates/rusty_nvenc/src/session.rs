@@ -263,9 +263,9 @@ pub struct Session {
     /// uploads. Dropped after the encoder is destroyed (fields drop after
     /// `Drop for Session` runs).
     stream: Option<Stream>,
-    /// A private non-blocking stream for the synchronous uploads (when
-    /// `stream` is `None`): each copy is queued on it and waited for at
-    /// once. A plain `cuMemcpy2D` from ordinary memory first synchronizes
+    /// A private non-blocking stream for the synchronous uploads of an
+    /// encoder with B-frames or lookahead (when `stream` is `None`): each
+    /// copy is queued on it and waited for at once. A plain `cuMemcpy2D` from ordinary memory first synchronizes
     /// with the context's legacy default stream, so it waited behind the
     /// encoder's queued work (measured: 0.6 to 1.45 ms per 1080p frame with
     /// B-frames, against 0.3 ms without). `None`: plain synchronous copies.
