@@ -1,7 +1,8 @@
 //! Side-by-side of three ways to take packets: owned
 //! (`receive_packet`), owned and recycled (`recycle_packet`), and borrowed
 //! (`receive_packet_with`), each feeding the same caller sink: discard,
-//! an in-memory mux buffer, or a file in /dev/shm. Counting allocator and
+//! an in-memory mux buffer, or a file in the temporary directory (set
+//! `TMPDIR=/dev/shm` on Linux for a RAM disk, `TMP` on Windows). Counting allocator and
 //! `encode_loop` as in `nvenc_census`.
 //!
 //! ```text
@@ -211,7 +212,10 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
         kind: args.sink,
         stream: Vec::with_capacity(32 << 20),
         file: (args.sink == SinkKind::File).then(|| {
-            std::fs::File::create(format!("/dev/shm/nvborrow-{}.out", std::process::id())).unwrap()
+            std::fs::File::create(
+                std::env::temp_dir().join(format!("nvborrow-{}.out", std::process::id())),
+            )
+            .unwrap()
         }),
         packets: 0,
         bytes: 0,
@@ -237,7 +241,9 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
     #[allow(clippy::drop_non_drop)]
     drop(encoder);
     if args.sink == SinkKind::File {
-        let _ = std::fs::remove_file(format!("/dev/shm/nvborrow-{}.out", std::process::id()));
+        let _ = std::fs::remove_file(
+            std::env::temp_dir().join(format!("nvborrow-{}.out", std::process::id())),
+        );
     }
     let per = |n: u64| n as f64 / counted as f64;
     println!(
@@ -270,7 +276,10 @@ fn run<S: rusty_nvenc::Sample>(args: &Args, frames: &[Frame<'_, S>]) {
 fn parse() -> Args {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: nvenc_census <clip> <w> <h> <frames> [options]");
+        eprintln!(
+            "usage: nvenc_borrow <clip> <w> <h> <frames> --mode owned|recycle|borrowed \
+             --sink discard|mux|file [--verify] [census options]"
+        );
         std::process::exit(2);
     }
     let (width, height): (u32, u32) = (a[2].parse().unwrap(), a[3].parse().unwrap());

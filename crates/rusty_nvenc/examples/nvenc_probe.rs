@@ -40,7 +40,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 fn session(driver: Driver, all: bool) {
     use std::sync::Arc;
 
@@ -137,7 +140,10 @@ fn session(driver: Driver, all: bool) {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 fn session(_driver: Driver, _all: bool) {
     println!("session: not probed on this target");
 }

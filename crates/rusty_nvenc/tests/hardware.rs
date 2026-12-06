@@ -10,14 +10,17 @@
 //! The negative controls need the `fault-injection` feature; without it they
 //! are not built.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 
 use std::sync::Arc;
 
 use rusty_nvenc::abi;
 use rusty_nvenc::{
-    BufferFormat, Codec, Config, CudaContext, Driver, Encoder, EntropyCoding, Error, Frame, Packet,
-    PictureType, PixelFormat, Preset, Profile, RateControl, Sample, Session,
+    Bitrate, BufferFormat, Codec, Config, CudaContext, Driver, Encoder, EntropyCoding, Error,
+    Frame, Packet, PictureType, PixelFormat, Preset, Profile, RateControl, Sample, Session,
 };
 
 const WIDTH: u32 = 640;
@@ -2524,4 +2527,170 @@ fn av1_configurations_refused_are_typed_errors() {
         many_b.b_frames = Some(8);
         assert!(unsupported(&many_b));
     }
+}
+
+/// Issue #304's acceptance configuration: HEVC at a target bitrate under CBR
+/// with a one-frame VBV, preset P1, ultra-low-latency tuning, an infinite
+/// GOP, no B-frames, zero reorder delay.
+fn low_latency_hevc(bitrate: u32) -> Config {
+    let mut c = Config::hevc(WIDTH, HEIGHT);
+    c.preset = Preset::P1;
+    c.tuning = rusty_nvenc::Tuning::UltraLowLatency;
+    let mut b = Bitrate::new(bitrate);
+    b.vbv_buffer_size = b.one_frame_vbv(c.frame_rate);
+    c.rate_control = RateControl::Cbr(b);
+    c.gop_length = Some(Config::INFINITE_GOP);
+    c.b_frames = Some(0);
+    c.zero_reorder_delay = Some(true);
+    c
+}
+
+/// The acceptance case end to end: every `encode` call returns its own
+/// packet, keyframes come exactly where asked and nowhere else, no non-key
+/// picture exceeds the one-frame VBV, and the stream decodes, also from each
+/// forced IDR on.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn low_latency_hevc_with_idr_on_demand() {
+    let config = low_latency_hevc(1_500_000);
+    let vbv = config
+        .rate_control
+        .bitrate()
+        .and_then(|b| b.vbv_buffer_size)
+        .expect("a VBV");
+    assert_eq!(vbv, 50_000, "1.5 Mbit/s at 30 fps");
+    let source = clip(40);
+    let forced = [9usize, 23];
+    let mut encoder = Encoder::new(&config).expect("encoder");
+    assert_eq!(
+        (
+            encoder.gop_length(),
+            encoder.b_frames(),
+            encoder.output_delay()
+        ),
+        (Config::INFINITE_GOP, 0, 0)
+    );
+    let mut packets = Vec::new();
+    for (i, data) in source.iter().enumerate() {
+        let mut frame = frame_of(data, i as u64);
+        frame.force_keyframe = forced.contains(&i);
+        let p = encoder
+            .encode(&frame)
+            .expect("encode")
+            .expect("a packet for every frame at output delay 0");
+        assert_eq!(p.frame_index as usize, i, "packets in input order");
+        packets.push(p);
+    }
+    encoder.finish().expect("finish");
+    assert!(encoder.receive_packet().expect("drain").is_none());
+    for p in &packets {
+        let i = p.frame_index as usize;
+        let want_key = i == 0 || forced.contains(&i);
+        assert_eq!(p.keyframe, want_key, "frame {i}");
+        assert_eq!(p.picture_type == PictureType::Idr, want_key, "frame {i}");
+        let types = hevc_nal_types(&p.data);
+        assert_eq!(
+            types.iter().any(|t| HEVC_IDR.contains(t)),
+            want_key,
+            "frame {i}: {types:?}"
+        );
+    }
+    // NVENC does not hold pictures strictly inside a one-frame buffer
+    // (keyframes overshoot it by design, P pictures by a few per cent once
+    // the rate controller reaches the target; FFmpeg's stream is the same
+    // bytes). A buffer that was ignored would show as pictures at several
+    // times its size.
+    let worst = packets
+        .iter()
+        .filter(|p| !p.keyframe)
+        .map(|p| p.data.len() * 8)
+        .max()
+        .expect("non-key pictures");
+    println!("largest non-key picture: {worst} bits, VBV {vbv}");
+    assert!(
+        worst as f64 <= 1.5 * f64::from(vbv),
+        "{worst} bits, VBV {vbv}"
+    );
+    let wide = widen(&source);
+    let (n, depth, luma, _) = hevc_decode_and_score(&stream(&packets), &wide);
+    assert_eq!((n, depth), (source.len(), 8));
+    assert!(luma > 25.0, "luma {luma:.2} dB");
+    for &k in &forced {
+        let (n, _, luma, _) = hevc_decode_and_score(&stream(&packets[k..]), &wide[k..]);
+        assert_eq!(n, source.len() - k, "decoding from the IDR at {k}");
+        assert!(luma > 25.0, "from {k}: luma {luma:.2} dB");
+    }
+}
+
+/// `Encoder::reconfigure` changes the bitrate in place: no new session, no
+/// keyframe at the switch, and the stream spends more after a raise.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn reconfigure_changes_the_bitrate_in_place() {
+    let source = clip(60);
+    let mut encoder = Encoder::new(&low_latency_hevc(400_000)).expect("encoder");
+    let mut sizes = Vec::new();
+    for (i, data) in source.iter().enumerate() {
+        if i == 30 {
+            let mut b = Bitrate::new(3_000_000);
+            b.vbv_buffer_size = b.one_frame_vbv((30, 1));
+            encoder
+                .reconfigure(RateControl::Cbr(b))
+                .expect("reconfigure");
+        }
+        let p = encoder
+            .encode(&frame_of(data, i as u64))
+            .expect("encode")
+            .expect("packet");
+        assert_eq!(p.keyframe, i == 0, "frame {i}: no keyframe at the switch");
+        sizes.push(p.data.len());
+    }
+    // Leave the first frames (the IDR, the rate controller settling) and
+    // the frames right after the switch out of the comparison.
+    let before: usize = sizes[10..30].iter().sum();
+    let after: usize = sizes[40..60].iter().sum();
+    println!("20 frames before: {before} bytes, after: {after} bytes");
+    assert!(after > 2 * before, "before {before}, after {after}");
+
+    // A constant QP is not a reconfiguration this method makes, and a bad
+    // bitrate is refused before the driver sees it; the encoder goes on.
+    assert!(matches!(
+        encoder.reconfigure(RateControl::const_qp(30)),
+        Err(Error::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        encoder.reconfigure(RateControl::cbr(0)),
+        Err(Error::InvalidConfig { .. })
+    ));
+    assert!(encoder
+        .encode(&frame_of(&source[0], 99))
+        .expect("encode")
+        .is_some());
+    encoder.finish().expect("finish");
+    assert!(matches!(
+        encoder.reconfigure(RateControl::cbr(1_000_000)),
+        Err(Error::InvalidCall { .. })
+    ));
+}
+
+/// Variable bitrate with a ceiling holds roughly to its average and decodes.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn vbr_with_a_ceiling_encodes_and_decodes() {
+    let source = clip(60);
+    let mut config = low_latency_hevc(1_000_000);
+    let mut b = Bitrate::new(1_000_000);
+    b.max = Some(2_000_000);
+    b.vbv_buffer_size = Some(200_000);
+    config.rate_control = RateControl::Vbr(b);
+    config.tuning = rusty_nvenc::Tuning::LowLatency;
+    let packets = encode(&config, &source).expect("encode");
+    assert_eq!(packets.len(), source.len());
+    let (n, _, luma, _) = hevc_decode_and_score(&stream(&packets), &widen(&source));
+    assert_eq!(n, source.len());
+    assert!(luma > 25.0, "luma {luma:.2} dB");
+    let bits: usize = packets[1..].iter().map(|p| p.data.len() * 8).sum();
+    let rate = bits as f64 * 30.0 / (packets.len() - 1) as f64;
+    println!("VBR: {rate:.0} bit/s for a 1 Mbit/s average, 2 Mbit/s ceiling");
+    assert!(rate < 2_000_000.0 * 1.1, "{rate}");
 }

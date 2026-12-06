@@ -14,7 +14,9 @@
 //! and dropped inside the loop as well.
 //!
 //! It prints, at checkpoints: resident set size, open file descriptors and
-//! memory mappings of this process (from `/proc/self`), and used GPU memory
+//! memory mappings of this process (from `/proc/self`; on Windows the
+//! working set, the open handle count and the private commit in MiB), and
+//! used GPU memory
 //! twice: total minus free from `cuMemGetInfo`, and `memory.used` from
 //! `nvidia-smi` if it is installed. Both GPU numbers cover the whole device
 //! and so include other processes. The last lines compare the second half
@@ -34,15 +36,21 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+)))]
 fn main() -> ExitCode {
-    println!("the leak gate runs on Linux x86-64 only");
+    println!("the leak gate runs on Linux x86-64 and Windows x86-64 only");
     ExitCode::from(2)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 fn main() -> ExitCode {
-    match linux::run() {
+    match imp::run() {
         Ok(code) => code,
         Err(e) => {
             println!("ERROR: {e}");
@@ -51,8 +59,11 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod linux {
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+mod imp {
     use std::process::ExitCode;
     use std::sync::Arc;
 
@@ -62,6 +73,7 @@ mod linux {
     const HEIGHT: u32 = 720;
 
     /// Resident set size of this process in kibibytes.
+    #[cfg(target_os = "linux")]
     fn rss_kib() -> u64 {
         std::fs::read_to_string("/proc/self/status")
             .ok()
@@ -74,14 +86,85 @@ mod linux {
     }
 
     /// Open file descriptors of this process.
+    #[cfg(target_os = "linux")]
     fn fds() -> usize {
         std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
     }
 
     /// Memory mappings of this process.
+    #[cfg(target_os = "linux")]
     fn maps() -> usize {
         std::fs::read_to_string("/proc/self/maps").map_or(0, |s| s.lines().count())
     }
+
+    /// The Windows instruments: working set for resident memory, the
+    /// process's open handle count for file descriptors, and private commit
+    /// (in MiB) in the `maps` column. Declared by hand, like the crate's
+    /// loader; all three live in `kernel32.dll`.
+    #[cfg(target_os = "windows")]
+    mod win {
+        use core::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            PageFaultCount: u32,
+            PeakWorkingSetSize: usize,
+            WorkingSetSize: usize,
+            QuotaPeakPagedPoolUsage: usize,
+            QuotaPagedPoolUsage: usize,
+            QuotaPeakNonPagedPoolUsage: usize,
+            QuotaNonPagedPoolUsage: usize,
+            PagefileUsage: usize,
+            PeakPagefileUsage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+            fn GetProcessHandleCount(process: *mut c_void, count: *mut u32) -> i32;
+        }
+
+        fn counters() -> ProcessMemoryCounters {
+            let mut c = ProcessMemoryCounters {
+                cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the pseudo-handle of the current process is always
+            // valid; `c` is a live, writable PROCESS_MEMORY_COUNTERS whose
+            // size is passed in `cb`. On failure `c` stays zeroed.
+            unsafe {
+                K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
+            }
+            c
+        }
+
+        pub fn rss_kib() -> u64 {
+            (counters().WorkingSetSize / 1024) as u64
+        }
+
+        pub fn handles() -> usize {
+            let mut n = 0u32;
+            // SAFETY: as above; writes one DWORD into a live local.
+            unsafe {
+                GetProcessHandleCount(GetCurrentProcess(), &mut n);
+            }
+            n as usize
+        }
+
+        pub fn commit_mib() -> usize {
+            counters().PagefileUsage / (1024 * 1024)
+        }
+    }
+    #[cfg(target_os = "windows")]
+    use win::{commit_mib as maps, handles as fds, rss_kib};
 
     #[derive(Clone, Copy)]
     struct Sample {

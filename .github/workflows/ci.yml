@@ -58,6 +58,23 @@ jobs:
       # to a hard gate is a tracked follow-up cleanup.
       - run: cargo clippy --workspace --exclude rff-ui --all-targets
 
+  # rusty_nvenc encodes natively on Windows x86-64 (its own loader, nvcuda.dll).
+  # The runner has no GPU: the hardware tests are `#[ignore]`d and skip, as on
+  # Linux CI; what runs is the build of every target (examples included),
+  # clippy as a hard gate, the ABI/config/loader unit tests, and the loader's
+  # no-driver and planted-DLL tests against the real Windows loader.
+  nvenc-windows:
+    name: rusty_nvenc (windows x86-64, no GPU)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rusty_nvenc --all-targets --features fault-injection --locked -- -D warnings
+      - run: cargo test -p rusty_nvenc --features fault-injection --locked --no-fail-fast
+
   # `cargo install rff-cli --no-default-features` must build on a machine with
   # no NASM (issue #172). No setup-nasm step here on purpose: the job fails if
   # anything in that graph still reaches for the assembler, and it fails before

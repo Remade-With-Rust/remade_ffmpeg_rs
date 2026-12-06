@@ -61,7 +61,7 @@
 //! reads: a union member the driver filled in, and the bytes of a locked
 //! bitstream.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::{c_int, c_void, CStr};
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
@@ -71,10 +71,11 @@ use crate::abi::{
     self, Zeroed, GUID, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS_PARAM,
     NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_INITIALIZE_PARAMS, NV_ENC_LOCK_BITSTREAM,
     NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_PIC_PARAMS,
-    NV_ENC_PRESET_CONFIG, NV_ENC_REGISTER_RESOURCE, NV_ENC_SEQUENCE_PARAM_PAYLOAD,
+    NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTER_RESOURCE,
+    NV_ENC_SEQUENCE_PARAM_PAYLOAD,
 };
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
-use crate::config::{Config, Frame, PictureType, PixelFormat, Sample};
+use crate::config::{Config, Frame, PictureType, PixelFormat, RateControl, Sample};
 use crate::device::cuda::DeviceBuffer;
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
@@ -224,6 +225,14 @@ pub(crate) struct Initialized {
     fault: Option<crate::config::Fault>,
 }
 
+/// The initialisation parameters and the configuration they point at, kept
+/// together so the pointer stays valid: both are boxed, and
+/// `params.encodeConfig` points into `config`.
+struct Current {
+    params: Box<NV_ENC_INITIALIZE_PARAMS>,
+    config: Box<abi::NV_ENC_CONFIG>,
+}
+
 /// An open NVENC encode session on one GPU. Closed on drop.
 ///
 /// A session answers capability queries as soon as it is open. To encode,
@@ -235,6 +244,10 @@ pub(crate) struct Initialized {
 pub struct Session {
     encoder: NonNull<c_void>,
     initialized: Option<Initialized>,
+    /// The parameters the encoder runs with, as last handed to
+    /// `nvEncInitializeEncoder` or `nvEncReconfigureEncoder`: what a
+    /// reconfiguration starts from.
+    current: RefCell<Option<Current>>,
     /// Whether a picture has been submitted since the last end-of-stream:
     /// the driver may be holding inputs and output buffers.
     unflushed: Cell<bool>,
@@ -248,7 +261,10 @@ pub struct Session {
 // makes the context current around its driver call, and overlap is ruled out
 // because `Session` is not `Sync` (it holds a raw pointer and a `Cell`, and no
 // `Sync` impl is given), so moving it moves the only way to call into the
-// session. The other fields are plain data and `Arc`s of `Send + Sync` types.
+// session. The other fields are plain data, `Arc`s of `Send + Sync` types,
+// and `current`: boxed copies of the initialisation parameters whose one
+// raw pointer points into the other box, owned by the same field, which
+// moves with the session and is never shared.
 unsafe impl Send for Session {}
 
 impl Session {
@@ -265,6 +281,7 @@ impl Session {
         Ok(Self {
             encoder,
             initialized: None,
+            current: RefCell::new(None),
             unflushed: Cell::new(false),
             cuda,
             driver,
@@ -625,6 +642,12 @@ impl Session {
         // `NV_ENC_CONFIG` that outlives the call; `privData` is null with
         // size 0. The driver copies what it needs before returning.
         self.check("nvEncInitializeEncoder", unsafe { init(enc, &mut *params) })?;
+        // The driver may have written its own choices back into the
+        // configuration; that is what it now runs with.
+        let kept = Current {
+            params: params.clone(),
+            config: encode_config.clone(),
+        };
 
         // AV1 pictures restate the tile layout. FFmpeg passes the two numbers
         // of its configuration with every picture, read after
@@ -646,6 +669,9 @@ impl Session {
         } else {
             0
         };
+        let mut kept = kept;
+        kept.params.encodeConfig = &mut *kept.config;
+        *self.current.borrow_mut() = Some(kept);
         self.initialized = Some(Initialized {
             width: config.width,
             height: config.height,
@@ -657,6 +683,40 @@ impl Session {
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
         });
+        Ok(())
+    }
+
+    /// Changes the rate control of the running encoder in place
+    /// (`nvEncReconfigureEncoder`, no reset, no forced IDR): everything else
+    /// stays as it was initialised. Takes `&self`, so it can be called while
+    /// surfaces and buffers borrow the session.
+    pub(crate) fn reconfigure_rate_control(&self, rate_control: &RateControl) -> Result<(), Error> {
+        self.initialized()?;
+        let reconfigure = entry!(self, nvEncReconfigureEncoder)?;
+        let mut current = self.current.borrow_mut();
+        let current = current.as_mut().ok_or(Error::InvalidCall {
+            reason: "the session has no encoder initialised yet",
+        })?;
+        let mut config = current.config.clone();
+        rate_control.apply(&mut config.rcParams);
+        let mut request = Box::new(NV_ENC_RECONFIGURE_PARAMS::ZERO);
+        request.version = abi::NV_ENC_RECONFIGURE_PARAMS_VER;
+        request.reInitEncodeParams = *current.params;
+        request.reInitEncodeParams.encodeConfig = &mut *config;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: live, initialised session handle, context current.
+        // `request` is a live struct with the driver's layout (proven in
+        // `abi::layout`), version set, `resetEncoder` and `forceIDR` zero,
+        // reserved fields zero. Its `reInitEncodeParams` is a copy of the
+        // parameters the encoder was initialised with, whose `encodeConfig`
+        // now points at `config`, a live boxed `NV_ENC_CONFIG` that outlives
+        // the call; `privData` is null with size 0 as at initialisation. The
+        // driver copies what it needs before returning.
+        self.check("nvEncReconfigureEncoder", unsafe {
+            reconfigure(self.encoder.as_ptr(), &mut *request)
+        })?;
+        current.config = config;
+        current.params.encodeConfig = &mut *current.config;
         Ok(())
     }
 
