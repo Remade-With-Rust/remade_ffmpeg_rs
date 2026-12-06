@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`Encoder::alloc_pinned_frame::<S>()` and `PinnedBuffer<S>`**: page-locked ("pinned") host memory (`cuMemHostAlloc`) for one frame, zeroed, in the layout `Frame::from_nv12` and `Frame::from_p010` take. The GPU reads frames written there by DMA, without the staging copy the driver makes from ordinary memory, so `send_frame` spends less time and CPU on the upload. It dereferences to `[S]`, is `Send + Sync`, and keeps the CUDA context alive, so it may outlive its encoder. Allocate a few and reuse them.
+- `nvenc_lowlat`: `--pace FPS` (send at a real frame rate instead of flat out), `--priority none|high|mmcss` (raises the example's own thread; the library never changes thread priority), `--pinned 0|1`, latency of the non-key pictures on their own (an IDR alone can set the p99), and with `--features stage-timing` the p50/p99/max of every driver stage per frame.
+- `nvenc_bench`: `--pinned`, and the per-stage calls and time per frame with `--features stage-timing`.
+
+### Changed
+
+- **Low-latency uploads overlap the submit.** With one picture in flight at a time (output delay 0, no B-frames, no lookahead: the ultra-low-latency shape), the frame is copied on a CUDA stream of the session's own, which is also the encoder's input stream (`nvEncSetIOCudaStreams`), so the copy runs while the picture is mapped and submitted; `send_frame` waits for the copy before it returns, so the frame is still free to reuse afterwards. Other configurations copy synchronously as before: there the encoder's queued work would hold the copy back. Falls back to synchronous copies if the stream cannot be set.
+- `encode` makes one CUDA context push for the whole call instead of one for `send_frame` and one for `receive_packet` (two driver calls fewer per frame).
+- The per-picture parameters (`NV_ENC_PIC_PARAMS`, 3,360 bytes) and the lock parameters (`NV_ENC_LOCK_BITSTREAM`, 1,552 bytes) are built once per session; each frame writes only its own fields instead of zeroing and refilling both blocks.
+
+No byte of any stream changes: byte-identical to FFmpeg 9.1 (Windows, driver 616.64) in 13 cells, H.264/HEVC/AV1, P1/P4/P6/P7, NV12 and P010, constant QP and ultra-low-latency CBR, from ordinary and from pinned memory.
+
 ## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.4.0...rusty_nvenc-v0.5.0) - 2026-12-05
 
 ### Highlights
