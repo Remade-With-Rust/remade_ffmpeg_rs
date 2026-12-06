@@ -487,6 +487,9 @@ fn run(a: &Args) -> Result<bool, Error> {
     let mut out = a.out.as_ref().map(|_| Vec::<u8>::new());
     let total = a.warmup + a.frames;
     let mut latency_ms = Vec::with_capacity(a.frames);
+    // The same, for the pictures that are not keyframes: an IDR is several
+    // times larger and slower, so it alone can set the p99.
+    let mut inter_ms = Vec::with_capacity(a.frames);
     let (mut bytes, mut max_bits, mut max_inter_bits, mut over) = (0u64, 0u64, 0u64, 0usize);
     let (mut asked, mut landed, mut extra_keys) = (0usize, 0usize, 0usize);
     let mut cpu_start = 0.0;
@@ -527,6 +530,9 @@ fn run(a: &Args) -> Result<bool, Error> {
         }
         if i >= a.warmup {
             latency_ms.push(elapsed.as_secs_f64() * 1e3);
+            if !packet.keyframe {
+                inter_ms.push(elapsed.as_secs_f64() * 1e3);
+            }
             let bits = packet.data.len() as u64 * 8;
             bytes += packet.data.len() as u64;
             max_bits = max_bits.max(bits);
@@ -591,6 +597,16 @@ fn run(a: &Args) -> Result<bool, Error> {
         ))
     );
     println!("keyframes: {landed} of {asked} requested IDRs landed on their frame, {extra_keys} unrequested");
+    inter_ms.sort_by(f64::total_cmp);
+    println!(
+        "non-key pictures only, ms: p50 {:.3}  p99 {:.3}  max {:.3}",
+        percentile(&inter_ms, 50.0),
+        percentile(&inter_ms, 99.0),
+        inter_ms.last().copied().unwrap_or(0.0)
+    );
+    println!("inter_p50_ms={:.4}", percentile(&inter_ms, 50.0));
+    println!("inter_p99_ms={:.4}", percentile(&inter_ms, 99.0));
+    println!("inter_max_ms={:.4}", inter_ms.last().copied().unwrap_or(0.0));
     stages.print();
     println!("latency_p50_ms={p50:.4}");
     println!("latency_p99_ms={p99:.4}");

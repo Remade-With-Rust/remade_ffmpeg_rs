@@ -719,6 +719,14 @@ impl Encoder {
     ///
     /// The errors of the two calls it makes.
     pub fn encode<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<Option<Packet>, Error> {
+        // One context push for the whole frame, send and receive, instead of
+        // one for each half: the guards inside nest and push nothing.
+        //
+        // SAFETY: the session lives, unmoved, until `Encoder::drop` (see
+        // `with_session`); the guard borrowing it drops at the end of this
+        // call, long before.
+        let session: &Session = unsafe { self.session.as_ref() };
+        let _current = session.cuda().make_current().ok();
         self.send_frame(frame)?;
         self.receive_packet()
     }
