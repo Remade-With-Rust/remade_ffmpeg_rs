@@ -124,9 +124,12 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
   packet as early as possible, at the price of throughput (see Speed below).
 - A `Frame` borrows its two planes with their strides (in samples). It is uploaded during
-  the call; nothing is kept. `Encoder::alloc_pinned_frame()` gives a frame-sized
-  `PinnedBuffer` of page-locked host memory: frames written into it upload by DMA, faster
-  and with less CPU than from an ordinary `Vec` (see Speed). Allocate a few and reuse them. A frame whose sample type is not the encoder's pixel format is
+  the call; nothing is kept. For low latency, `Encoder::alloc_pinned_frame()` gives a
+  frame-sized `PinnedBuffer` of page-locked host memory: frames written into it go to the
+  GPU by DMA, and with an output delay of 0 the copy overlaps the submit, so each packet
+  comes back sooner (see Speed). It is not a throughput feature: with frames kept in flight
+  an ordinary `Vec` is as fast or faster, because a copy from ordinary memory returns once
+  the driver has staged it. Allocate a few and reuse them. A frame whose sample type is not the encoder's pixel format is
   refused with `Error::InvalidFrame`.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from

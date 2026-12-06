@@ -296,11 +296,15 @@ impl Encoder {
     /// (the luma rows then the chroma rows, `width` samples apart), which is
     /// the layout [`Frame::from_nv12`] and [`Frame::from_p010`] take.
     ///
-    /// Frames in pinned memory upload by DMA, without the staging copy the
-    /// driver makes from ordinary memory: less time in
-    /// [`send_frame`](Encoder::send_frame) and less CPU. Write (or capture)
-    /// each frame into one of a few such buffers and reuse them; page-locked
-    /// memory is a limited system resource, so do not allocate one per frame.
+    /// Frames in pinned memory go to the GPU by DMA, without the staging copy
+    /// the driver makes from ordinary memory. It is a latency feature: with
+    /// an output delay of 0 (the low-latency tunings) the copy overlaps the
+    /// submit and each packet comes back sooner. With frames kept in flight
+    /// it does not raise throughput: a copy from ordinary memory returns once
+    /// the driver has staged it, a copy from pinned memory once it has
+    /// arrived. Write (or capture) each frame into one of a few such buffers
+    /// and reuse them; page-locked memory is a limited system resource, so do
+    /// not allocate one per frame.
     ///
     /// ```no_run
     /// # use rusty_nvenc::{Config, Encoder, Frame};

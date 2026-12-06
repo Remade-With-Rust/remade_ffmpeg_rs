@@ -540,9 +540,10 @@ impl core::fmt::Debug for Stream {
 }
 
 /// Page-locked ("pinned") host memory for frames: a slice of samples (`u8`
-/// for NV12, `u16` for P010) that the GPU reads by DMA. Frames built on it
-/// upload faster than from ordinary memory and with less CPU time, because
-/// the driver can skip its staging copy.
+/// for NV12, `u16` for P010) that the GPU reads by DMA, without the staging
+/// copy the driver makes from ordinary memory. It lowers per-frame latency
+/// with an output delay of 0; see
+/// [`Encoder::alloc_pinned_frame`](crate::Encoder::alloc_pinned_frame).
 ///
 /// Made by [`Encoder::alloc_pinned_frame`](crate::Encoder::alloc_pinned_frame);
 /// it dereferences to `[S]`, so `Frame::from_nv12(&buffer, ...)` takes it as
