@@ -213,6 +213,18 @@ fn run() -> Result<(), Error> {
     println!("fnv={hash:016x}");
     println!("wall_s={wall:.4}");
     println!("fps={:.1}", frames as f64 / wall);
+    // With `--features stage-timing`: time and calls per frame in each
+    // driver stage, over the whole run.
+    #[cfg(feature = "stage-timing")]
+    for (name, calls, nanos) in rusty_nvenc::probe::snapshot() {
+        if calls > 0 {
+            println!(
+                "stage {name}: {:.2} calls/frame, {:.4} ms/frame",
+                calls as f64 / frames as f64,
+                nanos as f64 * 1e-6 / frames as f64
+            );
+        }
+    }
     Ok(())
 }
 
