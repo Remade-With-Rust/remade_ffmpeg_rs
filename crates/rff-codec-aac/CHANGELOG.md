@@ -4,6 +4,12 @@ All notable changes to this crate. Security-relevant changes are listed first in
 each release, under **Security**. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.38](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-aac-v1.1.37...rff-codec-aac-v1.1.38) - 2026-12-06
+
+### Other
+
+- updated the following local packages: rff-core, rff-codec
+
 ## [1.1.37](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-aac-v1.1.36...rff-codec-aac-v1.1.37) - 2026-12-04
 
 ### Other
