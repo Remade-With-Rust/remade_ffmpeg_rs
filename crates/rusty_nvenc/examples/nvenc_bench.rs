@@ -41,7 +41,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010] \
          [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N] [--gop N] \
-         [--bf N] [--cbr BPS [--vbv BITS]] [--delay N]"
+         [--bf N] [--cbr BPS [--vbv BITS]] [--delay N] [--pinned]"
     );
     std::process::exit(2)
 }
@@ -92,7 +92,7 @@ fn run() -> Result<(), Error> {
     let mut cbr: Option<Bitrate> = None;
     let mut args = rest.into_iter();
     while let Some(flag) = args.next() {
-        if flag == "--p010" {
+        if flag == "--p010" || flag == "--pinned" {
             continue;
         }
         let Some(v) = args.next() else { usage() };
@@ -147,11 +147,24 @@ fn run() -> Result<(), Error> {
     let mut file = std::fs::File::open(&path).map_err(|_| Error::InvalidFrame {
         reason: "cannot open the clip",
     })?;
-    let mut raw = vec![0u8; if p010 { 0 } else { frame_bytes }];
-    let mut wide = vec![0u16; if p010 { samples } else { 0 }];
-
+    let pinned = std::env::args().any(|a| a == "--pinned");
     let started = Instant::now();
     let mut encoder = Encoder::new(&c)?;
+    // `--pinned`: the clip is read straight into page-locked buffers
+    // (`Encoder::alloc_pinned_frame`), which the GPU reads by DMA.
+    type Buffer<T> = Box<dyn core::ops::DerefMut<Target = [T]>>;
+    let (mut raw, mut wide): (Buffer<u8>, Buffer<u16>) = match (pinned, p010) {
+        (true, false) => (
+            Box::new(encoder.alloc_pinned_frame::<u8>()?),
+            Box::new(Vec::new()),
+        ),
+        (true, true) => (
+            Box::new(Vec::new()),
+            Box::new(encoder.alloc_pinned_frame::<u16>()?),
+        ),
+        (false, false) => (Box::new(vec![0u8; frame_bytes]), Box::new(Vec::new())),
+        (false, true) => (Box::new(Vec::new()), Box::new(vec![0u16; samples])),
+    };
     let (mut packets, mut bytes, mut hash) = (0u64, 0u64, 0xcbf2_9ce4_8422_2325u64);
     let mut take = |data: &[u8]| {
         packets += 1;
@@ -171,7 +184,7 @@ fn run() -> Result<(), Error> {
                 core::slice::from_raw_parts_mut(wide.as_mut_ptr().cast::<u8>(), wide.len() * 2)
             }
         } else {
-            &mut raw
+            &mut raw[..]
         };
         if file.read_exact(buffer).is_err() {
             file.seek(SeekFrom::Start(0))
@@ -183,10 +196,10 @@ fn run() -> Result<(), Error> {
             })?;
         }
         if p010 {
-            let f = Frame::from_p010(&wide, width, height, i)?;
+            let f = Frame::from_p010(&wide[..], width, height, i)?;
             encoder.send_frame(&f)?;
         } else {
-            let f = Frame::from_nv12(&raw, width, height, i)?;
+            let f = Frame::from_nv12(&raw[..], width, height, i)?;
             encoder.send_frame(&f)?;
         }
         while encoder.receive_packet_with(|p| take(p.data))?.is_some() {}

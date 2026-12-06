@@ -26,6 +26,7 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use std::sync::Arc;
 
 use crate::abi::{self, CUdeviceptr, Zeroed, CUDA_MEMCPY2D};
 use crate::config::Sample;
@@ -59,6 +60,8 @@ struct Api {
     mem_free: unsafe extern "system" fn(CUdeviceptr) -> CuResult,
     memcpy_2d: unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult,
     mem_get_info: unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult,
+    mem_host_alloc: unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
+    mem_free_host: unsafe extern "system" fn(*mut c_void) -> CuResult,
 }
 
 /// A CUDA context on one GPU. Destroyed on drop.
@@ -216,6 +219,18 @@ impl CudaContext {
                 c"cuMemGetInfo_v2",
                 "cuMemGetInfo_v2",
                 unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult
+            ),
+            mem_host_alloc: cuda_fn!(
+                &lib,
+                c"cuMemHostAlloc",
+                "cuMemHostAlloc",
+                unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult
+            ),
+            mem_free_host: cuda_fn!(
+                &lib,
+                c"cuMemFreeHost",
+                "cuMemFreeHost",
+                unsafe extern "system" fn(*mut c_void) -> CuResult
             ),
         };
 
@@ -376,6 +391,117 @@ impl CudaContext {
             });
         }
         Ok(buffer)
+    }
+}
+
+impl CudaContext {
+    /// Allocates `len` samples of page-locked ("pinned") host memory, zeroed.
+    /// The GPU copies from it by DMA, without the staging copy the driver
+    /// makes for ordinary (pageable) memory.
+    pub(crate) fn alloc_pinned<S: Sample>(
+        self: &Arc<Self>,
+        len: usize,
+    ) -> Result<PinnedBuffer<S>, Error> {
+        let bytes = len
+            .checked_mul(core::mem::size_of::<S>())
+            .filter(|&b| b > 0 && isize::try_from(b).is_ok())
+            .ok_or(Error::Cuda {
+                call: "cuMemHostAlloc",
+                // CUDA_ERROR_INVALID_VALUE
+                code: 1,
+            })?;
+        let _current = self.make_current()?;
+        let mut ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: writes one pointer through a pointer to a live local; the
+        // size is by value and non-zero; flag 1 is CU_MEMHOSTALLOC_PORTABLE
+        // (pinned for every context, so any encoder's upload takes the DMA
+        // path); the context is current (guard above).
+        check("cuMemHostAlloc", unsafe {
+            (self.api.mem_host_alloc)(&mut ptr, bytes, 1)
+        })?;
+        let Some(ptr) = NonNull::new(ptr.cast::<S>()) else {
+            return Err(Error::Cuda {
+                call: "cuMemHostAlloc",
+                // CUDA_ERROR_OUT_OF_MEMORY: success with no memory.
+                code: 2,
+            });
+        };
+        // Owned from here: dropping `buffer` frees the memory.
+        let buffer = PinnedBuffer {
+            ptr,
+            len,
+            cuda: Arc::clone(self),
+        };
+        // SAFETY: `ptr` points at `bytes` writable bytes just allocated and
+        // owned by nobody else; page-locked host memory is ordinary CPU
+        // memory, aligned to a page (so to any `Sample`). Zeroing it makes
+        // every sample initialised before a slice is ever made of it.
+        unsafe { core::ptr::write_bytes(ptr.as_ptr().cast::<u8>(), 0, bytes) };
+        Ok(buffer)
+    }
+}
+
+/// Page-locked ("pinned") host memory for frames: a slice of samples (`u8`
+/// for NV12, `u16` for P010) that the GPU reads by DMA. Frames built on it
+/// upload faster than from ordinary memory and with less CPU time, because
+/// the driver can skip its staging copy.
+///
+/// Made by [`Encoder::alloc_pinned_frame`](crate::Encoder::alloc_pinned_frame);
+/// it dereferences to `[S]`, so `Frame::from_nv12(&buffer, ...)` takes it as
+/// is. Page-locked memory is a limited system resource: allocate a few
+/// buffers and reuse them, not one per frame. Freed (`cuMemFreeHost`) on
+/// drop; it keeps the CUDA context alive until then, so it may outlive the
+/// encoder that made it.
+pub struct PinnedBuffer<S: Sample = u8> {
+    ptr: NonNull<S>,
+    len: usize,
+    cuda: Arc<CudaContext>,
+}
+
+// SAFETY: the buffer owns its memory outright (nothing else holds the
+// pointer), like a `Box<[S]>`; `S` is `u8` or `u16`; the context handle is
+// `Send + Sync`, and `cuMemFreeHost` may be called from any thread.
+unsafe impl<S: Sample> Send for PinnedBuffer<S> {}
+// SAFETY: `&PinnedBuffer` gives only `&[S]`, as `&Box<[S]>` does.
+unsafe impl<S: Sample> Sync for PinnedBuffer<S> {}
+
+impl<S: Sample> core::ops::Deref for PinnedBuffer<S> {
+    type Target = [S];
+    fn deref(&self) -> &[S] {
+        // SAFETY: `ptr` points at `len` initialised samples (zeroed at
+        // allocation), owned by `self` and alive until `drop`; the borrow
+        // cannot outlive `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<S: Sample> core::ops::DerefMut for PinnedBuffer<S> {
+    fn deref_mut(&mut self) -> &mut [S] {
+        // SAFETY: as in `deref`, and `&mut self` makes the borrow unique.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<S: Sample> Drop for PinnedBuffer<S> {
+    fn drop(&mut self) {
+        // If the context cannot be made current the free may fail; nothing
+        // can be reported from `drop`, and the context frees its pinned
+        // memory when it is destroyed.
+        let _current = self.cuda.make_current();
+        // SAFETY: `ptr` came from `cuMemHostAlloc` on this context, which
+        // `self.cuda` keeps alive, and is freed only here; no slice of it
+        // outlives `self`.
+        unsafe {
+            (self.cuda.api.mem_free_host)(self.ptr.as_ptr().cast());
+        }
+    }
+}
+
+impl<S: Sample> core::fmt::Debug for PinnedBuffer<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PinnedBuffer")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
 }
 

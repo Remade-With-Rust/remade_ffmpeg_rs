@@ -25,7 +25,7 @@ use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, RateControl
 use crate::probe::{time, Stage};
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
 use crate::timestamps::DecodeTimestamps;
-use crate::{CudaContext, Driver, Error};
+use crate::{CudaContext, Driver, Error, PinnedBuffer};
 
 /// Input surfaces kept beyond what the driver can hold at once, so that a
 /// caller who collects packets a little late does not stall.
@@ -284,6 +284,48 @@ impl Encoder {
     #[must_use]
     pub fn input_pitch(&self) -> u32 {
         self.input_pitch
+    }
+
+    /// Allocates page-locked ("pinned") host memory for one frame of this
+    /// encoder: `width * height * 3 / 2` samples, zeroed, tightly packed
+    /// (the luma rows then the chroma rows, `width` samples apart), which is
+    /// the layout [`Frame::from_nv12`] and [`Frame::from_p010`] take.
+    ///
+    /// Frames in pinned memory upload by DMA, without the staging copy the
+    /// driver makes from ordinary memory: less time in
+    /// [`send_frame`](Encoder::send_frame) and less CPU. Write (or capture)
+    /// each frame into one of a few such buffers and reuse them; page-locked
+    /// memory is a limited system resource, so do not allocate one per frame.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame};
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// let mut encoder = Encoder::new(&Config::hevc(1920, 1080))?;
+    /// let mut buffer = encoder.alloc_pinned_frame::<u8>()?;
+    /// for i in 0..60 {
+    ///     buffer.fill(128); // the frame's NV12 samples go here
+    ///     let frame = Frame::from_nv12(&buffer, 1920, 1080, i)?;
+    ///     if let Some(packet) = encoder.encode(&frame)? {
+    ///         encoder.recycle_packet(packet);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidFrame`]: `S` is not the encoder's sample type
+    ///   (`u8` for NV12, `u16` for P010).
+    /// - [`Error::Cuda`]: the allocation failed.
+    pub fn alloc_pinned_frame<S: Sample>(&self) -> Result<PinnedBuffer<S>, Error> {
+        if S::FORMAT != self.pixel_format {
+            return Err(Error::InvalidFrame {
+                reason: "the buffer's sample type is not the encoder's pixel format",
+            });
+        }
+        let samples = self.width as usize * self.height as usize * 3 / 2;
+        self.session().cuda().alloc_pinned(samples)
     }
 
     /// How many frames [`send_frame`](Encoder::send_frame) can take before

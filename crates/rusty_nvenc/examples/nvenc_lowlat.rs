@@ -34,6 +34,18 @@
 //! NVENC lets keyframes overshoot a one-frame buffer, and P pictures a few
 //! per cent once the rate controller has reached the target.
 //!
+//! `--pace FPS` sends frames at a real frame rate (sleeping until each
+//! frame's due time, as a capture loop does) instead of back to back; the GPU
+//! clocks down between paced frames, so a paced run and a flat-out run
+//! measure different things, and both are worth reporting. `--priority
+//! high|mmcss` raises this example's own thread (Windows: `SetThreadPriority`
+//! or the MMCSS "Games" task); the library never changes thread priority.
+//!
+//! Built with `--features stage-timing`, it also prints p50/p99/max of each
+//! driver stage per frame (upload, map, encode, lock, unlock, ...), from the
+//! library's stage counters read before and after every frame, and the
+//! remainder of the frame outside those calls.
+//!
 //! Not a pinned benchmark: run it on a quiet machine, several times.
 
 use std::process::ExitCode;
@@ -60,13 +72,17 @@ struct Args {
     idr_every: usize,
     input: Option<String>,
     out: Option<String>,
+    pace: u32,
+    priority: String,
+    pinned: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: nvenc_lowlat [--codec hevc|h264|av1] [--size WxH] [--fps N] [--bitrate BPS] \
          [--vbv BITS] [--preset p1..p7] [--tune ull|ll|hq] [--frames N] [--warmup N] \
-         [--idr-every N (0: never)] [--input clip.nv12] [--out stream]"
+         [--idr-every N (0: never)] [--input clip.nv12] [--out stream] [--pace FPS] \
+         [--priority none|high|mmcss] [--pinned 0|1]"
     );
     std::process::exit(2)
 }
@@ -86,6 +102,9 @@ fn parse_args() -> Args {
         idr_every: 120,
         input: None,
         out: None,
+        pace: 0,
+        priority: String::from("none"),
+        pinned: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -127,6 +146,9 @@ fn parse_args() -> Args {
             "--idr-every" => a.idr_every = number() as usize,
             "--input" => a.input = Some(value),
             "--out" => a.out = Some(value),
+            "--pace" => a.pace = number() as u32,
+            "--priority" => a.priority = value,
+            "--pinned" => a.pinned = value == "1",
             _ => usage(),
         }
     }
@@ -235,6 +257,168 @@ fn cpu_seconds() -> f64 {
     0.0
 }
 
+/// Raises the calling thread's scheduling priority, for this example only.
+/// Returns what was done.
+#[cfg(target_os = "windows")]
+fn raise_priority(how: &str) -> &'static str {
+    use core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    match how {
+        "high" => {
+            // THREAD_PRIORITY_HIGHEST.
+            // SAFETY: the pseudo-handle of the current thread is always valid.
+            let ok = unsafe { SetThreadPriority(GetCurrentThread(), 2) };
+            if ok != 0 {
+                "thread priority highest"
+            } else {
+                "SetThreadPriority failed"
+            }
+        }
+        "mmcss" => {
+            let dll: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+            // SAFETY: a NUL-terminated UTF-16 name; avrt.dll is a system DLL.
+            let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+            if module.is_null() {
+                return "avrt.dll not found";
+            }
+            // SAFETY: a NUL-terminated name, a live module handle.
+            let f =
+                unsafe { GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) };
+            if f.is_null() {
+                return "AvSetMmThreadCharacteristicsW not found";
+            }
+            // SAFETY: the export has this signature (avrt.h): HANDLE
+            // AvSetMmThreadCharacteristicsW(LPCWSTR TaskName, LPDWORD TaskIndex).
+            let set: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void =
+                unsafe { core::mem::transmute(f) };
+            let task: Vec<u16> = "Games\0".encode_utf16().collect();
+            let mut index = 0u32;
+            // SAFETY: a NUL-terminated task name and a live out-parameter.
+            let handle = unsafe { set(task.as_ptr(), &mut index) };
+            if handle.is_null() {
+                "MMCSS registration failed"
+            } else {
+                "MMCSS task Games"
+            }
+        }
+        _ => "default priority",
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn raise_priority(how: &str) -> &'static str {
+    match how {
+        "none" => "default priority",
+        _ => "priority hints are Windows-only here; default priority",
+    }
+}
+
+/// Waits until `due`: sleeps to within 2 ms of it (the OS sleep is coarse),
+/// then spins.
+fn wait_until(due: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= due {
+            return;
+        }
+        let left = due - now;
+        if left > std::time::Duration::from_millis(2) {
+            std::thread::sleep(left - std::time::Duration::from_millis(2));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Per-frame driver-stage times, from the library's stage counters.
+#[cfg(feature = "stage-timing")]
+struct Stages {
+    names: Vec<&'static str>,
+    before: Vec<(u64, u64)>,
+    /// One row per stage: milliseconds per measured frame.
+    ms: Vec<Vec<f64>>,
+    calls: Vec<u64>,
+    other: Vec<f64>,
+}
+
+#[cfg(feature = "stage-timing")]
+impl Stages {
+    fn new() -> Self {
+        let snap = rusty_nvenc::probe::snapshot();
+        Self {
+            names: snap.iter().map(|s| s.0).collect(),
+            before: vec![(0, 0); snap.len()],
+            ms: vec![Vec::new(); snap.len()],
+            calls: vec![0; snap.len()],
+            other: Vec::new(),
+        }
+    }
+    fn start(&mut self) {
+        for (b, s) in self.before.iter_mut().zip(rusty_nvenc::probe::snapshot()) {
+            *b = (s.1, s.2);
+        }
+    }
+    fn stop(&mut self, keep: bool, frame_ms: f64) {
+        let snap = rusty_nvenc::probe::snapshot();
+        if !keep {
+            return;
+        }
+        let mut sum = 0.0;
+        for (i, s) in snap.iter().enumerate() {
+            let ms = (s.2 - self.before[i].1) as f64 * 1e-6;
+            sum += ms;
+            self.ms[i].push(ms);
+            self.calls[i] += s.1 - self.before[i].0;
+        }
+        self.other.push(frame_ms - sum);
+    }
+    fn print(&self) {
+        let n = self.other.len().max(1) as f64;
+        println!("per-frame stages, ms (calls per frame): p50 / p99 / max");
+        let row = |name: &str, calls: f64, v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(f64::total_cmp);
+            println!(
+                "  {name:<13} ({calls:.2})  {:.3} / {:.3} / {:.3}",
+                percentile(&s, 50.0),
+                percentile(&s, 99.0),
+                s.last().copied().unwrap_or(0.0)
+            );
+            let key = name.replace(' ', "_");
+            println!("stage_{key}_p50_ms={:.4}", percentile(&s, 50.0));
+            println!("stage_{key}_p99_ms={:.4}", percentile(&s, 99.0));
+            println!("stage_{key}_max_ms={:.4}", s.last().copied().unwrap_or(0.0));
+        };
+        for (i, name) in self.names.iter().enumerate() {
+            if self.calls[i] > 0 {
+                row(name, self.calls[i] as f64 / n, &self.ms[i]);
+            }
+        }
+        row("other", 0.0, &self.other);
+        let calls: u64 = self.calls.iter().sum();
+        println!("driver_calls_per_frame={:.2}", calls as f64 / n);
+    }
+}
+
+#[cfg(not(feature = "stage-timing"))]
+struct Stages;
+
+#[cfg(not(feature = "stage-timing"))]
+impl Stages {
+    fn new() -> Self {
+        Self
+    }
+    fn start(&mut self) {}
+    fn stop(&mut self, _keep: bool, _frame_ms: f64) {}
+    fn print(&self) {}
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -280,7 +464,26 @@ fn run(a: &Args) -> Result<bool, Error> {
         a.input.as_deref().unwrap_or("synthetic frames")
     );
 
+    println!(
+        "pacing: {}; {}",
+        if a.pace > 0 {
+            format!("{} fps", a.pace)
+        } else {
+            String::from("flat out")
+        },
+        raise_priority(&a.priority)
+    );
     let mut encoder = Encoder::new(&cfg)?;
+    let mut stages = Stages::new();
+    // `--pinned 1`: each frame is copied (outside the timed window, as a
+    // capture would write it) into one page-locked buffer and sent from there.
+    let mut pinned = if a.pinned {
+        Some(encoder.alloc_pinned_frame::<u8>()?)
+    } else {
+        None
+    };
+    let period = (a.pace > 0).then(|| std::time::Duration::from_secs_f64(1.0 / f64::from(a.pace)));
+    let mut due = Instant::now();
     let mut out = a.out.as_ref().map(|_| Vec::<u8>::new());
     let total = a.warmup + a.frames;
     let mut latency_ms = Vec::with_capacity(a.frames);
@@ -293,14 +496,25 @@ fn run(a: &Args) -> Result<bool, Error> {
             cpu_start = cpu_seconds();
             wall_start = Instant::now();
         }
-        let raw = &source[i % source.len()];
+        let mut raw: &[u8] = &source[i % source.len()];
+        if let Some(buffer) = pinned.as_mut() {
+            buffer.copy_from_slice(raw);
+            raw = buffer;
+        }
         let mut frame = Frame::from_nv12(raw, a.width, a.height, i as u64)?;
         frame.duration = 1;
         let force = a.idr_every > 0 && i > 0 && i % a.idr_every == 0;
         frame.force_keyframe = force;
+        if let Some(period) = period {
+            wait_until(due);
+            // A late frame does not make the next ones run back to back.
+            due = (due + period).max(Instant::now());
+        }
+        stages.start();
         let t0 = Instant::now();
         let packet = encoder.encode(&frame)?;
         let elapsed = t0.elapsed();
+        stages.stop(i >= a.warmup, elapsed.as_secs_f64() * 1e3);
         let Some(packet) = packet else {
             return Err(Error::InvalidCall {
                 reason: "no packet came back for a frame with output delay 0",
@@ -377,6 +591,7 @@ fn run(a: &Args) -> Result<bool, Error> {
         ))
     );
     println!("keyframes: {landed} of {asked} requested IDRs landed on their frame, {extra_keys} unrequested");
+    stages.print();
     println!("latency_p50_ms={p50:.4}");
     println!("latency_p99_ms={p99:.4}");
     println!("latency_max_ms={max:.4}");

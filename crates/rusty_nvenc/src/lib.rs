@@ -202,7 +202,7 @@ pub use version::ApiVersion;
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
 ))]
-pub use device::cuda::CudaContext;
+pub use device::cuda::{CudaContext, PinnedBuffer};
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")

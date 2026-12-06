@@ -218,9 +218,6 @@ pub(crate) struct Initialized {
     pub(crate) lookahead: u32,
     /// The layout of the input frames.
     pub(crate) pixel_format: PixelFormat,
-    /// For AV1, the tile columns and rows of the final configuration, which
-    /// every picture's parameters repeat; `None` for the other codecs.
-    pub(crate) av1_tiles: Option<(u32, u32)>,
     #[cfg(feature = "fault-injection")]
     fault: Option<crate::config::Fault>,
 }
@@ -251,6 +248,14 @@ pub struct Session {
     /// Whether a picture has been submitted since the last end-of-stream:
     /// the driver may be holding inputs and output buffers.
     unflushed: Cell<bool>,
+    /// The per-picture parameters (3,360 bytes), built once when the encoder
+    /// is initialised with every field that stays the same for the session;
+    /// each picture writes only its own fields over it, instead of zeroing
+    /// and rebuilding the whole block per frame.
+    picture: RefCell<Box<NV_ENC_PIC_PARAMS>>,
+    /// The lock parameters (1,552 bytes), kept for the same reason: each lock
+    /// sets the buffer, and the driver overwrites every output field.
+    lock: RefCell<Box<NV_ENC_LOCK_BITSTREAM>>,
     cuda: Arc<CudaContext>,
     driver: Arc<Driver>,
 }
@@ -283,6 +288,8 @@ impl Session {
             initialized: None,
             current: RefCell::new(None),
             unflushed: Cell::new(false),
+            picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
+            lock: RefCell::new(Box::new(NV_ENC_LOCK_BITSTREAM::ZERO)),
             cuda,
             driver,
         })
@@ -672,6 +679,24 @@ impl Session {
         let mut kept = kept;
         kept.params.encodeConfig = &mut *kept.config;
         *self.current.borrow_mut() = Some(kept);
+        {
+            // The fields every picture of the session shares.
+            let mut p = self.picture.borrow_mut();
+            **p = NV_ENC_PIC_PARAMS::ZERO;
+            p.version = abi::NV_ENC_PIC_PARAMS_VER;
+            p.inputWidth = config.width;
+            p.inputHeight = config.height;
+            p.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
+            if let Some((columns, rows)) = av1_tiles {
+                let mut av1 = abi::NV_ENC_PIC_PARAMS_AV1::ZERO;
+                av1.numTileColumns = columns;
+                av1.numTileRows = rows;
+                p.codecPicParams.av1PicParams = av1;
+            }
+            let mut l = self.lock.borrow_mut();
+            **l = NV_ENC_LOCK_BITSTREAM::ZERO;
+            l.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
+        }
         self.initialized = Some(Initialized {
             width: config.width,
             height: config.height,
@@ -679,7 +704,6 @@ impl Session {
             b_frames: interval.saturating_sub(1),
             lookahead,
             pixel_format: config.pixel_format,
-            av1_tiles,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
         });
@@ -848,14 +872,13 @@ impl Session {
         output: NonNull<c_void>,
         picture: &Picture,
     ) -> Result<bool, Error> {
+        // Also the check that `initialize` has built the block.
+        #[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
         let init = self.initialized()?;
         let encode = entry!(self, nvEncEncodePicture)?;
-        // On the stack (3,360 bytes): a `Box` here was a heap allocation
-        // per frame.
-        let mut params = NV_ENC_PIC_PARAMS::ZERO;
-        params.version = abi::NV_ENC_PIC_PARAMS_VER;
-        params.inputWidth = init.width;
-        params.inputHeight = init.height;
+        // The session's prebuilt block (`initialize` filled in what every
+        // picture shares); only this picture's fields are written here.
+        let mut params = self.picture.borrow_mut();
         params.inputPitch = input.pitch;
         params.encodePicFlags = if picture.force_keyframe {
             abi::NV_ENC_PIC_FLAG_FORCEIDR.0 | abi::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS.0
@@ -870,13 +893,6 @@ impl Session {
         params.inputBuffer = input.mapped.as_ptr();
         params.outputBitstream = output.as_ptr();
         params.bufferFmt = input.format;
-        params.pictureStruct = abi::NV_ENC_PIC_STRUCT_FRAME;
-        if let Some((columns, rows)) = init.av1_tiles {
-            let mut av1 = abi::NV_ENC_PIC_PARAMS_AV1::ZERO;
-            av1.numTileColumns = columns;
-            av1.numTileRows = rows;
-            params.codecPicParams.av1PicParams = av1;
-        }
 
         #[cfg(feature = "fault-injection")]
         match init.fault {
@@ -898,7 +914,7 @@ impl Session {
         // the buffer releases neither before the output is read or the
         // session is flushed.
         let status = time(Stage::Encode, || unsafe {
-            encode(self.encoder.as_ptr(), &mut params)
+            encode(self.encoder.as_ptr(), &mut **params)
         });
         if status == abi::NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(false);
@@ -1230,9 +1246,9 @@ impl<'s> BitstreamBuffer<'s> {
             });
         }
         let lock = entry!(self.session, nvEncLockBitstream)?;
-        // On the stack (1,552 bytes), not a heap allocation per frame.
-        let mut params = NV_ENC_LOCK_BITSTREAM::ZERO;
-        params.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
+        // The session's prebuilt block (version set, `doNotWait` and the
+        // other inputs zero); the driver overwrites every output field.
+        let mut params = self.session.lock.borrow_mut();
         params.outputBitstream = self.buffer.as_ptr();
         let _current = self.session.cuda.make_current()?;
         // SAFETY: live session handle, context current. `params` is a live
@@ -1241,7 +1257,7 @@ impl<'s> BitstreamBuffer<'s> {
         // done). `outputBitstream` is a buffer of this session, alive and
         // not locked (`&mut self`, and a lock borrows the buffer mutably).
         let status = time(Stage::Lock, || unsafe {
-            lock(self.session.encoder.as_ptr(), &mut params)
+            lock(self.session.encoder.as_ptr(), &mut **params)
         });
         self.session.check("nvEncLockBitstream", status)?;
         // The picture is out: the driver is done with this buffer and with
