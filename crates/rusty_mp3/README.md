@@ -14,8 +14,9 @@ and II). No C, no FFI, and no runtime dependencies.
   conformance vectors and matches FFmpeg bit for bit on a 678-stream corpus.
   The Layer I and II decoder matches the ISO 11172-4 Layer I/II vectors to
   within 1 LSB.
-- **Complete.** Encoding covers CBR (8–320 kbps) and VBR, mono, stereo and
-  joint stereo, a psychoacoustic model, transient block switching, per-band
+- **Complete.** Encoding covers CBR (8–320 kbps) and VBR, mono, joint stereo,
+  stereo and dual channel (chosen per encoder with
+  `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block switching, per-band
   noise shaping, the bit reservoir, and gapless LAME-style Info/Xing tags.
 - **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
   encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
