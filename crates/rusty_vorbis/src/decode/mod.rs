@@ -503,22 +503,7 @@ impl Decoder {
                 let (lo, hi) = spectra.split_at_mut(m * half);
                 (&mut hi[..lines], &mut lo[a * half..][..lines])
             };
-            for (pm, pa) in mv.iter_mut().zip(av.iter_mut()) {
-                let (m, a) = (*pm, *pa);
-                let (nm, na) = if m > 0.0 {
-                    if a > 0.0 {
-                        (m, m - a)
-                    } else {
-                        (m + a, m)
-                    }
-                } else if a > 0.0 {
-                    (m, m + a)
-                } else {
-                    (m - a, m)
-                };
-                *pm = nm;
-                *pa = na;
-            }
+            channels::uncouple(mv, av);
         }
 
         tp = prof::add(prof::COUPLING, tp);

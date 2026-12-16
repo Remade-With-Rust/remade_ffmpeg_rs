@@ -35,23 +35,72 @@ pub(super) fn split(iv: &mut [f32], chans: &[u8], planar: &mut [f32], stride: us
     iv.fill(0.0);
 }
 
-fn split_pair(iv: &mut [f32], a: &mut [f32], b: &mut [f32]) {
-    let mut blocks = iv.chunks_exact_mut(8);
-    let (mut pa, mut pb) = (a.chunks_exact_mut(4), b.chunks_exact_mut(4));
+/// Give `$name` the body `$body`, in a build for AVX where the CPU has it. The
+/// operations are the same, so the results are too.
+macro_rules! with_avx {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident = $body:ident($($arg:ident: $ty:ty),*)) => {
+        $(#[$doc])*
+        $vis fn $name($($arg: $ty),*) {
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                #[target_feature(enable = "avx")]
+                unsafe fn avx($($arg: $ty),*) {
+                    $body($($arg),*);
+                }
+                if std::is_x86_feature_detected!("avx") {
+                    // SAFETY: AVX was just detected.
+                    unsafe { avx($($arg),*) };
+                    return;
+                }
+            }
+            $body($($arg),*);
+        }
+    };
+}
+
+with_avx!(fn split_pair = split_pair_body(iv: &mut [f32], a: &mut [f32], b: &mut [f32]));
+
+#[inline(always)]
+fn split_pair_body(iv: &mut [f32], a: &mut [f32], b: &mut [f32]) {
+    let mut blocks = iv.chunks_exact_mut(16);
+    let (mut pa, mut pb) = (a.chunks_exact_mut(8), b.chunks_exact_mut(8));
     for ((iv, a), b) in (&mut blocks).zip(&mut pa).zip(&mut pb) {
-        let v: [f32; 8] = (&*iv).try_into().expect("chunks of eight");
-        a.copy_from_slice(&[v[0], v[2], v[4], v[6]]);
-        b.copy_from_slice(&[v[1], v[3], v[5], v[7]]);
-        iv.copy_from_slice(&[0.0; 8]);
+        let v: [f32; 16] = (&*iv).try_into().expect("chunks of sixteen");
+        a.copy_from_slice(&std::array::from_fn::<_, 8, _>(|k| v[2 * k]));
+        b.copy_from_slice(&std::array::from_fn::<_, 8, _>(|k| v[2 * k + 1]));
+        iv.copy_from_slice(&[0.0; 16]);
     }
-    let rest = blocks.into_remainder();
-    for ((iv, a), b) in rest
-        .chunks_exact_mut(2)
-        .zip(pa.into_remainder())
-        .zip(pb.into_remainder())
-    {
+    let rest = blocks.into_remainder().chunks_exact_mut(2);
+    for ((iv, a), b) in rest.zip(pa.into_remainder()).zip(pb.into_remainder()) {
         (*a, *b) = (iv[0], iv[1]);
         iv.fill(0.0);
+    }
+}
+
+with_avx!(fn join_pair = join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]));
+
+#[inline(always)]
+fn join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]) {
+    for ((o, &a), &b) in out.chunks_exact_mut(2).zip(a).zip(b) {
+        (o[0], o[1]) = (a, b);
+    }
+}
+
+with_avx!(
+    /// Undo one coupling step (Vorbis I §1.3.3): magnitude and angle back into
+    /// the two channels.
+    pub(super) fn uncouple = uncouple_body(mag: &mut [f32], ang: &mut [f32])
+);
+
+#[inline(always)]
+fn uncouple_body(mag: &mut [f32], ang: &mut [f32]) {
+    for (pm, pa) in mag.iter_mut().zip(ang) {
+        // The specification's four cases: one channel keeps the magnitude and the
+        // other is `m - a` when the signs agree, `m + a` when they do not.
+        let (m, a) = (*pm, *pa);
+        let other = m + if (m > 0.0) == (a > 0.0) { -a } else { a };
+        *pm = if a > 0.0 { m } else { other };
+        *pa = if a > 0.0 { other } else { m };
     }
 }
 
@@ -86,9 +135,7 @@ pub(super) fn join(planar: &[f32], stride: usize, frames: usize, out: &mut [f32]
         return;
     }
     if ch == 2 {
-        for ((o, &a), &b) in out.chunks_exact_mut(2).zip(plane(0)).zip(plane(1)) {
-            (o[0], o[1]) = (a, b);
-        }
+        join_pair(plane(0), plane(1), out);
         return;
     }
     let mut at = 0;
@@ -138,6 +185,32 @@ fn transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The four cases as the specification writes them, over both signs of zero.
+    #[test]
+    fn uncouple_matches_the_specification() {
+        let vals = [0.0f32, -0.0, 1.0, -1.0, 0.75, -0.75, 3.5e-3, -40.25, 1e-30];
+        let pairs = vals.iter().flat_map(|&m| vals.iter().map(move |&a| (m, a)));
+        let (mut mag, mut ang): (Vec<f32>, Vec<f32>) = pairs.unzip();
+        let want: Vec<(u32, u32)> = mag
+            .iter()
+            .zip(&ang)
+            .map(|(&m, &a)| match (m > 0.0, a > 0.0) {
+                (true, true) => (m, m - a),
+                (true, false) => (m + a, m),
+                (false, true) => (m, m + a),
+                (false, false) => (m - a, m),
+            })
+            .map(|(m, a)| (m.to_bits(), a.to_bits()))
+            .collect();
+        uncouple(&mut mag, &mut ang);
+        let got: Vec<(u32, u32)> = mag
+            .iter()
+            .zip(&ang)
+            .map(|(m, a)| (m.to_bits(), a.to_bits()))
+            .collect();
+        assert_eq!(got, want);
+    }
 
     /// Every channel count, lengths around the block sizes: each value lands in
     /// its place, nothing else is touched, and `join` undoes `split`.
