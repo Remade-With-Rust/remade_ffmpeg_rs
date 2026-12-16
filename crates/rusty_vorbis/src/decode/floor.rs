@@ -40,41 +40,32 @@ pub(crate) fn floor1_decode(
     if br.eop() {
         return FloorDecode::Unused;
     }
-    let mut k = 2;
-    for &c in &fl.partition_class {
-        let c = c as usize;
-        let cdim = fl.class_dims[c];
-        let cbits = u32::from(fl.class_subclasses[c]);
-        let csub = (1u32 << cbits) - 1;
-        let mut cval = 0u32;
-        if cbits > 0 {
-            let book = &books[fl.class_masterbook[c] as usize];
+    // The packet's end needs no look per value: past it the reader yields zero
+    // bits, and what they decode to is dropped here.
+    let mut rest = &mut y[2..];
+    for part in &fl.partitions {
+        let mut word = 0u32;
+        if part.subclass_bits > 0 {
+            let book = &books[part.masterbook as usize];
             if !book.usable() {
                 return FloorDecode::Unused;
             }
-            cval = book.decode(br);
-            if br.eop() {
-                return FloorDecode::Unused;
-            }
+            word = book.decode(br);
         }
-        for _ in 0..cdim {
-            let b = fl.subclass_books[c][(cval & csub) as usize];
-            cval >>= cbits;
-            y[k] = if b >= 0 {
-                let book = &books[b as usize];
-                if !book.usable() {
-                    return FloorDecode::Unused;
-                }
-                let v = book.decode(br);
-                if br.eop() {
-                    return FloorDecode::Unused;
-                }
-                v
-            } else {
-                0
+        let (values, after) = rest.split_at_mut(part.dim as usize);
+        rest = after;
+        for value in values {
+            let subclass = word & ((1 << part.subclass_bits) - 1);
+            word >>= part.subclass_bits;
+            *value = match usize::try_from(part.books[subclass as usize & 7]) {
+                Ok(b) if !books[b].usable() => return FloorDecode::Unused,
+                Ok(b) => books[b].decode(br),
+                Err(_) => 0,
             };
-            k += 1;
         }
+    }
+    if br.eop() {
+        return FloorDecode::Unused;
     }
     FloorDecode::Used
 }
@@ -461,11 +452,7 @@ mod tests {
 
     fn make_floor(x_list: &[u32], multiplier: u32) -> Floor1 {
         Floor1 {
-            partition_class: Vec::new(),
-            class_dims: [0; 16],
-            class_subclasses: [0; 16],
-            class_masterbook: [0; 16],
-            subclass_books: [[-1; 8]; 16],
+            partitions: Vec::new(),
             multiplier,
             range: [256, 128, 86, 64][(multiplier - 1) as usize],
             ybits: 8,

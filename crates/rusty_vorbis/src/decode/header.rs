@@ -579,17 +579,26 @@ pub(crate) struct Floor0 {
 }
 
 pub(crate) struct Floor1 {
-    pub partition_class: Vec<u8>,
-    pub class_dims: [u8; 16],
-    pub class_subclasses: [u8; 16],
-    pub class_masterbook: [u8; 16],
-    pub subclass_books: [[i16; 8]; 16],
+    /// The partitions in stream order, each with its class resolved.
+    pub partitions: Vec<FloorPartition>,
     pub multiplier: u32,
     /// `[256, 128, 86, 64][multiplier - 1]`.
     pub range: i32,
     /// Bits of the two endpoint values: `ilog(range - 1)`.
     pub ybits: u32,
     pub posts: Posts,
+}
+
+/// How the posts of one floor-1 partition are coded.
+#[derive(Clone, Copy)]
+pub(crate) struct FloorPartition {
+    pub dim: u8,
+    /// Bits of the class word each post takes to pick its book.
+    pub subclass_bits: u32,
+    /// Reads the class word when `subclass_bits > 0`.
+    pub masterbook: u8,
+    /// Per subclass: the post's book, or negative for a value of 0.
+    pub books: [i16; 8],
 }
 
 pub(crate) enum Floor {
@@ -708,11 +717,15 @@ fn read_floor(br: &mut BitReader, books: &[Codebook], bs: (u8, u8)) -> Result<Fl
                 .ok_or_else(|| Error::invalid("vorbis setup: duplicate floor1 x value"))?;
             let range = [256, 128, 86, 64][(multiplier - 1) as usize];
             Ok(Floor::One(Box::new(Floor1 {
-                partition_class,
-                class_dims,
-                class_subclasses,
-                class_masterbook,
-                subclass_books,
+                partitions: partition_class
+                    .iter()
+                    .map(|&c| FloorPartition {
+                        dim: class_dims[c as usize],
+                        subclass_bits: class_subclasses[c as usize].into(),
+                        masterbook: class_masterbook[c as usize],
+                        books: subclass_books[c as usize],
+                    })
+                    .collect(),
                 multiplier,
                 range,
                 ybits: ilog((range - 1) as u64),
