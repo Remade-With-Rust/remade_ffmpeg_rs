@@ -200,6 +200,8 @@ pub struct Codebook {
     pub(crate) zero_radius: f32,
     /// Length of the shortest codeword in use.
     pub(crate) min_len: u8,
+    /// The windowed search for a sparse two-dimensional book.
+    grid: Option<Grid>,
 }
 
 /// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
@@ -226,6 +228,117 @@ fn zero_radius(vq: &[f32], lengths: &[u8], dim: usize) -> f32 {
         return 0.0;
     }
     smallest * 0.499
+}
+
+/// A two-dimensional book whose components both take the same evenly spaced levels, with some of
+/// the combinations unused: its entries laid out as a grid, so the rate-distortion search can look
+/// only where the answer can be.
+///
+/// Any used entry's cost `C` bounds the best one. An entry's cost is at least its squared distance
+/// in either single component plus the cheapest rate, so a level further away than that leaves is
+/// out, with every entry on it. What remains is a small rectangle around the vector: for the
+/// 217-entry book typically 2 to 4 levels a side.
+struct Grid {
+    /// The levels, ascending.
+    levels: Vec<f32>,
+    inv_step: f32,
+    /// Per cell `row * levels.len() + column` (second component, first component): the entry and
+    /// its codeword length, infinite if unused.
+    cells: Vec<(f32, u32)>,
+    /// Per cell, the used cell nearest to it: where the search gets its first bound.
+    seeds: Vec<u16>,
+}
+
+impl Grid {
+    /// `None` unless the book has the shape described on [`Grid`].
+    fn new(values: &[f32], lengths: &[u8], dim: u16) -> Option<Grid> {
+        let n = values.len();
+        if dim != 2 || !(2..=64).contains(&n) || lengths.len() > n * n {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+        let levels: Vec<f32> = order.iter().map(|&i| values[i]).collect();
+        let step = (levels[n - 1] - levels[0]) / (n - 1) as f32;
+        let even = |w: &[f32]| ((w[1] - w[0]) - step).abs() <= step * 1e-3;
+        if step.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            || !levels.windows(2).all(even)
+        {
+            return None;
+        }
+        // Entry `j1 * n + j0` is (values[j0], values[j1]).
+        let mut cells = Vec::with_capacity(n * n);
+        for &j1 in &order {
+            for &j0 in &order {
+                let e = j1 * n + j0;
+                let len = lengths.get(e).map_or(0, |&l| l);
+                let len = if len > 0 {
+                    f32::from(len)
+                } else {
+                    f32::INFINITY
+                };
+                cells.push((len, e as u32));
+            }
+        }
+        let used: Vec<usize> = (0..n * n).filter(|&c| cells[c].0.is_finite()).collect();
+        let distance = |a: usize, b: usize| {
+            let (dy, dx) = ((a / n).abs_diff(b / n), (a % n).abs_diff(b % n));
+            dy * dy + dx * dx
+        };
+        let seeds: Option<Vec<u16>> = (0..n * n)
+            .map(|c| {
+                used.iter()
+                    .min_by_key(|&&u| distance(c, u))
+                    .map(|&u| u as u16)
+            })
+            .collect();
+        Some(Grid {
+            inv_step: 1.0 / step,
+            levels,
+            cells,
+            seeds: seeds?,
+        })
+    }
+
+    /// The entry the exhaustive search picks: the least `(x0-u0)² + (x1-u1)² + λ·len`, computed in
+    /// that order, the lowest entry number on a tie. `least_rate` is λ times the book's shortest
+    /// codeword.
+    fn search(&self, x: [f32; 2], lambda: f32, least_rate: f32) -> u32 {
+        let n = self.levels.len();
+        let levels = &self.levels[..];
+        let square = |x: f32, i: usize| (x - levels[i]) * (x - levels[i]);
+        // Saturating: anything off the grid (or NaN) lands on an edge.
+        let near = |x: f32| (((x - levels[0]) * self.inv_step + 0.5) as usize).min(n - 1);
+        let (c0, c1) = (near(x[0]), near(x[1]));
+        let seed = usize::from(self.seeds[c1 * n + c0]);
+        let (len, mut best_entry) = self.cells[seed];
+        let mut best = square(x[0], seed % n) + square(x[1], seed / n) + lambda * len;
+        // The slack is a hundred times what rounding the three-term sum can lose.
+        let reach = best - least_rate + best * 1e-5;
+        let range = |x: f32, c: usize| {
+            let (mut lo, mut hi) = (c, c);
+            while lo > 0 && square(x, lo - 1) <= reach {
+                lo -= 1;
+            }
+            while hi + 1 < n && square(x, hi + 1) <= reach {
+                hi += 1;
+            }
+            lo..hi + 1
+        };
+        let columns = range(x[0], c0);
+        for row in range(x[1], c1) {
+            let d1 = square(x[1], row);
+            let cells = &self.cells[row * n..(row + 1) * n];
+            for column in columns.clone() {
+                let (len, entry) = cells[column];
+                let cost = square(x[0], column) + d1 + lambda * len;
+                if cost < best || (cost == best && entry < best_entry) {
+                    (best, best_entry) = (cost, entry);
+                }
+            }
+        }
+        best_entry
+    }
 }
 
 /// Column length in [`Codebook::used_vq`] for `used` entries: whole 8-lane vectors.
@@ -265,6 +378,9 @@ impl Codebook {
         let vector = &vector[..dim];
         if self.lattice.is_none() && vector.iter().all(|x| x.abs() < self.zero_radius) {
             return self.used_entry[0]; // the all-zero entry: what a non-zero radius promises
+        }
+        if let (Some(grid), &[x0, x1]) = (&self.grid, vector) {
+            return grid.search([x0, x1], lambda, lambda * f32::from(self.min_len));
         }
         if let Some((levels, base)) = &self.lattice {
             let mut entry = 0u32;
@@ -484,8 +600,8 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
     if lookup_type > 2 {
         return Err(Error::invalid("vorbis setup: bad codebook lookup type"));
     }
-    let (vq, lattice) = if lookup_type == 0 {
-        (None, None)
+    let (vq, lattice, grid) = if lookup_type == 0 {
+        (None, None, None)
     } else {
         let min = rdr.read_f32()?;
         let delta = rdr.read_f32()?;
@@ -525,7 +641,16 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         } else {
             None
         };
-        (Some(vq), lattice)
+        let grid = if lookup_type == 1 && !seq_p && lattice.is_none() {
+            let values: Vec<f32> = multiplicands
+                .iter()
+                .map(|&mc| mc as f32 * delta + min)
+                .collect();
+            Grid::new(&values, &lengths, dimensions)
+        } else {
+            None
+        };
+        (Some(vq), lattice, grid)
     };
 
     let natural = make_words_natural(&lengths)?;
@@ -569,6 +694,7 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
     let min_len = lengths.iter().copied().filter(|&l| l > 0).min();
 
     Ok(Codebook {
+        grid,
         min_len: min_len.unwrap_or(0),
         zero_radius,
         dimensions,
@@ -1190,6 +1316,28 @@ mod tests {
             nbrute += 1;
             let dim = cb.dimensions as usize;
             let vq = cb.vq.as_ref().unwrap();
+            // Anywhere in and around the book: inside it, on the half-way lines where two entries
+            // tie in distance, and off its edge.
+            let span = vq.iter().fold(0.0f32, |a, x| a.max(x.abs())) * 1.2;
+            let mut st = 0x1234_5679u32;
+            for trial in 0..3000usize {
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let x = ((st >> 8) as f32 / (1u32 << 23) as f32 - 1.0) * span;
+                        let x = if trial % 5 == 0 { x * 0.1 } else { x };
+                        if trial % 3 == 0 {
+                            (x * 2.0).round() / 2.0
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                for lambda in [0.0, 0.037, 0.177, 0.25, 0.6, 3.0] {
+                    let (got, want) = (cb.quantize_vector(&v, lambda), reference(cb, &v, lambda));
+                    assert_eq!(got, want, "dim={dim} λ={lambda} {v:?}");
+                }
+            }
             for seed in 0..40usize {
                 let v: Vec<f32> = (0..dim)
                     .map(|d| {
