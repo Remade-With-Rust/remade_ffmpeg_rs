@@ -692,7 +692,9 @@ mod tests {
         let mut state = TransformState::new();
         let (mut overlap, mut fifo) = ([[0f32; GRANULE_LINES]; 2], [[0f32; 1024]; 2]);
         let gi = [GranuleSideInfo::default(), GranuleSideInfo::default()];
-        for (g, channels) in [2, 1, 1, 1, 2, 2, 1, 2, 1, 1, 2].into_iter().enumerate() {
+        let counts = [2, 1, 2, 1, 1, 1, 2, 2, 1, 1, 2];
+        let granules = if cfg!(miri) { 3 } else { counts.len() };
+        for (g, channels) in counts.into_iter().take(granules).enumerate() {
             let mut spectrum = GranuleSpectrum::default();
             for x in spectrum.lines[..channels].as_flattened_mut() {
                 st ^= st << 13;
@@ -724,7 +726,7 @@ mod tests {
     fn spectrum_is_zero_above_the_watermark() {
         use crate::frame::ChannelMode;
         let mut st = 0x3C6E_F372u32;
-        for nz in (0..=GRANULE_LINES).step_by(2) {
+        for nz in (0..=GRANULE_LINES).step_by(if cfg!(miri) { 190 } else { 2 }) {
             for mode in 0..4u8 {
                 let mut spectrum = GranuleSpectrum::default();
                 for ch in 0..2 {

@@ -852,7 +852,8 @@ mod tests {
         let mut rotated = [[0f32; 1024]; 3];
         let mut carried = [[0f32; 1024]; 3];
         let mut head = 0;
-        for g in 0..20 {
+        // One granule is already more than a turn of the ring (1,152 slots).
+        for g in 0..if cfg!(miri) { 2 } else { 20 } {
             let (l, r) = (granule(), granule());
             let want_mono = polyphase(&l, &mut rotated[2]);
             let mut mono = [0f32; GRANULE_LINES];

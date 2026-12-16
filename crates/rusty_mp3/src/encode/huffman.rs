@@ -827,7 +827,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn pair_cells_matches_scalar() {
         let mut st = 0x9E37_79B9u32;
-        for trial in 0..2000usize {
+        for trial in 0..if cfg!(miri) { 60 } else { 2000usize } {
             let lines: [i32; 16] = std::array::from_fn(|_| {
                 st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let m = (st >> 8) as i32 % [2, 14, 16, 18, 8207, 1 << 20][trial % 6];
