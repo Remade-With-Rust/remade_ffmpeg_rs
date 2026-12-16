@@ -218,10 +218,7 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
     // a sum over the (few) distinct clamped pairs + a sign count (table-independent)
     // + an escape count derived from a coordinate-magnitude histogram. Magnitudes
     // clamp at 15 because no table's `maxc` exceeds 15 (`min(|v|,15)≥maxc ⇔ |v|≥maxc`).
-    // Peak is taken over the whole slice (including any trailing unpaired element),
-    // matching the reference: that element is uncoded, yet it still gates the
-    // coverage prune — replicated here so the selection stays byte-identical.
-    let peak = slice.iter().map(|c| c.unsigned_abs()).max().unwrap_or(0) as i32;
+    debug_assert!(slice.len() % 2 == 0, "regions are whole pairs");
     // FLAT histogram, indexed `ax * 16 + ay`, and cells holding that flat index.
     // As a `[[u32; 16]; 16]` indexed by `a as usize` from a `u8`, the scoring loop
     // below could not prove `a <= 15` -- the value is 0..=255 to the compiler -- so
@@ -246,6 +243,12 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
         cmag[ay] += 1;
         i += 2;
     }
+    // The region's peak is the highest populated magnitude; only a region holding
+    // clamped values (15 and up) has to be scanned for the true one.
+    let peak = match cmag.iter().rposition(|&n| n != 0).unwrap_or(0) {
+        15 => slice.iter().map(|c| c.unsigned_abs()).max().unwrap_or(0) as i32,
+        top => top as i32,
+    };
     // sign bits: one per nonzero coordinate (the same for every table).
     let total_signs = cmag[1..].iter().sum::<u32>() as usize;
     // cum[m] = #coords with magnitude ≥ m (for the linbits escape count).
@@ -752,7 +755,8 @@ mod tests {
 
     /// **C gate.** The histogram table search must return the identical
     /// `(table, cost)` as the per-table reference — across small values (the common
-    /// case), escape-range values, all-zero regions, and odd region lengths.
+    /// case), escape-range values and all-zero regions. Regions are whole pairs:
+    /// their bounds are scalefactor-band offsets, 36, or the even `big_end`.
     #[test]
     #[cfg_attr(
         miri,
@@ -773,14 +777,25 @@ mod tests {
                 let m = (rng() as i32) % (span + 1);
                 *v = if rng() & 1 == 0 { m } else { -m };
             }
-            // Random even-aligned region, plus an occasional odd hi.
+            // Random even-aligned region.
             let lo = (rng() as usize % 100) & !1;
-            let hi = (lo + 2 + (rng() as usize % 300)).min(GRANULE_LINES);
+            let hi = (lo + 2 + (rng() as usize % 300 & !1)).min(GRANULE_LINES);
             assert_eq!(
                 best_pair_table(&c, lo, hi),
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
+        }
+    }
+
+    /// Every region bound is even, at every rate, so no region splits a pair.
+    #[test]
+    fn region_bounds_are_whole_pairs() {
+        for rate in [
+            44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000,
+        ] {
+            let sfb = tables::sfb_long_offsets(rate);
+            assert!(sfb.iter().all(|&o| o % 2 == 0), "{rate}: {sfb:?}");
         }
     }
 
