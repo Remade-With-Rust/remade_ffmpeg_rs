@@ -262,10 +262,14 @@ impl Codebook {
     /// (`‖v−vq‖² + λ·codeword_len`). Both give the min-error entry at λ=0.
     pub fn quantize_vector(&self, vector: &[f32], lambda: f32) -> u32 {
         let dim = self.dimensions as usize;
+        let vector = &vector[..dim];
+        if self.lattice.is_none() && vector.iter().all(|x| x.abs() < self.zero_radius) {
+            return self.used_entry[0]; // the all-zero entry: what a non-zero radius promises
+        }
         if let Some((levels, base)) = &self.lattice {
             let mut entry = 0u32;
             let mut mul = 1u32;
-            for &v in &vector[..dim] {
+            for &v in vector {
                 let mut best_j = 0usize;
                 let mut best_d = f32::INFINITY;
                 for (j, &lvl) in levels.iter().enumerate() {
@@ -284,7 +288,7 @@ impl Codebook {
         if have_avx2() && !self.used_entry.is_empty() {
             // SAFETY: `have_avx2()` confirmed the ISA; `vector` is checked to hold `dim` values and
             // the columns hold `dim * used` and `used` values, which is all the kernel reads.
-            let i = unsafe { self.brute_argmin_avx2(&vector[..dim], lambda) };
+            let i = unsafe { self.brute_argmin_avx2(vector, lambda) };
             return self.used_entry[i];
         }
         // Brute force over only the *used* entries. `cost` is a fresh single-provenance scratch
