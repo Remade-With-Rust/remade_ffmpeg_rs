@@ -247,8 +247,11 @@ pub mod isa {
 pub struct TransformState {
     /// Previous granule's IMDCT tail for overlap-add, `[channel][line]`.
     imdct_overlap: [[f32; GRANULE_LINES]; 2],
-    /// Synthesis filterbank FIFO `V[]`, `[channel][1024]`.
+    /// Synthesis filterbank FIFO `V[]`, `[channel][1024]`, a ring.
     synth_fifo: [[f32; 1024]; 2],
+    /// Where each ring's newest slot is. The two advance together while a stream
+    /// is stereo; mono granules advance only the first.
+    synth_head: [usize; 2],
     /// IMDCT output for the synthesis stage, `[channel][line]`. Scratch, not
     /// state: `hybrid_into` writes all 576 lines before synthesis reads them, so
     /// it is reused rather than returned as a fresh zeroed array per granule.
@@ -260,6 +263,7 @@ impl Default for TransformState {
         Self {
             imdct_overlap: [[0.0; GRANULE_LINES]; 2],
             synth_fifo: [[0.0; 1024]; 2],
+            synth_head: [0; 2],
             time: [[0.0; GRANULE_LINES]; 2],
         }
     }
@@ -285,6 +289,7 @@ impl TransformState {
         let Self {
             imdct_overlap,
             synth_fifo,
+            synth_head: [h0, h1],
             time,
         } = self;
         for ch in 0..channels {
@@ -310,9 +315,15 @@ impl TransformState {
                 return; // unreachable: room for one stereo granule was just reserved
             };
             let [f0, f1] = synth_fifo;
+            if h0 != h1 {
+                // The stream was mono for a while: line the second ring up.
+                f1.rotate_left((*h1 + 1024 - *h0) & 1023);
+            }
             prof::time(&prof::SYNTH, || {
-                synthesis::polyphase_stereo_into([t0, t1], [f0, f1], out);
+                synthesis::polyphase_stereo_into([t0, t1], [f0, f1], *h0, out);
             });
+            *h0 = synthesis::head_after(*h0);
+            *h1 = *h0;
             // SAFETY: `out` was the first 1,152 spare slots, so they are within the
             // capacity, and `polyphase_stereo_into` wrote every one of them.
             unsafe { pcm.set_len(pcm.len() + 2 * GRANULE_LINES) };
@@ -322,8 +333,9 @@ impl TransformState {
                 return; // unreachable: room for one mono granule was just reserved
             };
             prof::time(&prof::SYNTH, || {
-                synthesis::polyphase_into(t0, &mut synth_fifo[0], out);
+                synthesis::polyphase_into(t0, &mut synth_fifo[0], *h0, out);
             });
+            *h0 = synthesis::head_after(*h0);
             // SAFETY: `out` was the first 576 spare slots, so they are within the
             // capacity, and `polyphase_into` wrote every one of them.
             unsafe { pcm.set_len(pcm.len() + GRANULE_LINES) };
@@ -665,4 +677,78 @@ fn entropy(
 /// Always [`Error::Unimplemented`](crate::Error::Unimplemented).
 pub fn decode_frame_stub() -> Result<()> {
     Err(Error::Unimplemented("mp3 decode: pipeline not yet built"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Streams that change channel count leave the two synthesis rings at
+    /// different heads; the PCM must be what rings rotated back to 0 after every
+    /// granule give.
+    #[test]
+    fn channel_count_changes_keep_both_synthesis_rings_aligned() {
+        let mut st = 0x1F12_3BB5u32;
+        let mut state = TransformState::new();
+        let (mut overlap, mut fifo) = ([[0f32; GRANULE_LINES]; 2], [[0f32; 1024]; 2]);
+        let gi = [GranuleSideInfo::default(), GranuleSideInfo::default()];
+        for (g, channels) in [2, 1, 1, 1, 2, 2, 1, 2, 1, 1, 2].into_iter().enumerate() {
+            let mut spectrum = GranuleSpectrum::default();
+            for x in spectrum.lines[..channels].as_flattened_mut() {
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                *x = (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            }
+            let mut want = vec![0f32; GRANULE_LINES * channels];
+            for ch in 0..channels {
+                let mut lines = spectrum.lines[ch];
+                antialias::reduce(&gi[ch], &mut lines);
+                let time = imdct::hybrid(&gi[ch], &lines, &mut overlap[ch]);
+                let pcm = synthesis::polyphase(&time, &mut fifo[ch]);
+                for (n, x) in pcm.into_iter().enumerate() {
+                    want[n * channels + ch] = x;
+                }
+            }
+            let mut got = Vec::new();
+            state.granule_to_pcm(&gi, &mut spectrum, channels, &mut got);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "granule {g}, {channels} channels");
+        }
+    }
+
+    /// The claim `touched_lines` rests on: whatever a granule codes, its spectrum
+    /// is +0.0 (not -0.0) from the watermark up once the transform is done, for
+    /// every stereo mode.
+    #[test]
+    fn spectrum_is_zero_above_the_watermark() {
+        use crate::frame::ChannelMode;
+        let mut st = 0x3C6E_F372u32;
+        for nz in (0..=GRANULE_LINES).step_by(2) {
+            for mode in 0..4u8 {
+                let mut spectrum = GranuleSpectrum::default();
+                for ch in 0..2 {
+                    for x in &mut spectrum.lines[ch][..nz >> (ch * (nz & 3))] {
+                        st ^= st << 13;
+                        st ^= st >> 17;
+                        st ^= st << 5;
+                        *x = (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                    }
+                }
+                let mut header = FrameHeader::parse([0xFF, 0xFB, 0x90, 0x40]).unwrap();
+                header.channel_mode = ChannelMode::JointStereo {
+                    ms_stereo: mode & 1 != 0,
+                    intensity_stereo: mode & 2 != 0,
+                };
+                let gi = [GranuleSideInfo::default(), GranuleSideInfo::default()];
+                let sf = scalefactors::ScaleFactors::default();
+                stereo::process(&header, &gi, &sf, &mut spectrum);
+                for lines in &mut spectrum.lines {
+                    antialias::reduce(&gi[0], lines);
+                    let clean = lines[touched_lines(nz)..].iter().all(|x| x.to_bits() == 0);
+                    assert!(clean, "nz {nz}, mode {mode}");
+                }
+            }
+        }
+    }
 }

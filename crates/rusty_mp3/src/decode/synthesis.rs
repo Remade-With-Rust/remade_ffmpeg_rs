@@ -459,16 +459,27 @@ fn have_simd() -> bool {
 /// returning 576 PCM samples. `fifo` is the persistent `V[]` state.
 pub fn polyphase(time: &[f32; GRANULE_LINES], fifo: &mut [f32; 1024]) -> [f32; GRANULE_LINES] {
     let mut pcm = [0f32; GRANULE_LINES];
-    polyphase_into(time, fifo, as_uninit(&mut pcm));
+    polyphase_into(time, fifo, 0, as_uninit(&mut pcm));
+    // Callers of this form hold `V[]` with its newest slot first.
+    fifo.rotate_left(head_after(0));
     pcm
 }
 
-/// [`polyphase`] into storage that need not be initialised; every one of the 576
-/// samples is written. The decoder appends a mono granule to its PCM with this,
-/// where the returned array was zeroed, filled and then copied.
+/// Where a granule's 18 passes, of 64 slots each, leave a ring that began at
+/// `head`. The decoder keeps this between granules; rotating the ring back to 0
+/// after each one moved 1,024 floats per channel.
+#[inline]
+pub(crate) fn head_after(head: usize) -> usize {
+    (head + 1024 * 2 - 64 * SUBBAND_LINES) & 1023
+}
+
+/// [`polyphase`] on a ring whose newest slot is at `head` (a multiple of 64), into
+/// storage that need not be initialised; every one of the 576 samples is written.
+/// The ring's newest slot is at [`head_after`]`(head)` afterwards.
 pub(crate) fn polyphase_into(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
+    head: usize,
     out: &mut [MaybeUninit<f32>; GRANULE_LINES],
 ) {
     // Resolved once per call, not per pass (codec-measurement: the A/B switch
@@ -488,10 +499,10 @@ pub(crate) fn polyphase_into(
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        unsafe { polyphase_avx(time, fifo, out) };
+        unsafe { polyphase_avx(time, fifo, head, out) };
         return;
     }
-    polyphase_impl(time, fifo, out, simd);
+    polyphase_impl(time, fifo, head, out, simd);
 }
 
 /// [`polyphase_impl`] compiled with AVX enabled, so the kernel calls inside inline.
@@ -503,9 +514,10 @@ pub(crate) fn polyphase_into(
 unsafe fn polyphase_avx(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
+    head: usize,
     out: &mut [MaybeUninit<f32>; GRANULE_LINES],
 ) {
-    polyphase_impl(time, fifo, out, true);
+    polyphase_impl(time, fifo, head, out, true);
 }
 
 /// The synthesis body; `simd` selects the kernel twins.
@@ -516,6 +528,7 @@ unsafe fn polyphase_avx(
 fn polyphase_impl(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
+    mut head: usize,
     pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
     simd: bool,
 ) {
@@ -526,15 +539,13 @@ fn polyphase_impl(
     // the FIFO by 64 is a subtraction on `head` instead of a 960-float memmove.
     //
     // The old form moved 960 floats on every one of the 18 passes — 17,280 float
-    // moves per granule per channel, ~17.5 GB across a 7-minute track. Here the
-    // only movement is one 1024-float rotation at the end, 16.9x less.
+    // moves per granule per channel, ~17.5 GB across a 7-minute track. Here
+    // nothing moves: the caller carries `head` from granule to granule.
     //
     // Every span stays contiguous, so nothing is given up in exchange: `head` is
     // always a multiple of 64, `i*128` a multiple of 128, and 1024 a multiple of
     // 32 — so each 32-long run sits inside one 32-aligned block and never wraps
     // mid-run.
-    let mut head = 0usize;
-
     for v in 0..SUBBAND_LINES {
         // Gather this pass's 32 subband samples.
         let mut s = [0f32; SUBBANDS];
@@ -542,7 +553,7 @@ fn polyphase_impl(
             *sv = time[k * SUBBAND_LINES + v];
         }
         // Advance V by 64 and matrix the new 64 values into the front.
-        head = (head + 1024 - 64) & 1023;
+        head = (head + 1024 - 64) & 0x3C0;
         let slot: &mut [f32; 64] = (&mut fifo[head..head + 64])
             .try_into()
             .expect("head is a multiple of 64 below 1024");
@@ -573,9 +584,6 @@ fn polyphase_impl(
             window_scalar_into(fifo, d, head, out);
         }
     }
-    // Restore the canonical `head == 0` layout the caller's state is defined in:
-    // 18 passes advanced head by 18*64 = 1152 ≡ 128 (mod 1024), leaving it at 896.
-    fifo.rotate_left(head);
 }
 
 /// The synthesis filterbank over any number of passes, for one channel: each
@@ -639,7 +647,11 @@ pub fn polyphase_stereo(
     fifo: [&mut [f32; 1024]; 2],
     out: &mut [f32; 2 * GRANULE_LINES],
 ) {
-    polyphase_stereo_into(time, fifo, as_uninit(out));
+    let [f0, f1] = fifo;
+    polyphase_stereo_into(time, [&mut *f0, &mut *f1], 0, as_uninit(out));
+    // As in `polyphase`: this form's rings start at 0.
+    f0.rotate_left(head_after(0));
+    f1.rotate_left(head_after(0));
 }
 
 /// `x` as output storage. Callers only ever write samples through the result, so
@@ -651,12 +663,15 @@ fn as_uninit<const N: usize>(x: &mut [f32; N]) -> &mut [MaybeUninit<f32>; N] {
     unsafe { &mut *std::ptr::from_mut(x).cast() }
 }
 
-/// [`polyphase_stereo`] into storage that need not be initialised; every one of
-/// the 1,152 samples is written. The decoder appends to its PCM with this, where
-/// zeroing the granule first cost 4,600 bytes of stores that nothing read.
+/// [`polyphase_stereo`] on rings whose newest slots are both at `head` (a multiple
+/// of 64; [`head_after`] it afterwards), into storage that need not be
+/// initialised; every one of the 1,152 samples is written. The decoder appends to
+/// its PCM with this, where zeroing the granule first cost 4,600 bytes of stores
+/// that nothing read.
 pub(crate) fn polyphase_stereo_into(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
+    head: usize,
     out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
 ) {
     let simd = super::isa::use_simd();
@@ -664,13 +679,14 @@ pub(crate) fn polyphase_stereo_into(
     if simd {
         super::prof::kernel_tally(&super::prof::K_SYNTH_SIMD, 2 * SUBBAND_LINES as u64);
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        unsafe { polyphase_stereo_avx(time, fifo, out) };
+        unsafe { polyphase_stereo_avx(time, fifo, head, out) };
         return;
     }
     // Elsewhere: two mono passes and an interleave (NEON keeps its kernels).
     let [f0, f1] = fifo;
-    let a = polyphase(time[0], f0);
-    let b = polyphase(time[1], f1);
+    let (mut a, mut b) = ([0f32; GRANULE_LINES], [0f32; GRANULE_LINES]);
+    polyphase_into(time[0], f0, head, as_uninit(&mut a));
+    polyphase_into(time[1], f1, head, as_uninit(&mut b));
     for ((o, &l), &r) in out.chunks_exact_mut(2).zip(&a).zip(&b) {
         o[0].write(l);
         o[1].write(r);
@@ -686,12 +702,12 @@ pub(crate) fn polyphase_stereo_into(
 unsafe fn polyphase_stereo_avx(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
+    mut head: usize,
     out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
 ) {
     let [f0, f1] = fifo;
     let d = &SYNTH_D;
     // See `polyphase_impl` (D2): circular FIFO, both channels advance together.
-    let mut head = 0usize;
     for v in 0..SUBBAND_LINES {
         let mut s0 = [0f32; SUBBANDS];
         let mut s1 = [0f32; SUBBANDS];
@@ -699,7 +715,7 @@ unsafe fn polyphase_stereo_avx(
             s0[k] = time[0][k * SUBBAND_LINES + v];
             s1[k] = time[1][k * SUBBAND_LINES + v];
         }
-        head = (head + 1024 - 64) & 1023;
+        head = (head + 1024 - 64) & 0x3C0;
         let d0: &mut [f32; 64] = (&mut f0[head..head + 64])
             .try_into()
             .expect("64-aligned slot");
@@ -714,8 +730,6 @@ unsafe fn polyphase_stereo_avx(
         // SAFETY: AVX per this fn's contract; `head` is a multiple of 64.
         unsafe { window2_avx(f0, f1, d, head, o) };
     }
-    f0.rotate_left(head);
-    f1.rotate_left(head);
 }
 
 /// [`matrixing_avx`] for two channels in one pass: per channel the identical
@@ -822,6 +836,40 @@ unsafe fn window2_avx(
 mod tests {
     use super::*;
 
+    /// A ring carried from granule to granule by its head gives the bits of one
+    /// rotated back to 0 after each, mono and stereo, over more than one turn.
+    #[test]
+    fn carried_head_matches_rotated_ring() {
+        let mut st = 0x2545_F491u32;
+        let mut granule = || -> [f32; GRANULE_LINES] {
+            std::array::from_fn(|_| {
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+        };
+        let mut rotated = [[0f32; 1024]; 3];
+        let mut carried = [[0f32; 1024]; 3];
+        let mut head = 0;
+        for g in 0..20 {
+            let (l, r) = (granule(), granule());
+            let want_mono = polyphase(&l, &mut rotated[2]);
+            let mut mono = [0f32; GRANULE_LINES];
+            polyphase_into(&l, &mut carried[2], head, as_uninit(&mut mono));
+            assert_eq!(mono.map(f32::to_bits), want_mono.map(f32::to_bits), "{g}");
+
+            let [f0, f1, _] = &mut rotated;
+            let mut want = [0f32; 2 * GRANULE_LINES];
+            polyphase_stereo([&l, &r], [f0, f1], &mut want);
+            let [f0, f1, _] = &mut carried;
+            let mut got = [0f32; 2 * GRANULE_LINES];
+            polyphase_stereo_into([&l, &r], [f0, f1], head, as_uninit(&mut got));
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{g}");
+            head = head_after(head);
+        }
+    }
+
     /// **D14 gate.** The register expand is BIT-identical to the scalar
     /// `expand_g` -- every lane, signed zeros, infinities and NaN payloads
     /// included (negation must be a pure sign flip).
@@ -898,8 +946,15 @@ mod tests {
             }
             let mut got = [0f32; 2 * GRANULE_LINES];
             polyphase_stereo([&t[0], &t[1]], [&mut fa0, &mut fa1], &mut got);
-            let l = polyphase_impl(&t[0], &mut fb0, false);
-            let r = polyphase_impl(&t[1], &mut fb1, false);
+            // The scalar kernels, on rings rotated back to 0.
+            let scalar = |time, fifo: &mut [f32; 1024]| {
+                let mut pcm = [0f32; GRANULE_LINES];
+                polyphase_impl(time, fifo, 0, as_uninit(&mut pcm), false);
+                fifo.rotate_left(head_after(0));
+                pcm
+            };
+            let l = scalar(&t[0], &mut fb0);
+            let r = scalar(&t[1], &mut fb1);
             for n in 0..GRANULE_LINES {
                 assert_eq!(got[2 * n].to_bits(), l[n].to_bits(), "L[{n}] granule {g}");
                 assert_eq!(
