@@ -115,49 +115,65 @@ output is unchanged, which adds the same fixed cost to both arms. The
 FFmpeg comparison table above is from 0.1 and has **not** been re-measured
 against 0.2.
 
-## Vorbis encode
+## Vorbis
 
-72 s of concatenated CC0/PD music (piano + guitar), best-of-7 (parallel) / best-of-5
-(single), 24-core box. Realtime = clip duration ÷ encode time. libvorbis is
-single-threaded per stream by design.
+Measured December 2026 under WSL 2. The corpus is four 60-second stereo clips at
+44.1 kHz: guitar, piano, vocals and applause. Everything ran on one pinned core with
+the programs interleaved.
 
-| Encoder · setting | bitrate | parallel (24-core) | single-thread |
-|---|---:|---:|---:|
-| **rff** −q:a 4 | 50 kb/s | **650× RT** | 98× RT |
-| **rff** −q:a 6 | 85 kb/s | 537× RT | 74× RT |
-| **rff** −q:a 8 | 139 kb/s | 443× RT | 60× RT |
-| ffmpeg libvorbis −q:a 5 *(ref)* | 147 kb/s | 86× RT | 87× RT |
-| ffmpeg libvorbis −q:a 7 *(ref)* | 204 kb/s | 84× RT | — |
+### Decode
 
-At a matched ~140 kb/s: **parallel 443× vs 86× → ~5.2× faster**; **single-thread 60×
-vs 87× → ~1.45× slower**. The frame-parallel encode is the lever libvorbis can't
-answer; the single-thread deficit is our rate-distortion residue classifier doing more
-work than libvorbis's cheaper heuristic (closed from 4.7× to ~1.4× via an energy-bucket
-class shortlist).
+Files made by libvorbis. Times are in milliseconds per 60-second clip. Our decoder
+won 24 of 24 rounds against symphonia 0.5.5 and lewton 0.10.2 in every row, and two
+runs of it agreed within 4%. FFmpeg 8.0.1 was timed as a process, less its time to copy
+the stream without decoding, over 9 rounds.
 
-### Quality (PEAQ ODG)
+| Clip | `-q` | rusty_vorbis | Times real time | vs symphonia | vs lewton | vs FFmpeg |
+|---|---:|---:|---:|---:|---:|---:|
+| guitar | 3 | 24.6 | 2,436× | 2.22× | 4.73× | 3.78× |
+| guitar | 5 | 23.8 | 2,521× | 2.20× | 4.71× | 4.24× |
+| guitar | 8 | 31.6 | 1,898× | 1.94× | 4.49× | 4.14× |
+| piano | 3 | 19.3 | 3,111× | 2.41× | 5.03× | 3.73× |
+| piano | 5 | 23.0 | 2,613× | 2.30× | 4.65× | 2.83× |
+| piano | 8 | 22.7 | 2,644× | 2.19× | 4.78× | 2.86× |
+| vocals | 3 | 15.8 | 3,800× | 2.54× | 5.13× | 3.10× |
+| vocals | 5 | 17.8 | 3,362× | 2.42× | 4.95× | 3.03× |
+| vocals | 8 | 19.0 | 3,158× | 2.41× | 4.89× | 3.05× |
+| applause | 3 | 21.8 | 2,747× | 2.02× | 4.73× | 6.18× |
+| applause | 5 | 30.3 | 1,982× | 1.80× | 4.86× | 5.22× |
+| applause | 8 | 41.5 | 1,446× | 1.76× | 4.76× | 4.87× |
 
-Encode → **ffmpeg** decode → PEAQ (numpy_PEAQ, validated to the MATLAB reference
-ODG −3.875) with signed sample-accurate alignment. ODG scale [−4, 0]; **higher is
-better**, 0 = transparent. At matched bitrate **libvorbis leads** — its psychoacoustic
-model allocates bits better.
+### Encode
 
-| clip | rate | rff ODG | libvorbis ODG |
-|---|---:|---:|---:|
-| piano (tonal) | ~85 kb/s | −2.25 | **−1.53** |
-| piano (tonal) | ~120 kb/s | −0.87 | **−0.25** |
-| guitar (transient) | ~135 kb/s | −1.4 (interp.) | **−0.91** |
+The same `-q` means different things to the two encoders: ours writes 27 to 64 kbps at
+`-q 3`, libvorbis 88 to 155. So the comparison holds quality, not `-q`. libvorbis ran at
+`-q 3` through FFmpeg, with FFmpeg's input and output subtracted; 15 rounds, and ours was
+faster in all 15 of each row.
 
-- **libvorbis is ~0.6–0.7 ODG ahead on tonal content** at every matched bitrate.
-- **Guitar shows a pre-echo dip:** rff's ODG *sags* near 50–70 kb/s (−3.8) even as
-  waveform correlation *rises* (0.80 → 0.97). That's the long-block window smearing
-  each attack backwards in time — audible pre-echo PEAQ penalises. **Block switching**
-  (short blocks over transients) is implemented and TDAC-proven; enabling it (`VORBIS_BS`)
-  lifts guitar +0.14 ODG. Env-gated pending a tuned detector + streaming integration.
+| Clip | Our `-q` | Ours, ms | libvorbis, ms | Speed | kbps, ours / libvorbis | ODG, ours / libvorbis |
+|---|---:|---:|---:|---:|---:|---:|
+| guitar | 10 | 473 | 963 | 2.06× | 202 / 117 | −0.16 / −0.24 |
+| piano | 10 | 357 | 790 | 2.21× | 159 / 96 | −0.18 / −0.22 |
+| vocals | 8 | 419 | 906 | 2.19× | 113 / 88 | −0.29 / −0.30 |
+| applause | 10 | 635 | 1,163 | 1.82× | 297 / 155 | −0.96 / −0.20 (not matched) |
 
-Reproduce: `tools/quality/` (`fetch_corpus.sh`, `peaq_align.py`, `setup_peaq.py`).
-Honest summary: **decisively faster (5–6× parallel), competitive single-thread (~1.4×
-slower), behind on perceptual quality** (libvorbis's two decades of tuning lead).
+ODG is PEAQ's score, from 0 (no audible difference) down to −4, averaged over both
+channels of a 10-second excerpt.
+
+**libvorbis gives better quality per bit.** At about the same bitrate:
+
+| Clip | Ours | libvorbis |
+|---|---|---|
+| guitar | −0.86 at 107 kbps | −0.38 at 99 kbps |
+| piano | −0.77 at 111 kbps | −0.04 at 114 kbps |
+| vocals | −0.91 at 81 kbps | −0.30 at 87 kbps |
+| applause | −2.06 at 146 kbps | −0.20 at 153 kbps |
+
+On several cores our encoder works on many blocks at once, which libvorbis does not do
+for one stream. An earlier run measured 5.2× at about 140 kbps on 24 cores; it has not
+been repeated since the encoder became faster.
+
+The PEAQ tools are in `tools/quality/` (`setup_peaq.py`, `peaq_align.py`).
 
 ## Caveats
 
@@ -174,4 +190,4 @@ slower), behind on perceptual quality** (libvorbis's two decades of tuning lead)
 ## Not yet benchmarked
 
 MP3 / AAC / AVIF decode, and the remaining encode paths — same methodology, added as
-they are tuned. (VP9 decode + Vorbis encode measured above.)
+they are tuned. (VP9 decode and Vorbis are measured above.)

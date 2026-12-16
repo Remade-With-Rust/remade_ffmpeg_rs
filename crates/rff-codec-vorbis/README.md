@@ -4,21 +4,26 @@
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE)
 
-The **Vorbis** codec adapter for **remade_ffmpeg_rs** — decode and encode via
-our in-house [`rusty_vorbis`](https://crates.io/crates/rusty_vorbis), *the first
-permissively-licensed Vorbis encoder in Rust*. No C, no FFI.
+**Vorbis for [remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs).**
+This crate connects the pure-Rust [`rusty_vorbis`](https://crates.io/crates/rusty_vorbis)
+engine to the rff codec registry. No C, no FFI, royalty-free.
 
-- **Decoder** — matches FFmpeg 8.1's native decoder: `f32` output in FFmpeg/WAV
-  channel order, the stream end trimmed to the final page's granule position,
-  identical frame counts and a max abs difference around 2e-7 (1–8 channels,
-  q0–q10, 8–96 kHz). Ogg demux + decode to `f32` through the rff engine runs
-  ~1.6× faster than symphonia 0.5.5 (10-minute stereo q5 file, in-process,
-  pinned) and the `rff` CLI decodes it ~2.3× faster than it did with lewton.
+- **Decode:** at about 2,600× real time on one core, with FFmpeg's channel
+  order, frame counts and end trimming.
+- **Encode:** `-q:a 0` to `-q:a 10`, about twice as fast as libvorbis per core at
+  matched quality on music. libvorbis still needs fewer bits for that quality.
 
-- **Encoder** — window → N/4-FFT MDCT → Bark-scale masking floor → channel coupling + point stereo → rate-distortion residue VQ, emitting an embedded libvorbis setup header. Driven with `-q:a 0–9`.
-- **FFmpeg decodes our output**, validated packet-exact against `lewton` and libvorbis.
-- **~5.3× faster than libvorbis wall-clock** (stereo music, 24 cores) via frame-parallel encoding over a structure-of-arrays + AVX2 residue-VQ search and an energy-bucket class shortlist (PEAQ-validated perceptually neutral, ΔODG ≤ 0.03). Per-thread it is ~1.4× behind libvorbis, down from 4.7×.
-- Vorbis is royalty-free.
+[`rusty_vorbis`](https://crates.io/crates/rusty_vorbis) has the benchmarks and how they
+were made.
+
+## Which crate do I need?
+
+| You want | Use |
+|---|---|
+| The command line | [`rff-cli`](https://crates.io/crates/rff-cli) |
+| The whole media engine as a library | [`remade-ffmpeg`](https://crates.io/crates/remade-ffmpeg) |
+| Only Vorbis | [`rusty_vorbis`](https://crates.io/crates/rusty_vorbis) |
+| Vorbis in your own rff registry | this crate |
 
 ## Usage
 
@@ -37,29 +42,6 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 ```
-
-## Part of Remade With Rust
-
-This crate is one layer of
-**[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)** — a
-ground-up, permissively-licensed Rust rebuild of FFmpeg: a drop-in
-`ffmpeg`/`ffprobe` CLI on pure-Rust codecs, with no copyleft. Most users want
-the [`remade-ffmpeg`](https://crates.io/crates/remade-ffmpeg) engine facade or the
-[`rff-cli`](https://crates.io/crates/rff-cli) binaries rather than this crate
-directly.
-
-Also check out our sister project
-**[FFAI](https://github.com/Remade-With-Rust/FFAI)** — media for an AI-first
-world — and the rest of
-**[github.com/remade-with-rust](https://github.com/remade-with-rust)**, including
-the standalone codec crates
-[`rusty_h264`](https://crates.io/crates/rusty_h264),
-[`rusty_vp9`](https://crates.io/crates/rusty_vp9),
-[`rusty_mp3`](https://crates.io/crates/rusty_mp3),
-[`rusty_aac`](https://crates.io/crates/rusty_aac),
-[`rusty-opus`](https://crates.io/crates/rusty-opus),
-[`rusty_vorbis`](https://crates.io/crates/rusty_vorbis), and the
-[rusty-av1-toolkit](https://github.com/Remade-With-Rust/rusty-av1-toolkit) forks.
 
 ## About Mata Network
 
