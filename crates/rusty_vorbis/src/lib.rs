@@ -398,22 +398,22 @@ impl VorbisEncoder {
                     s.spawn(move || {
                         for (j, res) in slot.iter_mut().enumerate() {
                             let bi = base + j;
-                            let blocks: Vec<Vec<f32>> = if bi < starts.len() {
+                            let padded: Vec<Vec<f32>>;
+                            let blocks: Vec<&[f32]> = if bi < starts.len() {
                                 let pos = starts[bi];
-                                (0..channels)
-                                    .map(|c| chans[c][pos..pos + N].to_vec())
-                                    .collect()
+                                (0..channels).map(|c| &chans[c][pos..pos + N]).collect()
                             } else {
                                 let pos = tail.unwrap();
-                                (0..channels)
+                                padded = (0..channels)
                                     .map(|c| {
                                         let mut b = chans[c][pos..].to_vec();
                                         b.resize(N, 0.0);
                                         b
                                     })
-                                    .collect()
+                                    .collect();
+                                padded.iter().map(Vec::as_slice).collect()
                             };
-                            *res = frame::encode_long_packet(setup, &blocks, sr, q);
+                            *res = frame::encode_long_packet_from(setup, &blocks, sr, q);
                         }
                     });
                 }

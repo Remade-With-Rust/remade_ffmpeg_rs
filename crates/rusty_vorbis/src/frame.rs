@@ -7,7 +7,7 @@
 
 use crate::{Error, Result};
 
-use super::mdct::{apply_window, mdct_forward, window_bounds, window_for};
+use super::mdct::{mdct_forward, window_bounds, window_for};
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
 
@@ -338,6 +338,21 @@ pub fn encode_long_packet(
     encode_block(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
 }
 
+/// [`encode_long_packet`] from blocks borrowed out of the stream's buffers.
+pub(crate) fn encode_long_packet_from(
+    setup: &SetupTables,
+    ch_blocks: &[&[f32]],
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let mode_idx = setup
+        .modes
+        .iter()
+        .position(|m| m.blockflag)
+        .ok_or_else(|| Error::invalid("vorbis encode: no long-block mode"))?;
+    encode_block_from(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
+}
+
 /// Encode one block of any size/mode for all channels into a Vorbis audio packet. `mode_idx`
 /// selects long (blockflag) or short; `prev_long`/`next_long` are the neighbour sizes, driving the
 /// long block's transition window + its emitted window flags (short blocks are always symmetric and
@@ -345,6 +360,29 @@ pub fn encode_long_packet(
 pub fn encode_block(
     setup: &SetupTables,
     ch_blocks: &[Vec<f32>],
+    mode_idx: usize,
+    prev_long: bool,
+    next_long: bool,
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let blocks: Vec<&[f32]> = ch_blocks.iter().map(Vec::as_slice).collect();
+    encode_block_from(
+        setup,
+        &blocks,
+        mode_idx,
+        prev_long,
+        next_long,
+        sample_rate,
+        quality,
+    )
+}
+
+/// [`encode_block`] from borrowed blocks: the window is applied on the way out of them, so a block
+/// is never copied first.
+fn encode_block_from(
+    setup: &SetupTables,
+    ch_blocks: &[&[f32]],
     mode_idx: usize,
     prev_long: bool,
     next_long: bool,
@@ -363,8 +401,7 @@ pub fn encode_block(
     let _tm = std::time::Instant::now();
     let mut spectra = Vec::with_capacity(channels);
     for block in ch_blocks {
-        let mut w = block.clone();
-        apply_window(&mut w, &window);
+        let w: Vec<f32> = block.iter().zip(&*window).map(|(s, w)| s * w).collect();
         spectra.push(mdct_forward(&w));
     }
     #[cfg(test)]
