@@ -53,6 +53,7 @@ mod bits;
 mod floor;
 mod header;
 mod imdct;
+mod overlap;
 pub mod prof;
 mod residue;
 
@@ -64,6 +65,7 @@ use bits::BitReader;
 use floor::FloorDecode;
 use header::{ilog, Floor, Setup};
 use imdct::Dct4;
+use overlap::{unfold, Slope};
 
 /// Per-channel floor outcome for the current packet.
 #[derive(Clone, Copy, PartialEq)]
@@ -71,18 +73,6 @@ enum ChFloor {
     Unused,
     One,
     Zero(u64),
-}
-
-/// The Vorbis window slope `sin(π/2 · sin²(π/2 · (x+½)/n))`, x in 0..n,
-/// computed in f64 (FFmpeg ships the same curve as precomputed tables).
-fn window_slope(n: usize) -> Vec<f32> {
-    use std::f64::consts::FRAC_PI_2;
-    (0..n)
-        .map(|x| {
-            let v = (FRAC_PI_2 * (x as f64 + 0.5) / n as f64).sin();
-            (FRAC_PI_2 * v * v).sin() as f32
-        })
-        .collect()
 }
 
 /// A Vorbis I decoder. See the [module docs](self).
@@ -98,13 +88,16 @@ pub struct Decoder {
     submap_channels: Vec<Vec<Vec<u8>>>,
     dct: [Dct4; 2],
     /// Window slopes for half-lengths `bs[0]/2` and `bs[1]/2`.
-    slope: [Vec<f32>; 2],
+    slope: [Slope; 2],
 
     // --- persistent overlap state ---
     has_prev: bool,
     prev_len: usize,
-    /// `channels x bs[1]/2`, channel `c` at `c * bs[1]/2`.
-    prev: Vec<f32>,
+    /// DCT-IV outputs of this block and of the previous one, which is where its
+    /// windowed right half comes from: `channels x bs[1]/2` each, channel `c` at
+    /// `c * bs[1]/2`. Swapped after every packet.
+    dct_out: Vec<f32>,
+    dct_prev: Vec<f32>,
 
     // --- per-packet scratch (sized once) ---
     /// Spectra, `channels x n/2` with stride `n/2` of the current block. All
@@ -126,9 +119,7 @@ pub struct Decoder {
     no_residue: Vec<bool>,
     skip: Vec<bool>,
     residue: residue::Scratch,
-    dct_out: Vec<f32>,
     fft_scratch: Vec<[f32; 2]>,
-    blk: Vec<f32>,
 }
 
 impl Decoder {
@@ -159,10 +150,11 @@ impl Decoder {
             mode_bits: ilog(setup.modes.len() as u64 - 1),
             submap_channels,
             dct: [Dct4::new(bs[0] / 2), Dct4::new(bs[1] / 2)],
-            slope: [window_slope(bs[0] / 2), window_slope(bs[1] / 2)],
+            slope: [Slope::new(bs[0] / 2), Slope::new(bs[1] / 2)],
             has_prev: false,
             prev_len: 0,
-            prev: vec![0.0; channels * half],
+            dct_out: vec![0.0; channels * half],
+            dct_prev: vec![0.0; channels * half],
             spectra: vec![0.0; channels * half],
             interleave: vec![0.0; channels * half],
             coded: vec![0; channels],
@@ -175,9 +167,7 @@ impl Decoder {
             no_residue: vec![false; channels],
             skip: Vec::with_capacity(channels),
             residue: residue::Scratch::default(),
-            dct_out: vec![0.0; half],
             fft_scratch: vec![[0.0; 2]; half / 2],
-            blk: vec![0.0; bs[1]],
             ident,
             comment,
             setup,
@@ -575,11 +565,10 @@ impl Decoder {
         let half = self.bs[1] / 2;
         let out_len = rws - lws;
         let plen = self.prev_len;
-        let new_prev_len = rwe - rws;
         let mapping = &self.setup.mappings[mapping_idx];
         for c in 0..ch {
             let spec = &mut spectra[c * n2..(c + 1) * n2];
-            let t = &mut self.dct_out[..n2];
+            let t = &mut self.dct_out[c * half..c * half + n2];
             let lines = coded[c];
             match self.ch_floor[c] {
                 ChFloor::Unused => t.fill(0.0),
@@ -609,61 +598,21 @@ impl Decoder {
                 }
             }
             spec[..lines].fill(0.0);
-            // Unfold y[lws..rwe] of the IMDCT into `blk`.
-            let blk = &mut self.blk[..rwe - lws];
-            unfold(t, n, lws, rwe, blk);
-            let prev = &mut self.prev[c * half..c * half + half];
             if self.has_prev {
-                let pcm = &mut self.pcm[c * self.max_frames..c * self.max_frames + out_len];
-                let sl = &self.slope[left_slope][..plen];
-                for ((((o, &x), &p), &w), &wr) in pcm[..plen]
-                    .iter_mut()
-                    .zip(&blk[..plen])
-                    .zip(&prev[..plen])
-                    .zip(sl)
-                    .zip(sl.iter().rev())
-                {
-                    *o = x * w + p * wr;
-                }
-                pcm[plen..].copy_from_slice(&blk[plen..out_len]);
+                let pcm = &mut self.pcm[c * self.max_frames..][..out_len];
+                let (overlap, rest) = pcm.split_at_mut(plen);
+                let old = &self.dct_prev[c * half..][..half];
+                self.slope[left_slope].overlap(t, old, lws, overlap);
+                unfold(t, n, lws + plen, rws, rest);
             }
-            prev[..new_prev_len].copy_from_slice(&blk[rws - lws..rwe - lws]);
             tp = prof::add(prof::OLA, tp);
         }
         let _ = tp;
         let frames = if self.has_prev { out_len } else { 0 };
         self.has_prev = true;
-        self.prev_len = new_prev_len;
+        self.prev_len = rwe - rws;
+        std::mem::swap(&mut self.dct_out, &mut self.dct_prev);
         Ok(frames)
-    }
-}
-
-/// Write `y[a..b]` of the unscaled IMDCT of block size `n` (see `imdct`) from
-/// the DCT-IV output `t` into `dst[..b-a]`.
-fn unfold(t: &[f32], n: usize, a: usize, b: usize, dst: &mut [f32]) {
-    let n4 = n / 4;
-    let n34 = 3 * n4;
-    // Region 1: [0, n/4): t[n/4 + i].
-    let (s, e) = (a.min(n4), b.min(n4));
-    if s < e {
-        dst[s - a..e - a].copy_from_slice(&t[n4 + s..n4 + e]);
-    }
-    // Region 2: [n/4, 3n/4): -t[3n/4 - 1 - i].
-    let (s, e) = (a.max(n4).min(n34), b.max(n4).min(n34));
-    if s < e {
-        for (d, &v) in dst[s - a..e - a]
-            .iter_mut()
-            .zip(t[n34 - e..n34 - s].iter().rev())
-        {
-            *d = -v;
-        }
-    }
-    // Region 3: [3n/4, n): -t[i - 3n/4].
-    let (s, e) = (a.max(n34), b.max(n34));
-    if s < e {
-        for (d, &v) in dst[s - a..e - a].iter_mut().zip(&t[s - n34..e - n34]) {
-            *d = -v;
-        }
     }
 }
 
