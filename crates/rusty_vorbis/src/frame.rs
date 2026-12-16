@@ -74,37 +74,6 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
     Ok(())
 }
 
-/// VQ-encode one partition segment with a book across one cascade pass: for each `dim`-wide
-/// chunk, pick the (rate-distortion) best entry, optionally write its codeword, and subtract
-/// the reconstructed vector (so later passes refine the residual — the decode ADDs). Returns
-/// the number of codeword bits (written or simulated).
-fn vq_pass(
-    seg: &mut [f32],
-    book: &Codebook,
-    lambda: f32,
-    mut bw: Option<&mut BitWriter>,
-) -> Result<u32> {
-    let dim = book.dimensions as usize;
-    let vq = book
-        .vq
-        .as_ref()
-        .expect("residue book must have a VQ lookup");
-    let mut bits = 0u32;
-    let mut i = 0;
-    while i + dim <= seg.len() {
-        let e = book.quantize_vector(&seg[i..i + dim], lambda) as usize;
-        bits += book.lengths[e] as u32;
-        if let Some(bw) = bw.as_deref_mut() {
-            write_entry(bw, book, e as u32)?;
-        }
-        for d in 0..dim {
-            seg[i + d] -= vq[e * dim + d];
-        }
-        i += dim;
-    }
-    Ok(bits)
-}
-
 /// Rate-distortion cost (`distortion + λ·bits`) of coding `seg` with the cascade `books`, or
 /// `None` once it is certain not to be below `best`. `least_bits` is the least the cascade can
 /// take (every codeword the shortest of its book).
@@ -114,8 +83,9 @@ fn vq_pass(
 /// squares in order, so a prefix of it is a partial sum of the finished one and never above it; the
 /// bits are whole numbers; and rounding keeps the order of both.
 ///
-/// `work` is a caller-owned scratch buffer (reused across the classify trials to avoid a
-/// per-trial allocation); its prior contents are overwritten.
+/// `work` and `entries` are caller-owned buffers (reused across the classify trials to avoid a
+/// per-trial allocation); their prior contents are overwritten. `entries` receives the codebook
+/// entries chosen, pass by pass, which is what the emitter writes if this class wins.
 fn cascade_cost(
     seg: &[f32],
     books: &[i16; 8],
@@ -123,9 +93,11 @@ fn cascade_cost(
     lambda: f32,
     (mut least_bits, best): (u32, f32),
     work: &mut Vec<f32>,
+    entries: &mut Vec<u32>,
 ) -> Option<f32> {
     work.clear();
     work.extend_from_slice(seg);
+    entries.clear();
     let mut distortion = 0.0f32;
     let mut passes = books.iter().filter(|&&b| b >= 0).peekable();
     while let Some(&b) = passes.next() {
@@ -139,6 +111,7 @@ fn cascade_cost(
         let mut vectors = work.chunks_exact_mut(dim);
         for x in &mut vectors {
             let e = book.quantize_vector(x, lambda) as usize;
+            entries.push(e as u32);
             least_bits += u32::from(book.lengths[e] - book.min_len);
             for (x, u) in x.iter_mut().zip(&rows[e * dim..(e + 1) * dim]) {
                 *x -= u;
@@ -198,6 +171,11 @@ fn encode_residue2(
     let window = class_window();
     let mut classes = vec![0u8; partitions];
     let mut work = Vec::with_capacity(psize);
+    // The winning trials' codebook entries, partition after partition, each in pass order; and
+    // where the next pass of each partition starts.
+    let mut chosen: Vec<u32> = Vec::with_capacity(v.len());
+    let mut next = vec![0u32; partitions];
+    let (mut trial, mut winner) = (Vec::with_capacity(3 * psize), Vec::with_capacity(3 * psize));
     // Per class, two bounds that rule a trial out before it is run.
     // - The peak below which every book of its cascade returns the all-zero vector: the class then
     //   leaves the partition as it is and pays bits for it, so class 0 cannot lose.
@@ -252,12 +230,19 @@ fn encode_residue2(
             }
             let limits = (least_bits, best_cost);
             let books = &resid.books[c];
-            if let Some(cost) = cascade_cost(seg, books, codebooks, lambda, limits, &mut work) {
+            if let Some(cost) =
+                cascade_cost(seg, books, codebooks, lambda, limits, &mut work, &mut trial)
+            {
                 best_cost = cost;
                 best_c = c;
+                std::mem::swap(&mut trial, &mut winner);
             }
         }
         *cl = best_c as u8;
+        next[p] = chosen.len() as u32;
+        if best_c != 0 {
+            chosen.extend_from_slice(&winner);
+        }
         #[cfg(test)]
         if classdump::ON.load(std::sync::atomic::Ordering::Relaxed) {
             classdump::DATA.lock().unwrap().push((energy, best_c as u8));
@@ -272,7 +257,6 @@ fn encode_residue2(
     // 2. Emit — exactly mirroring residue_packet_decode_inner's pass/partition order.
     #[cfg(test)]
     let _te = std::time::Instant::now();
-    let mut work = v.clone();
     for pass in 0..8 {
         let mut pc = 0;
         while pc < partitions {
@@ -297,8 +281,13 @@ fn encode_residue2(
                 let c = classes[pc] as usize;
                 let book = resid.books[c][pass];
                 if book >= 0 {
-                    let seg = &mut work[begin + pc * psize..begin + (pc + 1) * psize];
-                    vq_pass(seg, &codebooks[book as usize], lambda, Some(bw))?;
+                    let book = &codebooks[book as usize];
+                    let from = next[pc] as usize;
+                    let to = from + psize / usize::from(book.dimensions);
+                    for &e in &chosen[from..to] {
+                        write_entry(bw, book, e)?;
+                    }
+                    next[pc] = to as u32;
                 }
                 pc += 1;
             }
