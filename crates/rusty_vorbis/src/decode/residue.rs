@@ -136,6 +136,8 @@ pub(crate) enum Path {
     Dim1,
     Dim2,
     Dim4,
+    /// What libvorbis uses for 5.1.
+    Dim5,
     Dim8,
     /// Formats 1 and 2, any other dimension.
     Spill,
@@ -164,6 +166,7 @@ impl Step {
             1 => Path::Dim1,
             2 if psize % 2 == 0 => Path::Dim2,
             4 if psize % 4 == 0 => Path::Dim4,
+            5 if psize % 5 == 0 => Path::Dim5,
             8 if psize % 8 == 0 => Path::Dim8,
             _ => Path::Spill,
         };
@@ -277,6 +280,7 @@ fn decode_passes(
             Path::Dim1 => partition_whole::<1>(book, br, &mut v[..psize]),
             Path::Dim2 => partition_whole::<2>(book, br, &mut v[..psize]),
             Path::Dim4 => partition_whole::<4>(book, br, &mut v[..psize]),
+            Path::Dim5 => partition_whole::<5>(book, br, &mut v[..psize]),
             Path::Dim8 => partition_whole::<8>(book, br, &mut v[..psize]),
             Path::Spill => partition_spill(book, br, v, psize),
             Path::Scatter => partition_0(book, br, v, psize),
