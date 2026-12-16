@@ -257,6 +257,12 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
 
     let all_lens = pair_lens();
     let mut best = (usize::MAX, 0u8);
+    // The escape tables are two codebooks, not sixteen: 16-23 share one and 24-31
+    // another, differing only in `linbits`, which never falls as the table number
+    // rises. The codeword and sign bits are equal across a family, so its first
+    // covering table costs no more than the rest, and a tie keeps the lower number
+    // anyway. `escape_families_share_a_codebook` pins the two facts this rests on.
+    let mut family_costed = [false; 2];
     for table in 0u8..PAIR_TABLES.len() as u8 {
         let t = PAIR_TABLES[table as usize];
         if pair_table_max(t) < peak {
@@ -267,6 +273,9 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
             if best.0 > 0 {
                 best = (0, table);
             }
+            continue;
+        }
+        if t.linbits > 0 && std::mem::replace(&mut family_costed[usize::from(table >= 24)], true) {
             continue;
         }
         let maxc = t.dim as usize - 1;
@@ -580,6 +589,27 @@ mod tests {
             original: true,
             emphasis: 0,
         }
+    }
+
+    /// What lets `best_pair_table` cost one table per escape family: within 16-23
+    /// and within 24-31 every codeword length is the same, `linbits` never falls,
+    /// and all of them escape at 15.
+    #[test]
+    fn escape_families_share_a_codebook() {
+        for family in [16..24usize, 24..32] {
+            let first = PAIR_TABLES[family.start];
+            let mut linbits = 0;
+            for t in family {
+                let t = PAIR_TABLES[t];
+                assert_eq!(t.dim, 16);
+                assert!(t.linbits > 0 && t.linbits >= linbits, "linbits fell");
+                linbits = t.linbits;
+                for idx in 0..256 {
+                    assert_eq!(t.book.code_len(idx), first.book.code_len(idx));
+                }
+            }
+        }
+        assert!(PAIR_TABLES[..16].iter().all(|t| t.linbits == 0));
     }
 
     /// Select tables, encode, decode back — coefficients must survive exactly.
