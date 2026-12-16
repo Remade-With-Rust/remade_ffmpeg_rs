@@ -883,7 +883,7 @@ mod tests {
     use super::*;
     use crate::bits::BoolDecoder;
     use crate::quant::{ac_quant, dc_quant};
-    use crate::token::{decode_coefs, default_coef_probs, get_scan};
+    use crate::token::{decode_coefs, default_coef_probs, get_scan, get_scan_steps};
     use crate::transform::TxType;
 
     fn xs(s: &mut u64) -> u64 {
@@ -976,8 +976,7 @@ mod tests {
                     &mut bd,
                     coef_probs,
                     tx_size,
-                    scan,
-                    nb,
+                    get_scan_steps(tx_size, tx),
                     (dc, ac),
                     ctx0,
                     &mut dqcoeff,

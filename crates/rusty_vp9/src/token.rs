@@ -65,6 +65,79 @@ fn read_coeff(w: &mut Window, probs: &[u8], n: usize) -> i32 {
     val
 }
 
+/// What the token loop needs at one scan index, in one 8-byte load.
+#[derive(Clone, Copy)]
+pub struct ScanStep {
+    /// Raster position of the coefficient.
+    pos: u16,
+    /// Raster positions of its two context neighbours.
+    nb: [u16; 2],
+    /// Its band times 6: `band6 + ctx` indexes the flattened `[band][ctx]`
+    /// probability and count tables.
+    band6: u16,
+}
+
+const fn scan_steps<const N: usize, const M: usize>(
+    scan: &[i16; N],
+    nb: &[i16; M],
+    band: &[u8],
+) -> [ScanStep; N] {
+    let mut out = [ScanStep {
+        pos: 0,
+        nb: [0, 0],
+        band6: 0,
+    }; N];
+    let mut c = 0;
+    while c < N {
+        out[c] = ScanStep {
+            pos: scan[c] as u16,
+            nb: [nb[2 * c] as u16, nb[2 * c + 1] as u16],
+            band6: band[c] as u16 * 6,
+        };
+        c += 1;
+    }
+    out
+}
+
+/// The scan steps of a transform block: [`get_scan`]'s tables, with the band
+/// map, interleaved for the decoder.
+pub fn get_scan_steps(tx_size: usize, tx_type: TxType) -> &'static [ScanStep] {
+    macro_rules! steps {
+        ($scan:ident, $nb:ident, $band:ident) => {{
+            static T: [ScanStep; $scan.len()] = scan_steps(&$scan, &$nb, &$band);
+            &T
+        }};
+    }
+    match (tx_size, tx_type) {
+        (0, TxType::AdstDct) => steps!(ROW_SCAN_4X4, ROW_SCAN_4X4_NEIGHBORS, COEFBAND_4X4),
+        (0, TxType::DctAdst) => steps!(COL_SCAN_4X4, COL_SCAN_4X4_NEIGHBORS, COEFBAND_4X4),
+        (0, _) => steps!(DEFAULT_SCAN_4X4, DEFAULT_SCAN_4X4_NEIGHBORS, COEFBAND_4X4),
+        (1, TxType::AdstDct) => steps!(ROW_SCAN_8X8, ROW_SCAN_8X8_NEIGHBORS, COEFBAND_8X8PLUS),
+        (1, TxType::DctAdst) => steps!(COL_SCAN_8X8, COL_SCAN_8X8_NEIGHBORS, COEFBAND_8X8PLUS),
+        (1, _) => steps!(
+            DEFAULT_SCAN_8X8,
+            DEFAULT_SCAN_8X8_NEIGHBORS,
+            COEFBAND_8X8PLUS
+        ),
+        (2, TxType::AdstDct) => {
+            steps!(ROW_SCAN_16X16, ROW_SCAN_16X16_NEIGHBORS, COEFBAND_8X8PLUS)
+        }
+        (2, TxType::DctAdst) => {
+            steps!(COL_SCAN_16X16, COL_SCAN_16X16_NEIGHBORS, COEFBAND_8X8PLUS)
+        }
+        (2, _) => steps!(
+            DEFAULT_SCAN_16X16,
+            DEFAULT_SCAN_16X16_NEIGHBORS,
+            COEFBAND_8X8PLUS
+        ),
+        _ => steps!(
+            DEFAULT_SCAN_32X32,
+            DEFAULT_SCAN_32X32_NEIGHBORS,
+            COEFBAND_8X8PLUS
+        ),
+    }
+}
+
 /// Decode one transform block's coefficients into `dqcoeff` (row-major, the
 /// scan maps index→position). Returns the end-of-block count (number of
 /// coefficients before EOB). Exact port of libvpx `decode_coefs`.
@@ -77,13 +150,11 @@ fn read_coeff(w: &mut Window, probs: &[u8], n: usize) -> i32 {
 ///   buffer clears those rows once it has consumed them.
 /// * `token_cache` — scratch; its contents on entry are irrelevant.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn decode_coefs(
     bd: &mut BoolDecoder,
     coef_probs: &[[[u8; 3]; 6]; 6],
     tx_size: usize,
-    scan: &[i16],
-    nb: &[i16],
+    steps: &[ScanStep],
     dq: (i32, i32),
     mut ctx: usize,
     dqcoeff: &mut [i32],
@@ -94,7 +165,7 @@ pub fn decode_coefs(
 ) -> (usize, usize) {
     let max_eob = 16usize << (tx_size << 1);
     let row_shift = tx_size + 2; // log2 of the transform side; row = pos >> row_shift
-    let mut max_row = 0usize; // highest row index holding a non-zero coefficient
+    let mut max_pos = 0usize; // highest position holding a non-zero coefficient
                               // Every position and neighbour index below comes from a static scan table
                               // and is `< max_eob`, a power of two. Narrowing both buffers to exactly
                               // `max_eob` and masking the indices with `max_eob - 1` changes no value and
@@ -103,11 +174,6 @@ pub fn decode_coefs(
     let idx_mask = max_eob - 1;
     let dqcoeff = &mut dqcoeff[..max_eob];
     let token_cache = &mut token_cache[..max_eob];
-    let band_translate: &[u8] = if tx_size == 0 {
-        &COEFBAND_4X4
-    } else {
-        &COEFBAND_8X8PLUS
-    };
     let dq_shift = if tx_size == 3 { 1 } else { 0 };
     // Category-6 token reads `14 + (bd-8)` extra bits with a bit-depth-specific
     // probability table (libvpx `cat6_prob` / `cat6_prob_high10/12`).
@@ -127,45 +193,48 @@ pub fn decode_coefs(
                         //   this same call (see `coef_neighbours_precede_in_scan_order`).
     debug_assert!(dqcoeff[..max_eob].iter().all(|&v| v == 0));
 
-    // The scan, its neighbour table and the band table are all indexed by a
-    // scan index the loop keeps at or below `max_eob`. Cut to exactly the
-    // lengths that implies, their per-token bounds checks are provable.
-    let scan = &scan[..max_eob];
-    let nb = &nb[..2 * max_eob + 2];
-    let band_translate = &band_translate[..max_eob];
+    // Exactly `max_eob` steps, so the loop's own test bounds every read; and
+    // `[band][ctx]` flattened, so one checked index serves all three tables.
+    let steps = &steps[..max_eob];
+    let coef_probs: &[[u8; 3]; 36] = coef_probs.as_flattened().try_into().unwrap();
+    let coef_cnt: &mut [[u32; 4]; 36] = coef_cnt.as_flattened_mut().try_into().unwrap();
+    let eob_cnt: &mut [u32; 36] = eob_cnt.as_flattened_mut().try_into().unwrap();
+    let ctx_at = |cache: &[u8], s: &ScanStep| {
+        (1 + cache[s.nb[0] as usize & idx_mask] as usize
+            + cache[s.nb[1] as usize & idx_mask] as usize)
+            >> 1
+    };
 
     let mut w = bd.window();
     let mut c = 0usize;
-    while c < max_eob {
-        let mut band = band_translate[c] as usize;
-        let mut prob = coef_probs[band][ctx];
+    let mut step = steps[0];
+    let eob = 'block: loop {
+        let mut bc = step.band6 as usize + ctx;
+        let mut prob = &coef_probs[bc];
         // EOB branch is visited every position; EOB_MODEL token counted on exit.
-        eob_cnt[band][ctx] += 1;
+        eob_cnt[bc] += 1;
         if !w.read(prob[0]) {
-            coef_cnt[band][ctx][3] += 1; // EOB_MODEL_TOKEN
-            break;
+            coef_cnt[bc][3] += 1; // EOB_MODEL_TOKEN
+            break c;
         }
         // Run of ZERO tokens.
         while !w.read(prob[1]) {
-            coef_cnt[band][ctx][0] += 1; // ZERO_TOKEN
-            token_cache[scan[c] as usize & idx_mask] = 0;
+            coef_cnt[bc][0] += 1; // ZERO_TOKEN
+            token_cache[step.pos as usize & idx_mask] = 0;
             dqv = dq.1;
             c += 1;
-            if c >= max_eob {
-                bd.restore(w);
-                return (c, max_row);
-            }
-            ctx = (1
-                + token_cache[nb[2 * c] as usize & idx_mask] as usize
-                + token_cache[nb[2 * c + 1] as usize & idx_mask] as usize)
-                >> 1;
-            band = band_translate[c] as usize;
-            prob = coef_probs[band][ctx];
+            let Some(&next) = steps.get(c) else {
+                break 'block c;
+            };
+            step = next;
+            ctx = ctx_at(token_cache, &step);
+            bc = step.band6 as usize + ctx;
+            prob = &coef_probs[bc];
         }
-        let pos = scan[c] as usize & idx_mask;
+        let pos = step.pos as usize & idx_mask;
         // Non-zero token. prob[2] is both the >=TWO decision and Pareto pivot.
         let two_plus = w.read(prob[2]);
-        coef_cnt[band][ctx][if two_plus { 2 } else { 1 }] += 1; // TWO+ / ONE token
+        coef_cnt[bc][if two_plus { 2 } else { 1 }] += 1; // TWO+ / ONE token
         let v: i32 = if two_plus {
             let p = &PARETO8_FULL[prob[2] as usize - 1];
             if w.read(p[0]) {
@@ -205,16 +274,17 @@ pub fn decode_coefs(
         };
         // Sign bit (probability 128 = equiprobable).
         dqcoeff[pos] = w.read_sign(v);
-        max_row = max_row.max(pos >> row_shift);
-        c += 1;
-        ctx = (1
-            + token_cache[nb[2 * c] as usize & idx_mask] as usize
-            + token_cache[nb[2 * c + 1] as usize & idx_mask] as usize)
-            >> 1;
+        max_pos = max_pos.max(pos);
         dqv = dq.1;
-    }
+        c += 1;
+        let Some(&next) = steps.get(c) else {
+            break c;
+        };
+        step = next;
+        ctx = ctx_at(token_cache, &step);
+    };
     bd.restore(w);
-    (c, max_row)
+    (eob, max_pos >> row_shift)
 }
 
 /// Default (un-updated) model coef probs for a (tx, plane, ref) — convenience
@@ -268,6 +338,33 @@ mod tests {
                 seen[p as usize] = true;
             }
             assert!(seen.iter().all(|&b| b), "scan not a permutation");
+        }
+    }
+
+    /// The decoder's interleaved steps say what the separate tables say.
+    #[test]
+    fn scan_steps_match_the_tables() {
+        for tx_size in 0..4usize {
+            for tx_type in [
+                TxType::DctDct,
+                TxType::AdstDct,
+                TxType::DctAdst,
+                TxType::AdstAdst,
+            ] {
+                let (scan, nb) = get_scan(tx_size, tx_type);
+                let steps = get_scan_steps(tx_size, tx_type);
+                assert_eq!(steps.len(), 16 << (2 * tx_size));
+                for (c, s) in steps.iter().enumerate() {
+                    let band = if tx_size == 0 {
+                        COEFBAND_4X4[c]
+                    } else {
+                        COEFBAND_8X8PLUS[c]
+                    };
+                    assert_eq!(s.pos, scan[c] as u16);
+                    assert_eq!(s.nb, [nb[2 * c] as u16, nb[2 * c + 1] as u16]);
+                    assert_eq!(s.band6, band as u16 * 6);
+                }
+            }
         }
     }
 
@@ -349,7 +446,7 @@ mod tests {
         // decode must never report more coefficients than the block holds.
         let data = [0x42u8, 0x9C, 0x17, 0xE3, 0x55, 0xAA, 0x01, 0xFF, 0x80, 0x33];
         let probs = default_coef_probs(0, 0, 0);
-        let (scan, nb) = get_scan(0, TxType::DctDct);
+        let steps = get_scan_steps(0, TxType::DctDct);
         let mut bd = BoolDecoder::new(&data).unwrap();
         let mut out = [0i32; 16];
         let mut tc = [0u8; 16];
@@ -359,8 +456,7 @@ mod tests {
             &mut bd,
             probs,
             0,
-            scan,
-            nb,
+            steps,
             (20, 18),
             0,
             &mut out,

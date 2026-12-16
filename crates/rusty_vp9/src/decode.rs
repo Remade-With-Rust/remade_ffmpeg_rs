@@ -36,7 +36,7 @@ use crate::prob_tables::{
 };
 use crate::prof::{dprof, S as DS};
 use crate::quant::Dequant;
-use crate::token::{decode_coefs, get_scan};
+use crate::token::{decode_coefs, get_scan_steps};
 use crate::transform::{
     inverse_transform_add_rows, inverse_transform_dc_add, inverse_wht_add, TxType,
     INTRA_MODE_TO_TX_TYPE,
@@ -2583,7 +2583,6 @@ impl Reconstructor {
         } else {
             INTRA_MODE_TO_TX_TYPE[intra_mode as usize]
         };
-        let (scan, nb) = get_scan(tx_size, tx_type);
         let sid = mi.segment_id as usize;
         let dq = if plane == 0 {
             self.dq_y[sid]
@@ -2604,8 +2603,7 @@ impl Reconstructor {
                 b,
                 &self.fc.coef_probs[tx_size][pt][rt],
                 tx_size,
-                scan,
-                nb,
+                get_scan_steps(tx_size, tx_type),
                 dq,
                 ctx0,
                 &mut self.dqcoeff,
