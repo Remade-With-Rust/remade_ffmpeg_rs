@@ -244,6 +244,7 @@ const RESV_MAX_BANK: usize = 511 * 8;
 /// `mode` field never changes between frames, which FFmpeg's demuxer requires:
 /// see `analyze_frame`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum StereoMode {
     /// Joint stereo: each frame is coded mid/side or left/right, whichever suits
     /// it, and says which in the mode extension. The default.

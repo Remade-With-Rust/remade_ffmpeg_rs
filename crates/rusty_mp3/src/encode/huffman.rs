@@ -162,125 +162,168 @@ fn pair_table_max(t: &PairTable) -> i32 {
     }
 }
 
-/// Codeword length of every clamped-magnitude cell `ax * 16 + ay` (`ax`, `ay` in
-/// `0..16`) under every pair table: `len(code(min(ax, maxc) * dim + min(ay, maxc)))`.
+/// The 15 distinct pair codebooks, by the first table that uses each, in table
+/// order. The other tables are the empty ones (0, 4, 14) and the rest of the two
+/// escape families (17-23 and 25-31 reuse the books of 16 and 24).
+const BOOKS: [u8; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24];
+
+/// Cost of every clamped-magnitude cell `ax * 16 + ay` (`ax`, `ay` in `0..16`)
+/// under every codebook. Entry `[cell][k]` is the pair's codeword length in table
+/// `BOOKS[k]` plus its sign bits, or `UNCOVERED` if that book cannot code it;
+/// lane 15 is how many of the two coordinates are clamped (escape in the books
+/// that have linbits).
 ///
-/// The table search costs each populated cell under each covering table, and
-/// looked the length up through `HuffBook::code_len` every time: an emptiness
-/// test, two bounds-checked fetches and an `Option` per cell per table, about 14%
-/// of a CBR encode. The answer depends only on the table and the cell, so it is
-/// computed once. The empty table (dim 0) is never costed through this and stays
-/// zero.
-fn pair_lens() -> &'static [[u8; 256]; 32] {
-    static LENS: std::sync::OnceLock<[[u8; 256]; 32]> = std::sync::OnceLock::new();
-    LENS.get_or_init(|| {
-        let mut lens = [[0u8; 256]; 32];
-        for (t, row) in PAIR_TABLES.iter().zip(lens.iter_mut()) {
-            if t.dim == 0 {
-                continue;
+/// A row holds one cell under ALL the books, so the table search adds whole rows
+/// and has every table's cost after one pass over the region.
+fn pair_costs() -> &'static [[u16; 16]; 256] {
+    static COSTS: std::sync::OnceLock<[[u16; 16]; 256]> = std::sync::OnceLock::new();
+    COSTS.get_or_init(|| {
+        let mut costs = [[0u16; 16]; 256];
+        for (cell, row) in costs.iter_mut().enumerate() {
+            let (ax, ay) = (cell >> 4, cell & 15);
+            let signs = u16::from(ax != 0) + u16::from(ay != 0);
+            for (&table, cost) in BOOKS.iter().zip(row.iter_mut()) {
+                let t = PAIR_TABLES[usize::from(table)];
+                let dim = t.dim as usize;
+                *cost = if ax < dim && ay < dim {
+                    // Every in-range index of an ISO pair table has a codeword; a
+                    // missing one would be a table transcription error.
+                    let code = t.book.code_len(ax * dim + ay);
+                    u16::from(code.expect("pair table is complete").1) + signs
+                } else {
+                    UNCOVERED
+                };
             }
-            let dim = t.dim as usize;
-            let maxc = dim - 1;
-            for (cell, len) in row.iter_mut().enumerate() {
-                let (cx, cy) = ((cell >> 4).min(maxc), (cell & 15).min(maxc));
-                // Every in-range index of an ISO pair table has a codeword; a
-                // missing one would be a table transcription error.
-                *len = t
-                    .book
-                    .code_len(cx * dim + cy)
-                    .expect("pair table is complete")
-                    .1;
-            }
+            row[15] = u16::from(ax == 15) + u16::from(ay == 15);
         }
-        lens
+        costs
     })
 }
 
-/// Cheapest pair table covering `coeffs[lo..hi]` (an even-aligned region), and its
-/// bit cost.
+/// The cost of a pair a book cannot code. Sums of it saturate, so they stay put;
+/// a real region cost is at most 288 pairs of 19 + 2 bits, 6,048.
+const UNCOVERED: u16 = u16::MAX;
+
+/// The [`pair_costs`] row of each pair in 16 lines: `min(|x|, 15) * 16 +
+/// min(|y|, 15)`. SSE2 is part of x86-64, so there is nothing to detect.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn pair_cells(lines: &[i32; 16]) -> [u8; 8] {
+    use std::arch::x86_64::*;
+    let mut cells = [0u8; 8];
+    // SAFETY: SSE2 is baseline on x86_64. The loads read `lines[4v..4v + 4]` for
+    // `v < 4`, its 16 elements; the store writes the 8 bytes of `cells`.
+    unsafe {
+        let p = lines.as_ptr();
+        // Saturating to i16 keeps every magnitude of 15 and up at 15 and up.
+        let half = |v: usize| {
+            let x = _mm_packs_epi32(
+                _mm_loadu_si128(p.add(4 * v).cast()),
+                _mm_loadu_si128(p.add(4 * v + 4).cast()),
+            );
+            let mag = _mm_max_epi16(x, _mm_subs_epi16(_mm_setzero_si128(), x));
+            let clamped = _mm_min_epi16(mag, _mm_set1_epi16(15));
+            // [x, y] -> x * 16 + y * 1
+            _mm_madd_epi16(clamped, _mm_set1_epi32(0x0001_0010))
+        };
+        let pairs = _mm_packs_epi32(half(0), half(2));
+        _mm_storel_epi64(cells.as_mut_ptr().cast(), _mm_packus_epi16(pairs, pairs));
+    }
+    cells
+}
+
+/// Scalar twin of the SSE2 `pair_cells`, and the oracle it is tested against.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline]
+fn pair_cells_scalar(lines: &[i32; 16]) -> [u8; 8] {
+    let mag = |c: i32| c.unsigned_abs().min(15) as u8;
+    std::array::from_fn(|i| mag(lines[2 * i]) * 16 + mag(lines[2 * i + 1]))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+use pair_cells_scalar as pair_cells;
+
+/// The cells of every pair below line `big_end`, formed once for the regions that
+/// split them between them. (Whole blocks of 16 lines, so up to seven more.)
+#[inline]
+fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE_LINES / 2] {
+    let mut cells = [0u8; GRANULE_LINES / 2];
+    let blocks = coeffs.chunks_exact(16).zip(cells.chunks_exact_mut(8));
+    for (lines, out) in blocks.take(big_end.div_ceil(16)) {
+        if let Some(lines) = lines.first_chunk() {
+            out.copy_from_slice(&pair_cells(lines));
+        }
+    }
+    cells
+}
+
+/// Cheapest pair table covering `coeffs[lo..hi]` (whole pairs), and its bit cost;
+/// `(0, usize::MAX)` if the region holds a value beyond every escape. `cells` is
+/// [`spectrum_cells`] of `coeffs`, up to `hi` or further.
 ///
-/// **A3** — only tables whose range covers the region's peak magnitude are costed;
-/// the rest can't represent it (`estimate_bits` would score them "infinity"
-/// anyway), so skipping them in O(1) avoids walking the region per dead table.
-/// Output-identical to costing all 32.
+/// A pair's cost under a book is its codeword (of the magnitudes clamped at 15,
+/// which no book's range exceeds), its sign bits, and `linbits` per clamped
+/// coordinate in the escape books. All of that but the linbits is in
+/// [`pair_costs`], so one pass adding a row per pair costs every table. The cost
+/// comes back with the table, so callers never re-walk the region for it.
 ///
-/// **C (redundancy):** returns the winning cost alongside the table, so callers
-/// that need the region's bit count don't have to re-walk it (the cost was already
-/// computed to choose the table).
-fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, usize) {
+/// Pinned to costing all 32 tables one by one (`estimate_bits`) by
+/// `best_pair_table_matches_ref`.
+fn best_pair_table(
+    coeffs: &[i32; GRANULE_LINES],
+    cells: &[u8; GRANULE_LINES / 2],
+    lo: usize,
+    hi: usize,
+) -> (u8, usize) {
     if lo >= hi {
         return (0, 0);
     }
-    let slice = &coeffs[lo..hi];
+    debug_assert!(lo % 2 == 0 && hi % 2 == 0, "regions are whole pairs");
+    let cells = &cells[lo / 2..hi / 2];
 
-    // ── One region walk → a compact histogram (C: kill the per-table re-walk) ──
-    // `pair_bits` decomposes exactly as: codeword(clamp(x),clamp(y)) + sign(x≠0) +
-    // sign(y≠0) + linbits·[|x|≥maxc] + linbits·[|y|≥maxc]. So per table the cost is
-    // a sum over the (few) distinct clamped pairs + a sign count (table-independent)
-    // + an escape count derived from a coordinate-magnitude histogram. Magnitudes
-    // clamp at 15 because no table's `maxc` exceeds 15 (`min(|v|,15)≥maxc ⇔ |v|≥maxc`).
-    // Peak is taken over the whole slice (including any trailing unpaired element),
-    // matching the reference: that element is uncoded, yet it still gates the
-    // coverage prune — replicated here so the selection stays byte-identical.
-    let peak = slice.iter().map(|c| c.unsigned_abs()).max().unwrap_or(0) as i32;
-    // FLAT histogram, indexed `ax * 16 + ay`, and cells holding that flat index.
-    // As a `[[u32; 16]; 16]` indexed by `a as usize` from a `u8`, the scoring loop
-    // below could not prove `a <= 15` -- the value is 0..=255 to the compiler -- so
-    // every cell it scored, for every candidate table, paid two bounds checks. A
-    // `u8` index into 256 entries is in range by construction.
-    let mut hist = [0u32; 256]; // counts of clamped (|x|,|y|) pairs
-    let mut cells: [u8; 256] = [0; 256]; // the populated pair cells, flat index
-    let mut ncells = 0usize;
-    let mut cmag = [0u32; 16]; // counts of clamped coordinate magnitudes
-    let mut i = 0;
-    while i + 1 < slice.len() {
-        let (x, y) = (slice[i], slice[i + 1]);
-        let ax = x.unsigned_abs().min(15) as usize;
-        let ay = y.unsigned_abs().min(15) as usize;
-        let cell = ax * 16 + ay;
-        if hist[cell] == 0 {
-            cells[ncells & 255] = cell as u8;
-            ncells += 1;
+    let costs = pair_costs();
+    let mut sums = [0u16; 16];
+    for &cell in cells {
+        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell)]) {
+            *sum = sum.saturating_add(cost);
         }
-        hist[cell] += 1;
-        cmag[ax] += 1;
-        cmag[ay] += 1;
-        i += 2;
     }
-    // sign bits: one per nonzero coordinate (the same for every table).
-    let total_signs = cmag[1..].iter().sum::<u32>() as usize;
-    // cum[m] = #coords with magnitude ≥ m (for the linbits escape count).
-    let mut cum = [0u32; 17];
-    for m in (0..16).rev() {
-        cum[m] = cum[m + 1] + cmag[m];
+    // Table 1 codes a (0, 0) pair in one bit and every other pair in three or more
+    // (or not at all), so one bit a pair means the region is all zero -- which the
+    // empty book codes at no cost.
+    if usize::from(sums[0]) == cells.len() {
+        return (0, 0);
     }
 
-    let all_lens = pair_lens();
-    let mut best = (usize::MAX, 0u8);
-    for table in 0u8..PAIR_TABLES.len() as u8 {
-        let t = PAIR_TABLES[table as usize];
-        if pair_table_max(t) < peak {
-            continue; // can't code this region's peak — would cost "infinity"
+    // The escape books. A family (16-23, 24-31) is one codebook with `linbits` that
+    // never fall as the table number rises, so its first covering table costs no
+    // more than the rest, and a tie keeps the lower number anyway
+    // (`escape_families_share_a_codebook`). The two books that reach 15 without an
+    // escape (13 and 15) cannot tell 15 from a larger clamped value, so the true
+    // peak decides for them.
+    let escapes = usize::from(sums[15]);
+    let peak = if escapes == 0 {
+        0
+    } else {
+        let peak = coeffs[lo..hi].iter().map(|c| c.unsigned_abs()).max();
+        peak.unwrap_or(0) as i32
+    };
+    let plain = if peak > 15 { 11 } else { 13 };
+    let mut best = (usize::from(UNCOVERED), 0u8);
+    for (&table, &cost) in BOOKS[..plain].iter().zip(&sums) {
+        if usize::from(cost) < best.0 {
+            best = (usize::from(cost), table);
         }
-        if t.dim == 0 {
-            // The empty book codes only all-zero regions (peak == 0), at zero cost.
-            if best.0 > 0 {
-                best = (0, table);
-            }
-            continue;
-        }
-        let maxc = t.dim as usize - 1;
-        let lens = &all_lens[table as usize];
-        let mut codeword = 0usize;
-        for &cell in &cells[..ncells] {
-            codeword += hist[cell as usize] as usize * lens[cell as usize] as usize;
-        }
-        let escape = if t.linbits > 0 {
-            t.linbits as usize * cum[maxc] as usize
-        } else {
-            0
+    }
+    for (first, &cost) in [(16u8, &sums[13]), (24, &sums[14])] {
+        let covering =
+            (first..first + 8).find(|&t| pair_table_max(PAIR_TABLES[usize::from(t)]) >= peak);
+        let Some(table) = covering else {
+            // Beyond every escape, which `MAX_UNCLIPPED` keeps out of the search.
+            return (0, usize::MAX);
         };
-        let cost = codeword.saturating_add(escape).saturating_add(total_signs);
+        let linbits = usize::from(PAIR_TABLES[usize::from(table)].linbits);
+        let cost = usize::from(cost) + linbits * escapes;
         if cost < best.0 {
             best = (cost, table);
         }
@@ -414,9 +457,10 @@ pub fn select(
         let sfb = tables::sfb_long_offsets(header.sample_rate);
         let (r0c, r1c) = choose_regions(sfb, big_end);
         let (r1, r2) = region_bounds_long(sfb, r0c, r1c, big_end);
-        let (t0, c0) = best_pair_table(coeffs, 0, r1);
-        let (t1, c1) = best_pair_table(coeffs, r1, r2);
-        let (t2, c2) = best_pair_table(coeffs, r2, big_end);
+        let cells = spectrum_cells(coeffs, big_end);
+        let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
+        let (t1, c1) = best_pair_table(coeffs, &cells, r1, r2);
+        let (t2, c2) = best_pair_table(coeffs, &cells, r2, big_end);
         (
             GranuleSideInfo {
                 region0_count: r0c,
@@ -449,8 +493,9 @@ pub fn select(
 #[must_use]
 pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
     let r1 = 36.min(bv2);
-    let (t0, c0) = best_pair_table(coeffs, 0, r1);
-    let (t1, c1) = best_pair_table(coeffs, r1, bv2);
+    let cells = spectrum_cells(coeffs, bv2);
+    let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
+    let (t1, c1) = best_pair_table(coeffs, &cells, r1, bv2);
     ([t0, t1, 0], c0 + c1)
 }
 
@@ -582,6 +627,30 @@ mod tests {
         }
     }
 
+    /// What lets `best_pair_table` cost one table per escape family: within 16-23
+    /// and within 24-31 every codeword length is the same, `linbits` never falls,
+    /// and all of them escape at 15.
+    #[test]
+    fn escape_families_share_a_codebook() {
+        for family in [16..24usize, 24..32] {
+            let first = PAIR_TABLES[family.start];
+            let mut linbits = 0;
+            for t in family {
+                let t = PAIR_TABLES[t];
+                assert_eq!(t.dim, 16);
+                assert!(t.linbits > 0 && t.linbits >= linbits, "linbits fell");
+                linbits = t.linbits;
+                for idx in 0..256 {
+                    assert_eq!(t.book.code_len(idx), first.book.code_len(idx));
+                }
+            }
+        }
+        assert!(PAIR_TABLES[..16].iter().all(|t| t.linbits == 0));
+        // And `BOOKS` names every non-empty table below 16, plus the two heads.
+        let coded = (0..16u8).filter(|&t| PAIR_TABLES[usize::from(t)].dim > 0);
+        assert!(coded.chain([16, 24]).eq(BOOKS));
+    }
+
     /// Select tables, encode, decode back — coefficients must survive exactly.
     fn round_trip(coeffs: &[i32; GRANULE_LINES]) {
         let header = hdr();
@@ -698,7 +767,7 @@ mod tests {
         assert_cost_matches(&[0i32; GRANULE_LINES]);
     }
 
-    /// Reference: the pre-C per-table `estimate_bits` search the histogram replaces.
+    /// Reference: costing every covering table by itself with `estimate_bits`.
     fn best_pair_table_ref(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, usize) {
         if lo >= hi {
             return (0, 0);
@@ -718,15 +787,16 @@ mod tests {
         (best.1, best.0)
     }
 
-    /// **C gate.** The histogram table search must return the identical
+    /// **C gate.** The one-pass table search must return the identical
     /// `(table, cost)` as the per-table reference — across small values (the common
-    /// case), escape-range values, all-zero regions, and odd region lengths.
+    /// case), escape-range values and all-zero regions. Regions are whole pairs:
+    /// their bounds are scalefactor-band offsets, 36, or the even `big_end`.
     #[test]
     #[cfg_attr(
         miri,
         ignore = "end-to-end / exhaustive: too slow to interpret under Miri (> 5 min)"
     )]
-    fn best_pair_table_hist_matches_ref() {
+    fn best_pair_table_matches_ref() {
         let mut st = 0x517C_C1EFu32;
         let mut rng = || {
             st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -735,20 +805,50 @@ mod tests {
         for trial in 0..4000 {
             let mut c = [0i32; GRANULE_LINES];
             // Vary the value range per trial: mostly small, sometimes large (escape).
-            let span = [2i32, 4, 8, 16, 64, 600][trial % 6];
+            let span = [2i32, 4, 8, 16, 64, 600, 1, 15, 8206, 9000][trial % 10];
             let fill = (rng() as usize % 400) + 1;
             for v in c.iter_mut().take(fill) {
                 let m = (rng() as i32) % (span + 1);
                 *v = if rng() & 1 == 0 { m } else { -m };
             }
-            // Random even-aligned region, plus an occasional odd hi.
+            // Random even-aligned region.
             let lo = (rng() as usize % 100) & !1;
-            let hi = (lo + 2 + (rng() as usize % 300)).min(GRANULE_LINES);
+            let hi = (lo + 2 + ((rng() as usize % 300) & !1)).min(GRANULE_LINES);
             assert_eq!(
-                best_pair_table(&c, lo, hi),
+                best_pair_table(&c, &spectrum_cells(&c, hi), lo, hi),
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
+        }
+    }
+
+    /// The SSE2 cell former equals its scalar twin, extremes included.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn pair_cells_matches_scalar() {
+        let mut st = 0x9E37_79B9u32;
+        for trial in 0..if cfg!(miri) { 60 } else { 2000usize } {
+            let lines: [i32; 16] = std::array::from_fn(|_| {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let m = (st >> 8) as i32 % [2, 14, 16, 18, 8207, 1 << 20][trial % 6];
+                match st & 63 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => -32768,
+                    s if s & 4 == 0 => -m,
+                    _ => m,
+                }
+            });
+            assert_eq!(pair_cells(&lines), pair_cells_scalar(&lines), "{lines:?}");
+        }
+    }
+
+    /// Every region bound is even, at every rate, so no region splits a pair.
+    #[test]
+    fn region_bounds_are_whole_pairs() {
+        for rate in [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000] {
+            let sfb = tables::sfb_long_offsets(rate);
+            assert!(sfb.iter().all(|&o| o % 2 == 0), "{rate}: {sfb:?}");
         }
     }
 
@@ -829,7 +929,8 @@ mod tests {
         let mut c = [0i32; GRANULE_LINES];
         let seed = [4, -3, 2, -1, 5, 6, -2, 1];
         c[..seed.len()].copy_from_slice(&seed);
-        let (table, _) = best_pair_table(&c, 0, seed.len());
+        let cells = spectrum_cells(&c, seed.len());
+        let (table, _) = best_pair_table(&c, &cells, 0, seed.len());
         let est = estimate_bits(&c[0..seed.len()], table);
 
         let t = PAIR_TABLES[table as usize];

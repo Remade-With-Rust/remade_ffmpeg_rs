@@ -1,11 +1,13 @@
 # `unsafe` in rusty_mp3
 
-**Last audited**: 2026-10-04 (use-protection-please, H-16). **Policy**: `unsafe` exists
-only for explicit SIMD intrinsics. No FFI, no raw allocation, no `transmute`, no
-`static mut`, no manual `Send`/`Sync`. Every `unsafe` block carries a `// SAFETY:`
-comment naming its bounds argument; every `unsafe fn` carries a `# Safety` section.
+**Last audited**: 2026-12-16 (1.3.0: pair cells, uninitialised output, bound check;
+full audit 2026-10-04, use-protection-please H-16). **Policy**: `unsafe` exists only
+for explicit SIMD intrinsics and for the output buffers those kernels fill (the second
+class, below). No FFI, no raw allocation, no `transmute`, no `static mut`, no manual
+`Send`/`Sync`. Every `unsafe` block carries a `// SAFETY:` comment naming its bounds
+argument; every `unsafe fn` carries a `# Safety` section.
 
-## The one class: SIMD kernels
+## Class 1: SIMD kernels
 
 Each kernel is a twin of a safe scalar function that stays in the tree as its
 **oracle** (`*_simd_matches_scalar` tests, `assert_eq!` — the twins are
@@ -35,10 +37,31 @@ The two obligations, and how each is discharged:
 |---|---|---|---|
 | `src/decode/imdct.rs` | `imdct36_avx`, `imdct36_neon`, `imdct36_simd`, `hybrid_avx` | `cos36_t: [[f32; 24]; 18]`, `lines` via `first_chunk::<18>`, `out: [f32; 24]` | `imdct_simd_matches_scalar` |
 | `src/decode/synthesis.rs` | `matrixing_avx/_neon/_simd`, `window_avx/_neon/_simd`, `polyphase_avx` | `half_dct_t: [[f32; 32]; 16]`, `s: [f32; 32]`, `fifo: [f32; 1024]`, `d: [f32; 512]`, `out: [f32; 32]` | `matrixing_simd_matches_scalar`, `window_simd_matches_scalar` (every legal `head`) |
+| `src/decode/synthesis.rs` | `polyphase_stereo_avx`, `matrixing2_avx`, `window2_avx` | as above per channel, `out: [MaybeUninit<f32>; 64]` per pass | `polyphase_stereo_matches_two_mono_passes` |
+| `src/encode/huffman.rs` | `pair_cells` (SSE2, baseline on x86_64, so no detection) | `lines: [i32; 16]`, `cells: [u8; 8]` | `pair_cells_matches_scalar` (`i32::MIN`/`MAX` included) |
+| `src/lib.rs` | `within_output_bound_avx` (no intrinsics: the safe loop compiled for AVX) | a slice, iterated | the same source as the scalar path |
 | `src/encode/filterbank.rs` | `fold_avx/_neon/_simd`, `matrix_avx/_neon/_simd` | `c, fifo: [f32; 512]`, `matrix_t: [[f32; 32]; 64]`, `y: [f32; 64]` | `fold_simd_matches_scalar` (every legal `head`), `matrix_simd_matches_scalar` |
 | `src/encode/quantize.rs` | `quantize_lines_avx/_neon/_simd` | `freq: [f32; 576]`, `xrp: [f64; 576]`, `out: [i32; 576]`, `off: [u16; 23]`, `steps: [f64; 22]` | `quantize_lines_simd_matches_scalar` (rounding seams, saturation, `-0.0`) |
 
 `src/lab/` (the opt-in `lab` feature) mentions `unsafe` only in documentation.
+
+## Class 2: output that is not zeroed first
+
+The synthesis kernels write every sample of a granule, so the decoder hands them the
+PCM `Vec`'s spare capacity rather than zeroing it. Three sites:
+
+- `TransformState::granule_to_pcm` (`src/decode/mod.rs`), stereo and mono: `reserve`,
+  take the first 1,152 or 576 spare slots as a fixed-size array, synthesise, then
+  `set_len` by exactly that many. The length grows only after the kernel returns, so a
+  panic in between leaves the `Vec` at its old, initialised length.
+- `as_uninit` (`src/decode/synthesis.rs`): views an initialised `&mut [f32; N]` as
+  `MaybeUninit<f32>` for the array-returning API. The kernels only write `f32`s
+  through it.
+
+That every slot is written follows from the loop shape: 18 passes, each storing a whole
+`[_; 32]` (mono) or `[_; 64]` (stereo) block at `v * 32` / `v * 64`. Miri runs the scalar
+path end to end and would report a read of any slot that was missed; the SIMD path is
+held to the same output bit for bit by the oracle tests.
 
 Outside the library: `examples/allocaudit.rs` (a dev instrument, never shipped)
 implements `GlobalAlloc` as a counting shim that forwards every call unchanged to
@@ -67,6 +90,6 @@ without a row above (H-11).
 
 ## Changing this file
 
-Adding an `unsafe` block requires: a scalar oracle and a `*_matches_scalar` test, a
+Adding a SIMD `unsafe` block requires: a scalar oracle and a `*_matches_scalar` test, a
 `// SAFETY:` comment with the bounds argument, a row above, and a bump of the
 audit date. The crate's unsafe count must not grow without that (H-11).

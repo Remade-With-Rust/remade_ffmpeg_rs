@@ -91,6 +91,26 @@ pub const MAX_OUTPUT_AMPLITUDE: f32 = 8.0;
 /// fails the comparison, so it is refused too.
 #[inline]
 pub(crate) fn within_output_bound(pcm: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if decode::isa::use_simd() {
+        // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
+        return unsafe { within_output_bound_avx(pcm) };
+    }
+    all_within_output_bound(pcm)
+}
+
+/// [`all_within_output_bound`] compiled for AVX: eight samples a step, not four.
+///
+/// # Safety
+/// AVX must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn within_output_bound_avx(pcm: &[f32]) -> bool {
+    all_within_output_bound(pcm)
+}
+
+#[inline]
+fn all_within_output_bound(pcm: &[f32]) -> bool {
     let mut ok = true;
     for s in pcm {
         ok &= s.abs() <= MAX_OUTPUT_AMPLITUDE;

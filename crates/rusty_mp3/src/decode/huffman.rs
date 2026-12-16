@@ -412,15 +412,21 @@ pub fn decode(
     gi: &GranuleSideInfo,
 ) -> ([i32; GRANULE_LINES], usize) {
     let mut out = [0i32; GRANULE_LINES];
-    let nz = decode_into(
-        main,
-        bit_pos,
-        part2_3_end,
-        header,
-        gi,
-        &mut IntSink(&mut out),
-    );
+    let nz = decode_coded(main, bit_pos, part2_3_end, header, gi, &mut out);
     (out, nz)
+}
+
+/// [`decode`] into a reused buffer: writes the coefficients below the returned
+/// rzero count and leaves the rest of `out` as it was.
+pub(crate) fn decode_coded(
+    main: &[u8],
+    bit_pos: &mut usize,
+    part2_3_end: usize,
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    out: &mut [i32; GRANULE_LINES],
+) -> usize {
+    decode_into(main, bit_pos, part2_3_end, header, gi, &mut IntSink(out))
 }
 
 /// **D16** — [`decode`] fused with the long-block requantizer: each decoded
@@ -433,6 +439,24 @@ pub fn decode(
 /// For short blocks (which reorder) use `decode` + `apply`. Pinned by
 /// `fused_dequant_matches_two_pass`.
 pub fn decode_dequant_long(
+    main: &[u8],
+    bit_pos: &mut usize,
+    part2_3_end: usize,
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+    out: &mut [f32; GRANULE_LINES],
+) -> usize {
+    let nz = decode_dequant_coded(main, bit_pos, part2_3_end, header, gi, sf, out);
+    out[nz..].fill(0.0);
+    nz
+}
+
+/// [`decode_dequant_long`] without the tail: writes the lines below the returned
+/// rzero count and leaves the rest of `out` as it was. The decoder reuses one
+/// spectrum and knows how much of it the last granule touched, so it clears only
+/// that (`mod.rs`, `touched_lines`).
+pub(crate) fn decode_dequant_coded(
     main: &[u8],
     bit_pos: &mut usize,
     part2_3_end: usize,
@@ -464,15 +488,18 @@ pub fn decode_dequant_long(
         band: 0,
         band_end: off[1] as usize,
     };
-    let nz = decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink);
-    sink.out[nz..].fill(0.0);
-    nz
+    decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink)
 }
 
 /// Where decoded values go: coefficients ([`IntSink`]) or dequantized lines
 /// ([`DeqSink`]). Monomorphised, so the integer path is the code it was.
 trait LineSink {
     fn put(&mut self, i: usize, v: i32);
+    /// [`put`](Self::put) for a count1 line, whose value is -1, 0 or +1.
+    #[inline]
+    fn put_unit(&mut self, i: usize, v: i32) {
+        self.put(i, v);
+    }
     /// Zero `i..i + 4` again (the dropped straddling quad).
     fn clear4(&mut self, i: usize);
     /// Write zeros to `from..to` (a region coded with the empty book).
@@ -505,14 +532,33 @@ struct DeqSink<'a> {
     band_end: usize,
 }
 
-impl LineSink for DeqSink<'_> {
+impl DeqSink<'_> {
+    /// The scale of line `i`'s band.
     #[inline]
-    fn put(&mut self, i: usize, v: i32) {
+    fn scale(&mut self, i: usize) -> f64 {
         while i >= self.band_end && self.band < 21 {
             self.band += 1;
             self.band_end = self.off[self.band + 1] as usize;
         }
-        self.out[i] = super::requantize::dequant(v, self.pow, self.scales[self.band]);
+        self.scales[self.band]
+    }
+}
+
+impl LineSink for DeqSink<'_> {
+    #[inline]
+    fn put(&mut self, i: usize, v: i32) {
+        let scale = self.scale(i);
+        self.out[i] = super::requantize::dequant(v, self.pow, scale);
+    }
+    /// `|v|^(4/3)` is `|v|` here, so `sign(v) * |v|^(4/3)` is `v`: the same f64
+    /// product as `dequant`, without the table.
+    #[inline]
+    fn put_unit(&mut self, i: usize, v: i32) {
+        debug_assert!(v.unsigned_abs() <= 1);
+        // Rounding to f32 is the format's output precision, as in `dequant`.
+        #[allow(clippy::cast_possible_truncation)]
+        let x = (f64::from(v) * self.scale(i)) as f32;
+        self.out[i] = x;
     }
     fn clear4(&mut self, i: usize) {
         self.out[i..i + 4].fill(0.0);
@@ -571,10 +617,10 @@ fn decode_into<S: LineSink>(
         r.consume(u32::from(e & 0xF));
         let e = i32::from(e);
         // Four 2-bit two's-complement values above the 4-bit length.
-        out.put(i, (e << 26) >> 30);
-        out.put(i + 1, (e << 24) >> 30);
-        out.put(i + 2, (e << 22) >> 30);
-        out.put(i + 3, (e << 20) >> 30);
+        out.put_unit(i, (e << 26) >> 30);
+        out.put_unit(i + 1, (e << 24) >> 30);
+        out.put_unit(i + 2, (e << 22) >> 30);
+        out.put_unit(i + 3, (e << 20) >> 30);
         i += 4;
     }
     // The straddling-quad rule of the reference (see `decode_reference`).

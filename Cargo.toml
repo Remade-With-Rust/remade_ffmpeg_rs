@@ -124,7 +124,7 @@ rusty_vp9 = { path = "crates/rusty_vp9", version = "0.3.0" }
 rusty_h265 = { path = "crates/rusty_h265", version = "0.8.0" }
 rusty_h265-accel = { path = "crates/rusty_h265-accel", version = "0.7.3", default-features = false }
 rusty_flac = { path = "crates/rusty_flac", version = "0.2.2" }
-rusty_mp3 = { path = "crates/rusty_mp3", version = "1.2.5" }
+rusty_mp3 = { path = "crates/rusty_mp3", version = "1.3.0" }
 rusty_aac = { path = "crates/rusty_aac", version = "2.3.0" }
 # exr: our own rusty_exr, pure-Rust OpenEXR decode + encode (wrapped by
 # rff-codec-exr / rff-format-exr).
