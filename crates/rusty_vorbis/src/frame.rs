@@ -105,27 +105,59 @@ fn vq_pass(
     Ok(bits)
 }
 
-/// Distortion (residual energy) and bit cost of coding `seg` with class `c`'s full cascade.
+/// Rate-distortion cost (`distortion + λ·bits`) of coding `seg` with the cascade `books`, or
+/// `None` once it is certain not to be below `best`. `least_bits` is the least the cascade can
+/// take (every codeword the shortest of its book).
+///
+/// The trial is abandoned when the bits spent so far plus the least the rest can take, with the
+/// distortion of the vectors already final, cost `best` or more. The distortion is a running sum of
+/// squares in order, so a prefix of it is a partial sum of the finished one and never above it; the
+/// bits are whole numbers; and rounding keeps the order of both.
+///
 /// `work` is a caller-owned scratch buffer (reused across the classify trials to avoid a
 /// per-trial allocation); its prior contents are overwritten.
 fn cascade_cost(
     seg: &[f32],
-    resid: &Residue,
+    books: &[i16; 8],
     codebooks: &[Codebook],
-    c: usize,
     lambda: f32,
+    (mut least_bits, best): (u32, f32),
     work: &mut Vec<f32>,
-) -> Result<(f32, u32)> {
+) -> Option<f32> {
     work.clear();
     work.extend_from_slice(seg);
-    let mut bits = 0u32;
-    for pass in 0..8 {
-        let book = resid.books[c][pass];
-        if book >= 0 {
-            bits += vq_pass(work, &codebooks[book as usize], lambda, None)?;
+    let mut distortion = 0.0f32;
+    let mut passes = books.iter().filter(|&&b| b >= 0).peekable();
+    while let Some(&b) = passes.next() {
+        let book = &codebooks[b as usize];
+        let last = passes.peek().is_none();
+        let dim = usize::from(book.dimensions);
+        let rows = book
+            .vq
+            .as_ref()
+            .expect("residue book must have a VQ lookup");
+        let mut vectors = work.chunks_exact_mut(dim);
+        for x in &mut vectors {
+            let e = book.quantize_vector(x, lambda) as usize;
+            least_bits += u32::from(book.lengths[e] - book.min_len);
+            for (x, u) in x.iter_mut().zip(&rows[e * dim..(e + 1) * dim]) {
+                *x -= u;
+                if last {
+                    distortion += *x * *x;
+                }
+            }
+            if distortion + lambda * least_bits as f32 >= best {
+                return None;
+            }
+        }
+        if last {
+            for x in vectors.into_remainder() {
+                distortion += *x * *x;
+            }
         }
     }
-    Ok((work.iter().map(|x| x * x).sum(), bits))
+    let cost = distortion + lambda * least_bits as f32;
+    (cost < best).then_some(cost)
 }
 
 /// Encode a residue-2 submap: interleave the channel vectors, partition, classify each
@@ -172,7 +204,7 @@ fn encode_residue2(
     // - The least rate its cascade can cost, with every codeword the shortest of its book. The cost
     //   of a trial is that rate or more plus a distortion that is never negative, and rounding
     //   keeps the order of both, so it cannot come out below.
-    let bounds: Vec<(f32, f32)> = resid
+    let bounds: Vec<(f32, u32)> = resid
         .books
         .iter()
         .map(|books| {
@@ -183,16 +215,23 @@ fn encode_residue2(
                 let vectors = psize / usize::from(book.dimensions).max(1);
                 bits += vectors as u32 * u32::from(book.min_len);
             }
-            (radius, lambda * bits as f32)
+            (radius, bits)
         })
         .collect();
+    // Above this energy some line is outside every radius, so the peak need not be looked for.
+    let widest = bounds.iter().skip(1).fold(0.0f32, |a, b| a.max(b.0));
+    let peak_matters = psize as f32 * widest * widest * 1.01;
     for (p, cl) in classes.iter_mut().enumerate() {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
         // Class 0 has no books: its RD cost is exactly the partition residual energy (0 bits).
         let energy: f32 = seg.iter().map(|x| x * x).sum();
         // Magnitudes order as their bit patterns do, and an integer maximum vectorizes.
-        let peak = seg.iter().map(|x| x.abs().to_bits() as i32).max();
-        let peak = f32::from_bits(peak.unwrap_or(0) as u32);
+        let peak = if energy < peak_matters {
+            let bits = seg.iter().map(|x| x.abs().to_bits() as i32).max();
+            f32::from_bits(bits.unwrap_or(0) as u32)
+        } else {
+            f32::INFINITY
+        };
         let mut best_c = 0usize;
         let mut best_cost = energy;
         // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
@@ -207,13 +246,13 @@ fn encode_residue2(
             )
         };
         for c in lo..=hi {
-            let (radius, least_rate) = bounds[c];
-            if peak < radius || best_cost <= least_rate {
+            let (radius, least_bits) = bounds[c];
+            if peak < radius || best_cost <= lambda * least_bits as f32 {
                 continue;
             }
-            let (dist, bits) = cascade_cost(seg, resid, codebooks, c, lambda, &mut work)?;
-            let cost = dist + lambda * bits as f32;
-            if cost < best_cost {
+            let limits = (least_bits, best_cost);
+            let books = &resid.books[c];
+            if let Some(cost) = cascade_cost(seg, books, codebooks, lambda, limits, &mut work) {
                 best_cost = cost;
                 best_c = c;
             }
