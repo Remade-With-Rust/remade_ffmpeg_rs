@@ -286,7 +286,12 @@ fn expand_g(g: &[f32; 32]) -> [f32; 64] {
 /// inside (fixed-size arrays; `head` is masked to a multiple of 64).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-unsafe fn window_avx(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut [f32; 32]) {
+unsafe fn window_avx(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
     use std::arch::x86_64::*;
     // `polyphase` only ever passes a multiple of 64; masking makes the bounds
     // below hold for ANY `head`, so the kernel's soundness is local (one `and`).
@@ -318,8 +323,8 @@ unsafe fn window_avx(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut 
         }
     }
     for (v, accv) in acc.iter().enumerate() {
-        // SAFETY: `out` is `[f32; 32]`; `v * 8 + 8 <= 32` for `v < 4`.
-        unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(v * 8), *accv) };
+        // SAFETY: `out` holds 32 f32 slots; `v * 8 + 8 <= 32` for `v < 4`.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr().cast::<f32>().add(v * 8), *accv) };
     }
 }
 
@@ -331,7 +336,12 @@ unsafe fn window_avx(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut 
 /// NEON is baseline on AArch64; all memory bounds are established inside
 /// (fixed-size arrays; `head` is masked to a multiple of 64).
 #[cfg(target_arch = "aarch64")]
-unsafe fn window_neon(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut [f32; 32]) {
+unsafe fn window_neon(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
     use std::arch::aarch64::*;
     // See `window_avx`: masking makes the spans' bounds independent of the caller.
     let head = head & !63;
@@ -354,8 +364,8 @@ unsafe fn window_neon(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut
         }
     }
     for (v, accv) in acc.iter().enumerate() {
-        // SAFETY: `out` is `[f32; 32]`; `v * 4 + 4 <= 32` for `v < 8`.
-        unsafe { vst1q_f32(out.as_mut_ptr().add(v * 4), *accv) };
+        // SAFETY: `out` holds 32 f32 slots; `v * 4 + 4 <= 32` for `v < 8`.
+        unsafe { vst1q_f32(out.as_mut_ptr().cast::<f32>().add(v * 4), *accv) };
     }
 }
 
@@ -365,7 +375,12 @@ unsafe fn window_neon(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut
 /// Caller must have checked [`super::isa::simd_available`], and `head` must be a
 /// multiple of 64.
 #[inline]
-unsafe fn window_simd(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut [f32; 32]) {
+unsafe fn window_simd(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: forwards this fn's contract (the caller checked `simd_available()`).
     unsafe {
@@ -377,7 +392,22 @@ unsafe fn window_simd(fifo: &[f32; 1024], d: &[f32; 512], head: usize, out: &mut
         window_neon(fifo, d, head, out)
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    window_scalar(fifo, d, head, out)
+    window_scalar_into(fifo, d, head, out)
+}
+
+/// [`window_scalar`] into storage that need not be initialised.
+#[inline]
+fn window_scalar_into(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
+    let mut block = [0f32; 32];
+    window_scalar(fifo, d, head, &mut block);
+    for (o, x) in out.iter_mut().zip(block) {
+        o.write(x);
+    }
 }
 
 /// The scalar windowing sum — the oracle the SIMD twin is gated against, and the
@@ -428,6 +458,19 @@ fn have_simd() -> bool {
 /// Run the synthesis filterbank for one channel's granule (subband-major `time`),
 /// returning 576 PCM samples. `fifo` is the persistent `V[]` state.
 pub fn polyphase(time: &[f32; GRANULE_LINES], fifo: &mut [f32; 1024]) -> [f32; GRANULE_LINES] {
+    let mut pcm = [0f32; GRANULE_LINES];
+    polyphase_into(time, fifo, as_uninit(&mut pcm));
+    pcm
+}
+
+/// [`polyphase`] into storage that need not be initialised; every one of the 576
+/// samples is written. The decoder appends a mono granule to its PCM with this,
+/// where the returned array was zeroed, filled and then copied.
+pub(crate) fn polyphase_into(
+    time: &[f32; GRANULE_LINES],
+    fifo: &mut [f32; 1024],
+    out: &mut [MaybeUninit<f32>; GRANULE_LINES],
+) {
     // Resolved once per call, not per pass (codec-measurement: the A/B switch
     // itself is measurement overhead if it sits in the hot loop).
     let simd = super::isa::use_simd();
@@ -445,9 +488,10 @@ pub fn polyphase(time: &[f32; GRANULE_LINES], fifo: &mut [f32; 1024]) -> [f32; G
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        return unsafe { polyphase_avx(time, fifo) };
+        unsafe { polyphase_avx(time, fifo, out) };
+        return;
     }
-    polyphase_impl(time, fifo, simd)
+    polyphase_impl(time, fifo, out, simd);
 }
 
 /// [`polyphase_impl`] compiled with AVX enabled, so the kernel calls inside inline.
@@ -459,8 +503,9 @@ pub fn polyphase(time: &[f32; GRANULE_LINES], fifo: &mut [f32; 1024]) -> [f32; G
 unsafe fn polyphase_avx(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
-) -> [f32; GRANULE_LINES] {
-    polyphase_impl(time, fifo, true)
+    out: &mut [MaybeUninit<f32>; GRANULE_LINES],
+) {
+    polyphase_impl(time, fifo, out, true);
 }
 
 /// The synthesis body; `simd` selects the kernel twins.
@@ -471,10 +516,10 @@ unsafe fn polyphase_avx(
 fn polyphase_impl(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
+    pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
     simd: bool,
-) -> [f32; GRANULE_LINES] {
+) {
     let d = &SYNTH_D;
-    let mut pcm = [0f32; GRANULE_LINES];
 
     // **D2** — the V FIFO is addressed circularly rather than shifted. Logical
     // index `L` (0 = newest) lives at physical `(head + L) & 1023`, so advancing
@@ -517,7 +562,7 @@ fn polyphase_impl(
         // Each `out[j]` still accumulates its 16 taps in the original order
         // (i ascending, the `a` term before the `b` term), so this is
         // bit-identical, not merely close.
-        let out: &mut [f32; 32] = pcm[v * 32..]
+        let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
             .first_chunk_mut()
             .expect("granule is 18 blocks of 32");
         if simd {
@@ -525,13 +570,12 @@ fn polyphase_impl(
             // `head` is a multiple of 64 so both spans leave 32 floats in bounds.
             unsafe { window_simd(fifo, d, head, out) };
         } else {
-            window_scalar(fifo, d, head, out);
+            window_scalar_into(fifo, d, head, out);
         }
     }
     // Restore the canonical `head == 0` layout the caller's state is defined in:
     // 18 passes advanced head by 18*64 = 1152 ≡ 128 (mod 1024), leaving it at 896.
     fifo.rotate_left(head);
-    pcm
 }
 
 /// The synthesis filterbank over any number of passes, for one channel: each
@@ -933,7 +977,7 @@ mod tests {
             let mut b = [0f32; 32];
             window_scalar(&fifo, d, head, &mut a);
             // SAFETY: gated on `have_simd()`; `head` steps by 64.
-            unsafe { window_simd(&fifo, d, head, &mut b) };
+            unsafe { window_simd(&fifo, d, head, as_uninit(&mut b)) };
             assert_eq!(a, b, "SIMD/scalar mismatch at head={head}");
         }
     }

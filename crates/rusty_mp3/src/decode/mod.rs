@@ -317,10 +317,16 @@ impl TransformState {
             // capacity, and `polyphase_stereo_into` wrote every one of them.
             unsafe { pcm.set_len(pcm.len() + 2 * GRANULE_LINES) };
         } else {
-            let p = prof::time(&prof::SYNTH, || {
-                synthesis::polyphase(t0, &mut synth_fifo[0])
+            pcm.reserve(GRANULE_LINES);
+            let Some(out) = pcm.spare_capacity_mut().first_chunk_mut() else {
+                return; // unreachable: room for one mono granule was just reserved
+            };
+            prof::time(&prof::SYNTH, || {
+                synthesis::polyphase_into(t0, &mut synth_fifo[0], out);
             });
-            pcm.extend_from_slice(&p);
+            // SAFETY: `out` was the first 576 spare slots, so they are within the
+            // capacity, and `polyphase_into` wrote every one of them.
+            unsafe { pcm.set_len(pcm.len() + GRANULE_LINES) };
         }
     }
 }
