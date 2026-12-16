@@ -242,6 +242,13 @@ impl Codebook {
             }
             return entry;
         }
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if have_avx2() && !self.used_entry.is_empty() {
+            // SAFETY: `have_avx2()` confirmed the ISA; `vector` is checked to hold `dim` values and
+            // the columns hold `dim * used` and `used` values, which is all the kernel reads.
+            let i = unsafe { self.brute_argmin_avx2(&vector[..dim], lambda) };
+            return self.used_entry[i];
+        }
         // Brute force over only the *used* entries. `cost` is a fresh single-provenance scratch
         // slice so the SoA distance passes carry clean `noalias`, sized to the book: books of up to
         // 256 used entries (every residue book but one) take the small buffer, so a search does not
@@ -256,19 +263,9 @@ impl Codebook {
     }
 
     /// Rate-distortion nearest used entry: fill `cost[i] = Σ_d (v[d]−col_d[i])² + λ·len[i]` then
-    /// take the first-wins argmin. Dispatches to the AVX2 kernel when available (byte-identical —
-    /// no FMA, same accumulation order), else the scalar path.
+    /// take the first-wins argmin. The fallback (and oracle) for [`Self::brute_argmin_avx2`].
     #[inline]
     fn brute_quantize(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) -> u32 {
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if have_avx2() {
-                // SAFETY: `have_avx2()` confirmed the ISA; the kernel only does aligned-agnostic
-                // `loadu`/`storeu` within `[0, cost.len())` and the SoA columns of matching length.
-                unsafe { self.brute_cost_avx2(vector, lambda, cost) };
-                return self.argmin_entry(cost);
-            }
-        }
         self.brute_cost_scalar(vector, lambda, cost);
         self.argmin_entry(cost)
     }
@@ -295,48 +292,66 @@ impl Codebook {
         }
     }
 
-    /// AVX2 fill of the cost vector — 8 used entries per iteration. Uses `mul`+`add` (NOT `fmadd`)
-    /// and the same `d`-ascending accumulation as [`Self::brute_cost_scalar`], so every `cost[i]`
-    /// is bit-identical to the scalar path (gated by `brute_quantize_matches_reference`). The
-    /// first-wins argmin is left to the scalar [`Self::argmin_entry`] (min-fold + early-exit
-    /// `position` measured faster than a vectorized scan on these ~80–220-entry books).
+    /// The index (into the used columns) of the rate-distortion nearest entry: 8 used entries per
+    /// iteration, each lane keeping its best cost and that cost's index, so the costs are never
+    /// stored or read back. Uses `mul`+`add` (NOT `fmadd`) and the same `d`-ascending accumulation
+    /// as [`Self::brute_cost_scalar`], so every cost has the scalar path's bits; a lane only moves
+    /// on a strictly smaller cost and the lanes are reduced lowest index first, so a tie goes to the
+    /// first entry, as in [`Self::argmin_entry`] (gated by `brute_quantize_matches_reference`).
     ///
     /// # Safety
-    /// Requires the `avx2` target feature (checked by the caller). Reads/writes stay within
-    /// `cost[0..uc]` and the `dim` SoA columns `used_vq[d*uc .. (d+1)*uc]`, each of length `uc`.
+    /// Requires the `avx2` target feature (checked by the caller), `vector.len() == dimensions`,
+    /// and the packed columns' own invariant: `used_vq` holds `dim * uc` values and `used_len` holds
+    /// `uc`, for `uc = used_entry.len()`. Reads stay below those lengths.
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn brute_cost_avx2(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) {
+    unsafe fn brute_argmin_avx2(&self, vector: &[f32], lambda: f32) -> usize {
         use std::arch::x86_64::*;
-        let dim = self.dimensions as usize;
-        let uc = cost.len();
+        let uc = self.used_entry.len();
         let lam = _mm256_set1_ps(lambda);
         let vq = self.used_vq.as_ptr();
         let lens = self.used_len.as_ptr();
-        let out = cost.as_mut_ptr();
+        let mut best = _mm256_set1_ps(f32::INFINITY);
+        let mut best_i = _mm256_setzero_si256();
+        let mut index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mut i = 0usize;
         while i + 8 <= uc {
             let mut acc = _mm256_setzero_ps();
-            for d in 0..dim {
-                let vd = _mm256_set1_ps(*vector.get_unchecked(d));
-                let col = _mm256_loadu_ps(vq.add(d * uc + i));
-                let diff = _mm256_sub_ps(vd, col);
+            for (d, &v) in vector.iter().enumerate() {
+                let diff = _mm256_sub_ps(_mm256_set1_ps(v), _mm256_loadu_ps(vq.add(d * uc + i)));
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(diff, diff));
             }
-            let rd = _mm256_mul_ps(lam, _mm256_loadu_ps(lens.add(i)));
-            _mm256_storeu_ps(out.add(i), _mm256_add_ps(acc, rd));
+            let rate = _mm256_mul_ps(lam, _mm256_loadu_ps(lens.add(i)));
+            let cost = _mm256_add_ps(acc, rate);
+            let less = _mm256_cmp_ps::<_CMP_LT_OQ>(cost, best);
+            best = _mm256_blendv_ps(best, cost, less);
+            best_i = _mm256_blendv_epi8(best_i, index, _mm256_castps_si256(less));
+            index = _mm256_add_epi32(index, _mm256_set1_epi32(8));
             i += 8;
         }
-        // Scalar tail (same order → same rounding).
+        let (mut costs, mut at) = ([0f32; 8], [0u32; 8]);
+        _mm256_storeu_ps(costs.as_mut_ptr(), best);
+        _mm256_storeu_si256(at.as_mut_ptr().cast(), best_i);
+        let (mut best_cost, mut best_at) = (costs[0], at[0] as usize);
+        for (&c, &a) in costs.iter().zip(&at).skip(1) {
+            if c < best_cost || (c == best_cost && (a as usize) < best_at) {
+                (best_cost, best_at) = (c, a as usize);
+            }
+        }
+        // Scalar tail (same order, so same rounding).
         while i < uc {
             let mut e = 0.0f32;
-            for d in 0..dim {
-                let diff = *vector.get_unchecked(d) - *vq.add(d * uc + i);
+            for (d, &v) in vector.iter().enumerate() {
+                let diff = v - *vq.add(d * uc + i);
                 e += diff * diff;
             }
-            *out.add(i) = e + lambda * *lens.add(i);
+            let c = e + lambda * *lens.add(i);
+            if c < best_cost {
+                (best_cost, best_at) = (c, i);
+            }
             i += 1;
         }
+        best_at
     }
 
     /// First-wins argmin over a filled cost vector, mapped back to a codebook entry. `min` value
