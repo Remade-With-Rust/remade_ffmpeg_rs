@@ -214,10 +214,13 @@ fn pair_cells(lines: &[i32; 16]) -> [u8; 8] {
     // SAFETY: SSE2 is baseline on x86_64. The loads read `lines[4v..4v + 4]` for
     // `v < 4`, its 16 elements; the store writes the 8 bytes of `cells`.
     unsafe {
-        let p = lines.as_ptr().cast::<__m128i>();
+        let p = lines.as_ptr();
         // Saturating to i16 keeps every magnitude of 15 and up at 15 and up.
         let half = |v: usize| {
-            let x = _mm_packs_epi32(_mm_loadu_si128(p.add(v)), _mm_loadu_si128(p.add(v + 1)));
+            let x = _mm_packs_epi32(
+                _mm_loadu_si128(p.add(4 * v).cast()),
+                _mm_loadu_si128(p.add(4 * v + 4).cast()),
+            );
             let mag = _mm_max_epi16(x, _mm_subs_epi16(_mm_setzero_si128(), x));
             let clamped = _mm_min_epi16(mag, _mm_set1_epi16(15));
             // [x, y] -> x * 16 + y * 1
@@ -810,7 +813,7 @@ mod tests {
             }
             // Random even-aligned region.
             let lo = (rng() as usize % 100) & !1;
-            let hi = (lo + 2 + (rng() as usize % 300 & !1)).min(GRANULE_LINES);
+            let hi = (lo + 2 + ((rng() as usize % 300) & !1)).min(GRANULE_LINES);
             assert_eq!(
                 best_pair_table(&c, &spectrum_cells(&c, hi), lo, hi),
                 best_pair_table_ref(&c, lo, hi),

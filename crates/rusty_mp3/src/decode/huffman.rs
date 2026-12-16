@@ -555,7 +555,10 @@ impl LineSink for DeqSink<'_> {
     #[inline]
     fn put_unit(&mut self, i: usize, v: i32) {
         debug_assert!(v.unsigned_abs() <= 1);
-        self.out[i] = (f64::from(v) * self.scale(i)) as f32;
+        // Rounding to f32 is the format's output precision, as in `dequant`.
+        #[allow(clippy::cast_possible_truncation)]
+        let x = (f64::from(v) * self.scale(i)) as f32;
+        self.out[i] = x;
     }
     fn clear4(&mut self, i: usize) {
         self.out[i..i + 4].fill(0.0);

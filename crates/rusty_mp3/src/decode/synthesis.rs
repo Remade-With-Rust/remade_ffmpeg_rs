@@ -475,7 +475,7 @@ pub(crate) fn head_after(head: usize) -> usize {
 
 /// [`polyphase`] on a ring whose newest slot is at `head` (a multiple of 64), into
 /// storage that need not be initialised; every one of the 576 samples is written.
-/// The ring's newest slot is at [`head_after`]`(head)` afterwards.
+/// The ring's newest slot is at `head_after(head)` afterwards.
 pub(crate) fn polyphase_into(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
