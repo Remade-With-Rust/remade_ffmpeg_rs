@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.1.5...rusty_vorbis-v0.1.6) - 2026-12-16
+
+### Performance
+
+- Decoding is 1.55-1.89x faster on stereo and 2.07x on 5.1, with the same output.
+- Encoding is 2.8-4.9x faster on one core, with the same output.
+
+### Fixed
+
+- Uncoded lines of a corrupt floor-0 stream whose gain overflows decode to
+  silence instead of NaN.
+
+### Other
+
+- New corpus results and a shorter README.
+
 ## [0.1.5](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.1.4...rusty_vorbis-v0.1.5) - 2026-11-23
 
 ### Other
