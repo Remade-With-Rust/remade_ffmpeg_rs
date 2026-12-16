@@ -64,7 +64,9 @@ pub const BITRATE_NOMINAL: i32 = 128_000;
 
 pub struct BitWriter {
     bytes: Vec<u8>,
-    cur: u8,
+    /// The bits not in `bytes` yet, the next one to go at bit 0.
+    cur: u64,
+    /// How many bits `cur` holds; under 32 between writes.
     bit: u32,
 }
 
@@ -77,18 +79,17 @@ impl BitWriter {
         }
     }
 
-    /// Write the low `n` bits of `val`, least-significant bit first.
+    /// Write the low `n` (at most 32) bits of `val`, least-significant bit first.
+    #[inline]
     pub fn write(&mut self, val: u32, n: u32) {
-        for i in 0..n {
-            if (val >> i) & 1 == 1 {
-                self.cur |= 1 << self.bit;
-            }
-            self.bit += 1;
-            if self.bit == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.bit = 0;
-            }
+        debug_assert!(n <= 32);
+        self.cur |= (u64::from(val) & ((1u64 << n) - 1)) << self.bit;
+        self.bit += n;
+        if self.bit >= 32 {
+            self.bytes
+                .extend_from_slice(&(self.cur as u32).to_le_bytes());
+            self.cur >>= 32;
+            self.bit -= 32;
         }
     }
 
@@ -98,9 +99,9 @@ impl BitWriter {
 
     /// Flush the partial byte (zero-padded) and return the packet bytes.
     pub fn into_bytes(mut self) -> Vec<u8> {
-        if self.bit > 0 {
-            self.bytes.push(self.cur);
-        }
+        let left = self.bit.div_ceil(8) as usize;
+        self.bytes
+            .extend_from_slice(&self.cur.to_le_bytes()[..left]);
         self.bytes
     }
 }
@@ -442,6 +443,25 @@ impl Default for VorbisEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whole-word writes lay down the bits a bit-at-a-time writer does.
+    #[test]
+    fn bit_writer_matches_one_bit_at_a_time() {
+        let mut st = 0x2545_F491u32;
+        let (mut w, mut bits) = (BitWriter::new(), Vec::new());
+        for i in 0..4000u32 {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (val, n) = (st.rotate_left(i % 32), (st >> 7) % 33);
+            w.write(val, n); // the bits of `val` above `n` must not leak
+            bits.extend((0..n).map(|b| (val >> b) & 1));
+            assert_eq!(w.bit_len(), bits.len());
+        }
+        let want: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().enumerate().map(|(i, b)| (*b << i) as u8).sum())
+            .collect();
+        assert_eq!(w.into_bytes(), want);
+    }
 
     /// The streaming encoder (push_pcm_f32 → next_packet, fed in odd-sized chunks) must
     /// emit the three header packets first (ident/comment/setup, in order), then multiple
