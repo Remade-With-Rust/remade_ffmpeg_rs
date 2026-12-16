@@ -72,6 +72,8 @@ struct Bands {
     bark: Vec<f32>,
     /// How far each band's noise floor sits above the one at DC (the crude ATH), as a factor.
     ath: Vec<f32>,
+    /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
+    spread: Vec<f32>,
 }
 
 impl Bands {
@@ -99,9 +101,12 @@ impl Bands {
             let frac = (fc / nyq).clamp(0.0, 1.0);
             10f32.powf(ath * frac * frac / 20.0)
         };
+        let bark: Vec<f32> = start.windows(2).map(|w| hz_to_bark(centre(w))).collect();
+        let masker = |from: f32| bark.iter().map(move |to| spreading(to - from, t));
         Bands {
             key: (m, sample_rate, quality.to_bits()),
-            bark: start.windows(2).map(|w| hz_to_bark(centre(w))).collect(),
+            spread: bark.iter().flat_map(|&from| masker(from)).collect(),
+            bark,
             ath: start.windows(2).map(|w| tilt(centre(w))).collect(),
             start,
         }
@@ -132,8 +137,8 @@ impl Bands {
 pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f32> {
     let m = spectrum.len();
     let bands = Bands::get(m, sample_rate, quality);
-    let (band_start, bark_c) = (&bands.start, &bands.bark);
-    let nb = bark_c.len();
+    let band_start = &bands.start;
+    let nb = bands.bark.len();
 
     // Per-band energy and tonality (from spectral flatness).
     let mut energy = vec![0.0f32; nb];
@@ -160,12 +165,16 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
     let t = tune();
     let q_db = (quality - 0.5) * t.q_scale;
+    // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
+    // order, but a row of bands per step.
     let mut thr = vec![0.0f32; nb];
-    for i in 0..nb {
-        let mut spread = 0.0f32;
-        for j in 0..nb {
-            spread += energy[j] * spreading(bark_c[i] - bark_c[j], t);
+    for (&e, row) in energy.iter().zip(bands.spread.chunks_exact(nb)) {
+        for (sum, &s) in thr.iter_mut().zip(row) {
+            *sum += e * s;
         }
+    }
+    for i in 0..nb {
+        let spread = thr[i];
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
         let offset_db = (t.smr_base + tonal[i] * t.smr_tonal + q_db).max(0.0);
