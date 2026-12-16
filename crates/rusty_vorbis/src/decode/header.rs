@@ -20,6 +20,7 @@
 //! out of range).
 
 use super::bits::BitReader;
+use super::residue::split_classes;
 use crate::{Error, Result};
 
 /// Header-parse allocation caps. Real libvorbis streams use a few thousand
@@ -36,6 +37,9 @@ const MAX_TOTAL_TABLE: usize = 1 << 21;
 const FAST_BITS: u32 = 10;
 /// Width of each second-and-later level for longer codes.
 const SUB_BITS: u32 = 8;
+
+/// Largest class table kept per residue (real ones are a few hundred bytes).
+const MAX_CLASS_ROWS: usize = 1 << 14;
 
 struct Budget {
     entries: usize,
@@ -752,6 +756,9 @@ pub(crate) struct Residue {
     pub books: Vec<[i16; 8]>,
     /// Per classification: bit `p` set when pass `p` has a book.
     pub cascade: Vec<u8>,
+    /// Per class word, the classes it carries (`classbook.dim` of them); empty
+    /// when that would exceed [`MAX_CLASS_ROWS`].
+    pub class_rows: Vec<u8>,
 }
 
 fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
@@ -795,6 +802,15 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
             "vorbis setup: residue classbook out of range",
         ));
     }
+    let words = &books[classbook as usize];
+    let mut class_rows = Vec::new();
+    let size = (words.entries as usize).saturating_mul(words.dim);
+    if size <= MAX_CLASS_ROWS && words.dim > 0 {
+        class_rows.resize(size, 0);
+        for (word, row) in class_rows.chunks_exact_mut(words.dim).enumerate() {
+            split_classes(word as u32, classifications, row);
+        }
+    }
     Ok(Residue {
         kind: kind as u8,
         begin,
@@ -804,6 +820,7 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         classbook,
         books: rbooks,
         cascade: cascade[..classifications as usize].to_vec(),
+        class_rows,
     })
 }
 

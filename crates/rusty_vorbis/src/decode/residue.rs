@@ -103,6 +103,15 @@ fn partition(kind: u8, book: &Codebook, br: &mut BitReader, v: &mut [f32], psize
     }
 }
 
+/// The classes one class word carries: its digits in base `classifications`,
+/// most significant first.
+pub(crate) fn split_classes(mut word: u32, classifications: u32, row: &mut [u8]) {
+    for c in row.iter_mut().rev() {
+        *c = (word % classifications) as u8;
+        word /= classifications;
+    }
+}
+
 /// A partition whose class has cascade books beyond the pass at hand.
 #[derive(Clone, Copy, Default)]
 struct Live {
@@ -115,7 +124,10 @@ struct Live {
 /// Reusable scratch of [`decode_inner`].
 #[derive(Default)]
 pub(crate) struct Scratch {
+    /// Classes of the current class word per vector, when they are computed.
     classes: Vec<u8>,
+    /// Per vector: where its classes start.
+    rows: Vec<usize>,
     live: Vec<Live>,
 }
 
@@ -135,7 +147,11 @@ pub(crate) fn decode_inner(
     out: &mut [f32],
     scratch: &mut Scratch,
 ) -> Result<(), BadPacket> {
-    let Scratch { classes, live } = scratch;
+    let Scratch {
+        classes,
+        rows,
+        live,
+    } = scratch;
     let nvec = skip.len();
     let begin = (res.begin as usize).min(size);
     let end = (res.end as usize).min(size);
@@ -150,10 +166,12 @@ pub(crate) fn decode_inner(
     }
     let psize = res.partition_size as usize;
     let partitions = n_to_read / psize;
-    let stride = partitions + cpc;
-    classes.clear();
-    classes.resize(nvec * stride, 0);
-    let ncls = res.classifications;
+    rows.clear();
+    rows.resize(nvec, 0);
+    let tabled = !res.class_rows.is_empty();
+    if !tabled {
+        classes.resize(nvec * cpc, 0);
+    }
     let kind = res.kind;
     if live.len() < nvec * partitions {
         live.resize(nvec * partitions, Live::default());
@@ -177,24 +195,26 @@ pub(crate) fn decode_inner(
             if !classbook.usable() {
                 return Ok(());
             }
-            let mut temp = classbook.decode(br);
+            let word = classbook.decode(br);
             prof::count(prof::EV_CLASSWORDS, 1);
             if br.eop() {
                 return Ok(());
             }
-            let row = &mut classes[j * stride + pc..j * stride + pc + cpc];
-            for c in row.iter_mut().rev() {
-                *c = (temp % ncls) as u8;
-                temp /= ncls;
+            if tabled {
+                rows[j] = word as usize * cpc;
+            } else {
+                rows[j] = j * cpc;
+                split_classes(word, res.classifications, &mut classes[j * cpc..][..cpc]);
             }
         }
-        for _ in 0..cpc.min(partitions - pc) {
+        let table = if tabled { &res.class_rows } else { &*classes };
+        for k in 0..cpc.min(partitions - pc) {
             let offs = begin + pc * psize;
             for j in 0..nvec {
                 if skip[j] {
                     continue;
                 }
-                let cls = classes[j * stride + pc];
+                let cls = table[rows[j] + k];
                 let at = j * size + offs;
                 live[n_live] = Live {
                     at: at as u32,
