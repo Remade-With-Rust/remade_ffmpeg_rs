@@ -137,6 +137,9 @@ pub(crate) struct Scratch {
 /// Pass 0 visits every partition, because the classifications are read along
 /// with it. It lists the partitions whose class has a later book, and the
 /// following passes walk that list, shortened as the cascades end.
+///
+/// Returns the coded extent: no scalar at or past it, in any vector, was
+/// written.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_inner(
     res: &Residue,
@@ -146,6 +149,23 @@ pub(crate) fn decode_inner(
     skip: &[bool],
     out: &mut [f32],
     scratch: &mut Scratch,
+) -> Result<usize, BadPacket> {
+    let mut coded = 0;
+    decode_passes(res, books, br, size, skip, out, scratch, &mut coded)?;
+    Ok(coded.min(size))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_passes(
+    res: &Residue,
+    books: &[Codebook],
+    br: &mut BitReader,
+    size: usize,
+    skip: &[bool],
+    out: &mut [f32],
+    scratch: &mut Scratch,
+    coded: &mut usize,
 ) -> Result<(), BadPacket> {
     let Scratch {
         classes,
@@ -216,12 +236,16 @@ pub(crate) fn decode_inner(
                 }
                 let cls = table[rows[j] + k];
                 let at = j * size + offs;
+                let cascade = res.cascade[cls as usize];
+                if cascade != 0 {
+                    *coded = offs + psize + res.spill;
+                }
                 live[n_live] = Live {
                     at: at as u32,
                     vec: j as u8,
                     cls,
                 };
-                n_live += usize::from(res.cascade[cls as usize] > 1);
+                n_live += usize::from(cascade > 1);
                 let b = res.books[cls as usize][0];
                 if b >= 0 && decode(b, at, j, br) {
                     return Ok(());

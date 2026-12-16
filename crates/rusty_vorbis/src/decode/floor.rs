@@ -216,6 +216,9 @@ pub(crate) fn floor1_apply(fl: &Floor1, y: &[u32], spec: &mut [f32]) {
             hy = fy[s] as i32 * mult;
             hx = fl.x_list[s] as usize;
             render_line_mul(lx, ly, hx, hy, spec);
+            if hx >= spec.len() {
+                return;
+            }
             lx = hx;
             ly = hy;
         }

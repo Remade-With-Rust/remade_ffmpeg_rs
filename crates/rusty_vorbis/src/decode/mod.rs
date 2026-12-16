@@ -107,10 +107,13 @@ pub struct Decoder {
     prev: Vec<f32>,
 
     // --- per-packet scratch (sized once) ---
-    /// Spectra, `channels x n/2` with stride `n/2` of the current block.
+    /// Spectra, `channels x n/2` with stride `n/2` of the current block. All
+    /// zero between packets: each packet clears what it wrote.
     spectra: Vec<f32>,
-    /// Residue-2 interleaved vector / unfold scratch (`channels x bs[1]/2`).
+    /// Residue-2 interleaved vector (`channels x bs[1]/2`), zero between packets.
     interleave: Vec<f32>,
+    /// Per channel: the lines of the current spectrum that can be nonzero.
+    coded: Vec<usize>,
     /// Decoded PCM, planar, channel `c` at `c * max_frames`.
     pcm: Vec<f32>,
     /// Max frames one packet yields: `(3*bs[1] - bs[0]) / 4` (a long block
@@ -162,6 +165,7 @@ impl Decoder {
             prev: vec![0.0; channels * half],
             spectra: vec![0.0; channels * half],
             interleave: vec![0.0; channels * half],
+            coded: vec![0; channels],
             pcm: vec![0.0; channels * max_frames],
             max_frames,
             pcm_frames: 0,
@@ -421,9 +425,11 @@ impl Decoder {
 
         tp = prof::add(prof::FLOOR_DECODE, tp);
         // 2. Residues, decoded straight into the spectra.
+        // Both buffers are zero here, so a line nothing was added to needs no
+        // work until the IMDCT: it stays +0.0 through coupling and the floor.
         let spectra = &mut self.spectra[..ch * n2];
-        spectra.fill(0.0);
-        tp = prof::add(prof::OTHER, tp);
+        let coded = &mut self.coded[..];
+        coded.fill(0);
         {
             let setup = &self.setup;
             let mapping = &setup.mappings[mapping_idx];
@@ -441,7 +447,6 @@ impl Decoder {
                     } else {
                         let nv = chans.len();
                         let iv = &mut self.interleave[..nv * n2];
-                        iv.fill(0.0);
                         let r = residue::decode_inner(
                             res,
                             &setup.books,
@@ -452,19 +457,24 @@ impl Decoder {
                             &mut self.residue,
                         );
                         tp = prof::add(prof::RESIDUE, tp);
-                        if r.is_ok() {
+                        if let Ok(end) = r {
                             // De-interleave into the submap's channels.
+                            let lines = end.div_ceil(nv);
+                            let iv = &mut iv[..lines * nv];
+                            for &c in chans {
+                                coded[c as usize] = lines;
+                            }
                             if nv == 1 {
                                 let c = chans[0] as usize;
-                                spectra[c * n2..(c + 1) * n2].copy_from_slice(iv);
+                                spectra[c * n2..c * n2 + lines].copy_from_slice(iv);
                             } else if nv == 2 {
                                 // `chans` is ascending, so c0 < c1: two disjoint
                                 // channel slices, zipped (vectorisable).
                                 let (c0, c1) = (chans[0] as usize, chans[1] as usize);
                                 let (lo, hi) = spectra.split_at_mut(c1 * n2);
-                                let s0 = &mut lo[c0 * n2..(c0 + 1) * n2];
+                                let s0 = &mut lo[c0 * n2..c0 * n2 + lines];
                                 for ((a, b), pair) in
-                                    s0.iter_mut().zip(&mut hi[..n2]).zip(iv.chunks_exact(2))
+                                    s0.iter_mut().zip(&mut hi[..lines]).zip(iv.chunks_exact(2))
                                 {
                                     *a = pair[0];
                                     *b = pair[1];
@@ -478,13 +488,14 @@ impl Decoder {
                                     }
                                 }
                             }
+                            iv.fill(0.0);
                         }
                         tp = prof::add(prof::DEINTERLEAVE, tp);
-                        r
+                        r.map(|_| ())
                     }
                 } else if chans.len() == ch {
                     // All channels in this submap, in order: decode in place.
-                    residue::decode_inner(
+                    let r = residue::decode_inner(
                         res,
                         &setup.books,
                         &mut br,
@@ -492,11 +503,14 @@ impl Decoder {
                         &self.skip,
                         spectra,
                         &mut self.residue,
-                    )
+                    );
+                    if let Ok(lines) = r {
+                        coded.fill(lines);
+                    }
+                    r.map(|_| ())
                 } else {
                     let nv = chans.len();
                     let iv = &mut self.interleave[..nv * n2];
-                    iv.fill(0.0);
                     let r = residue::decode_inner(
                         res,
                         &setup.books,
@@ -506,14 +520,20 @@ impl Decoder {
                         iv,
                         &mut self.residue,
                     );
-                    for (j, &c) in chans.iter().enumerate() {
-                        spectra[c as usize * n2..(c as usize + 1) * n2]
-                            .copy_from_slice(&iv[j * n2..(j + 1) * n2]);
+                    if let Ok(lines) = r {
+                        for (iv, &c) in iv.chunks_exact_mut(n2).zip(chans) {
+                            let c = c as usize;
+                            coded[c] = lines;
+                            spectra[c * n2..c * n2 + lines].copy_from_slice(&iv[..lines]);
+                            iv[..lines].fill(0.0);
+                        }
                     }
-                    r
+                    r.map(|_| ())
                 };
                 tp = prof::add(prof::RESIDUE, tp);
                 if bad.is_err() {
+                    spectra.fill(0.0);
+                    self.interleave.fill(0.0);
                     return Err(Error::invalid("vorbis: undecodable residue"));
                 }
             }
@@ -522,12 +542,14 @@ impl Decoder {
         // 3. Inverse coupling, last step first.
         for &(m, a) in self.setup.mappings[mapping_idx].coupling.iter().rev() {
             let (m, a) = (m as usize, a as usize);
+            let lines = coded[m].max(coded[a]);
+            (coded[m], coded[a]) = (lines, lines);
             let (mv, av) = if m < a {
                 let (lo, hi) = spectra.split_at_mut(a * n2);
-                (&mut lo[m * n2..(m + 1) * n2], &mut hi[..n2])
+                (&mut lo[m * n2..m * n2 + lines], &mut hi[..lines])
             } else {
                 let (lo, hi) = spectra.split_at_mut(m * n2);
-                (&mut hi[..n2], &mut lo[a * n2..(a + 1) * n2])
+                (&mut hi[..lines], &mut lo[a * n2..a * n2 + lines])
             };
             for (pm, pa) in mv.iter_mut().zip(av.iter_mut()) {
                 let (m, a) = (*pm, *pa);
@@ -558,14 +580,17 @@ impl Decoder {
         for c in 0..ch {
             let spec = &mut spectra[c * n2..(c + 1) * n2];
             let t = &mut self.dct_out[..n2];
+            let lines = coded[c];
             match self.ch_floor[c] {
                 ChFloor::Unused => t.fill(0.0),
+                _ if lines == 0 => t.fill(0.0),
                 fl => {
+                    let lit = &mut spec[..];
                     let floor =
                         &self.setup.floors[mapping.submap_floor[mapping.mux[c] as usize] as usize];
                     match (floor, fl) {
                         (Floor::One(f1), _) => {
-                            floor::floor1_apply(f1, &self.floor_y[c * 65..c * 65 + 65], spec)
+                            floor::floor1_apply(f1, &self.floor_y[c * 65..c * 65 + 65], lit)
                         }
                         (Floor::Zero(f0), ChFloor::Zero(amp)) => {
                             floor::floor0_apply(
@@ -573,7 +598,7 @@ impl Decoder {
                                 &self.floor0[c],
                                 amp,
                                 &f0.cos_omega[blockflag],
-                                spec,
+                                lit,
                             );
                         }
                         _ => {}
@@ -583,6 +608,7 @@ impl Decoder {
                     tp = prof::add(prof::IMDCT, tp);
                 }
             }
+            spec[..lines].fill(0.0);
             // Unfold y[lws..rwe] of the IMDCT into `blk`.
             let blk = &mut self.blk[..rwe - lws];
             unfold(t, n, lws, rwe, blk);

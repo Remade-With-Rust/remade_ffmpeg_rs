@@ -756,6 +756,9 @@ pub(crate) struct Residue {
     pub books: Vec<[i16; 8]>,
     /// Per classification: bit `p` set when pass `p` has a book.
     pub cascade: Vec<u8>,
+    /// How far past its partition a book's last vector can reach (0 when every
+    /// book's dimension divides the partition size, as in real streams).
+    pub spill: usize,
     /// Per class word, the classes it carries (`classbook.dim` of them); empty
     /// when that would exceed [`MAX_CLASS_ROWS`].
     pub class_rows: Vec<u8>,
@@ -802,6 +805,14 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
             "vorbis setup: residue classbook out of range",
         ));
     }
+    let spill = rbooks
+        .iter()
+        .flatten()
+        .filter(|&&b| b >= 0)
+        .map(|&b| books[b as usize].dim)
+        .filter(|&dim| partition_size as usize % dim != 0)
+        .max()
+        .unwrap_or(0);
     let words = &books[classbook as usize];
     let mut class_rows = Vec::new();
     let size = (words.entries as usize).saturating_mul(words.dim);
@@ -821,6 +832,7 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         books: rbooks,
         cascade: cascade[..classifications as usize].to_vec(),
         class_rows,
+        spill,
     })
 }
 
