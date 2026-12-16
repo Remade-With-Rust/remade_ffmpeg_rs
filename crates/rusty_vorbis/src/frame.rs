@@ -166,10 +166,24 @@ fn encode_residue2(
     let window = class_window();
     let mut classes = vec![0u8; partitions];
     let mut work = Vec::with_capacity(psize);
+    // Per class, the peak below which every book of its cascade returns the all-zero vector: the
+    // class then leaves the partition as it is and pays bits for it, so class 0 cannot lose.
+    let radius: Vec<f32> = resid
+        .books
+        .iter()
+        .map(|books| {
+            let used = books.iter().filter(|&&b| b >= 0);
+            used.map(|&b| codebooks[b as usize].zero_radius)
+                .fold(f32::INFINITY, f32::min)
+        })
+        .collect();
     for (p, cl) in classes.iter_mut().enumerate() {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
         // Class 0 has no books: its RD cost is exactly the partition residual energy (0 bits).
         let energy: f32 = seg.iter().map(|x| x * x).sum();
+        // Magnitudes order as their bit patterns do, and an integer maximum vectorizes.
+        let peak = seg.iter().map(|x| x.abs().to_bits() as i32).max();
+        let peak = f32::from_bits(peak.unwrap_or(0) as u32);
         let mut best_c = 0usize;
         let mut best_cost = energy;
         // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
@@ -184,6 +198,9 @@ fn encode_residue2(
             )
         };
         for c in lo..=hi {
+            if peak < radius[c] {
+                continue;
+            }
             let (dist, bits) = cascade_cost(seg, resid, codebooks, c, lambda, &mut work)?;
             let cost = dist + lambda * bits as f32;
             if cost < best_cost {

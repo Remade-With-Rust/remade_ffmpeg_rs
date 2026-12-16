@@ -195,6 +195,35 @@ pub struct Codebook {
     /// Codeword length (as `f32`) for each packed used column `i` — a contiguous column so the
     /// rate-distortion term `λ·len` adds into the cost vector without a gather.
     used_len: Vec<f32>,
+    /// Every vector whose components are all smaller than this in magnitude quantizes to the
+    /// all-zero entry, at any λ >= 0 (0 if the book gives no such guarantee). See [`zero_radius`].
+    pub(crate) zero_radius: f32,
+}
+
+/// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
+///
+/// Against the all-zero entry, choosing a row `u` changes the distance to `x` by
+/// `Σ u_d² - 2·u_d·x_d >= Σ |u_d|·(|u_d| - 2·|x_d|)`, which is positive while every `|x_d|` is
+/// under half the smallest non-zero `|u_d|`; and if the all-zero entry is the first used one and
+/// none is shorter, its rate is no larger and it wins a tie. The radius stops 0.2% short of that
+/// half, orders of magnitude more than the rounding of the summed f32 distances.
+fn zero_radius(vq: &[f32], lengths: &[u8], dim: usize) -> f32 {
+    let mut used = vq.chunks_exact(dim).zip(lengths).filter(|(_, &l)| l > 0);
+    let Some((zero, &zero_len)) = used.next() else {
+        return 0.0;
+    };
+    let mut smallest = f32::INFINITY;
+    for (row, &len) in used {
+        if len < zero_len {
+            return 0.0;
+        }
+        let nonzero = row.iter().map(|u| u.abs()).filter(|&u| u > 0.0);
+        smallest = nonzero.fold(smallest, f32::min);
+    }
+    if zero.iter().any(|&u| u != 0.0) || !smallest.is_finite() {
+        return 0.0;
+    }
+    smallest * 0.499
 }
 
 /// Column length in [`Codebook::used_vq`] for `used` entries: whole 8-lane vectors.
@@ -527,7 +556,12 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
 
+    let zero_radius = vq
+        .as_ref()
+        .map_or(0.0, |v| zero_radius(v, &lengths, usize::from(dimensions)));
+
     Ok(Codebook {
+        zero_radius,
         dimensions,
         entries,
         codewords,
@@ -1169,6 +1203,35 @@ mod tests {
 
     /// The lattice fast quantizer must return the exact same entry as the brute-force min-error
     /// search (so it's a pure speedup, quality-neutral).
+    #[test]
+    fn vectors_inside_the_zero_radius_quantize_to_zero() {
+        let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let mut st = 0x9E37_79B9u32;
+        let mut covered = 0;
+        for cb in s.codebooks.iter().filter(|cb| cb.zero_radius > 0.0) {
+            covered += 1;
+            let dim = cb.dimensions as usize;
+            let vq = cb.vq.as_ref().unwrap();
+            for trial in 0..400 {
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let unit = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+                        // Half of them right at the edge, where a non-zero entry comes closest.
+                        let unit = if trial % 2 == 0 { unit.signum() } else { unit };
+                        unit * cb.zero_radius * 0.999_99
+                    })
+                    .collect();
+                for lambda in [0.0, 0.04, 0.17, 0.6, 1e6] {
+                    let e = cb.quantize_vector(&v, lambda) as usize;
+                    assert!(vq[e * dim..][..dim].iter().all(|&u| u == 0.0), "{v:?}");
+                }
+            }
+        }
+        // The residue books: 28-40.
+        assert_eq!(covered, 13);
+    }
+
     #[test]
     fn lattice_quantize_matches_brute_force() {
         let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
