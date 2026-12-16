@@ -198,17 +198,26 @@ fn fit_val_to_books(fl: &Floor1, codebooks: &[Codebook], c: usize, val: u32) -> 
 
 /// Nearest floor post value whose curve amplitude best matches `mag`.
 fn db_index_for(mag: f32, multiplier: u8, range: i32) -> u32 {
-    let max_y = (range as u32).min(256 / multiplier as u32);
-    let mut best = 0u32;
-    let mut best_d = f32::INFINITY;
-    for y in 0..max_y {
-        let d = (FLOOR1_INV_DB[(y * multiplier as u32) as usize] - mag).abs();
-        if d < best_d {
-            best_d = d;
-            best = y;
+    let step = usize::from(multiplier);
+    let max_y = (range as usize).min(256 / step);
+    let distance = |y: usize| (FLOOR1_INV_DB[y * step] - mag).abs();
+    // The table ascends, so the nearest value is one of the two around `mag`.
+    let (mut lo, mut hi) = (0, max_y);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if FLOOR1_INV_DB[mid * step] < mag {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-    best
+    let mut best = lo.min(max_y - 1);
+    // The lowest of equals: below `mag` that is a plain tie, and for a magnitude so far above the
+    // table that its distances all round to the same number it is a long way down.
+    while best > 0 && distance(best - 1) <= distance(best) {
+        best -= 1;
+    }
+    best as u32
 }
 
 /// Which class each post index (`>= 2`) belongs to, from the partition layout.
@@ -373,6 +382,40 @@ mod tests {
                         "range={range} predicted={predicted} target={target}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn db_index_matches_a_scan_of_the_table() {
+        for (multiplier, range) in (1..=4u8).zip(RANGES) {
+            let scan = |mag: f32| {
+                let (mut best, mut best_d) = (0u32, f32::INFINITY);
+                for y in 0..(range as u32).min(256 / u32::from(multiplier)) {
+                    let d = (FLOOR1_INV_DB[(y * u32::from(multiplier)) as usize] - mag).abs();
+                    if d < best_d {
+                        (best_d, best) = (d, y);
+                    }
+                }
+                best
+            };
+            let mut mags = vec![
+                0.0,
+                1e-30,
+                0.999,
+                1.5,
+                3e7,
+                1e9,
+                f32::MAX,
+                f32::INFINITY,
+                f32::NAN,
+            ];
+            for w in FLOOR1_INV_DB.windows(2) {
+                let mid = (w[0] + w[1]) / 2.0;
+                mags.extend([w[0], mid, f32::from_bits(mid.to_bits() + 1)]);
+            }
+            for mag in mags {
+                assert_eq!(db_index_for(mag, multiplier, range), scan(mag), "{mag}");
             }
         }
     }
