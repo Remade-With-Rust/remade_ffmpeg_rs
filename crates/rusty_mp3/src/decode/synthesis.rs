@@ -6,6 +6,7 @@
 //! 32 outputs. The matrixing is computed here; `D[]` is tabulated in [`tables`](crate::tables).
 
 use std::f64::consts::PI;
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 use crate::frame::{GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
@@ -594,6 +595,26 @@ pub fn polyphase_stereo(
     fifo: [&mut [f32; 1024]; 2],
     out: &mut [f32; 2 * GRANULE_LINES],
 ) {
+    polyphase_stereo_into(time, fifo, as_uninit(out));
+}
+
+/// `x` as output storage. Callers only ever write samples through the result, so
+/// `x` stays initialised.
+fn as_uninit<const N: usize>(x: &mut [f32; N]) -> &mut [MaybeUninit<f32>; N] {
+    // SAFETY: `MaybeUninit<f32>` has the layout of `f32`, and the borrow is the
+    // caller's. The kernels below write `f32`s through it and nothing else, so no
+    // element of `x` is ever left uninitialised.
+    unsafe { &mut *std::ptr::from_mut(x).cast() }
+}
+
+/// [`polyphase_stereo`] into storage that need not be initialised; every one of
+/// the 1,152 samples is written. The decoder appends to its PCM with this, where
+/// zeroing the granule first cost 4,600 bytes of stores that nothing read.
+pub(crate) fn polyphase_stereo_into(
+    time: [&[f32; GRANULE_LINES]; 2],
+    fifo: [&mut [f32; 1024]; 2],
+    out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
+) {
     let simd = super::isa::use_simd();
     #[cfg(target_arch = "x86_64")]
     if simd {
@@ -607,8 +628,8 @@ pub fn polyphase_stereo(
     let a = polyphase(time[0], f0);
     let b = polyphase(time[1], f1);
     for ((o, &l), &r) in out.chunks_exact_mut(2).zip(&a).zip(&b) {
-        o[0] = l;
-        o[1] = r;
+        o[0].write(l);
+        o[1].write(r);
     }
 }
 
@@ -621,7 +642,7 @@ pub fn polyphase_stereo(
 unsafe fn polyphase_stereo_avx(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
-    out: &mut [f32; 2 * GRANULE_LINES],
+    out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
 ) {
     let [f0, f1] = fifo;
     let d = &SYNTH_D;
@@ -643,7 +664,7 @@ unsafe fn polyphase_stereo_avx(
             .expect("64-aligned slot");
         // SAFETY: AVX per this fn's contract.
         unsafe { matrixing2_avx(&s0, &s1, d0, d1) };
-        let o: &mut [f32; 64] = out[v * 64..]
+        let o: &mut [MaybeUninit<f32>; 64] = out[v * 64..]
             .first_chunk_mut()
             .expect("granule is 18 blocks of 2 x 32");
         // SAFETY: AVX per this fn's contract; `head` is a multiple of 64.
@@ -713,7 +734,7 @@ unsafe fn window2_avx(
     f1: &[f32; 1024],
     d: &[f32; 512],
     head: usize,
-    out: &mut [f32; 64],
+    out: &mut [MaybeUninit<f32>; 64],
 ) {
     use std::arch::x86_64::*;
     let head = head & !63;
@@ -742,18 +763,13 @@ unsafe fn window2_avx(
     }
     for v in 0..4 {
         // Interleave L/R: [l0 r0 l1 r1 .. l7 r7] for this lane group of eight.
-        // SAFETY: `out` is `[f32; 64]`; `v * 16 + 16 <= 64` for `v < 4`.
+        // SAFETY: `out` holds 64 f32 slots; `v * 16 + 16 <= 64` for `v < 4`.
         unsafe {
             let lo = _mm256_unpacklo_ps(a0[v], a1[v]);
             let hi = _mm256_unpackhi_ps(a0[v], a1[v]);
-            _mm256_storeu_ps(
-                out.as_mut_ptr().add(v * 16),
-                _mm256_permute2f128_ps(lo, hi, 0x20),
-            );
-            _mm256_storeu_ps(
-                out.as_mut_ptr().add(v * 16 + 8),
-                _mm256_permute2f128_ps(lo, hi, 0x31),
-            );
+            let o = out.as_mut_ptr().cast::<f32>().add(v * 16);
+            _mm256_storeu_ps(o, _mm256_permute2f128_ps(lo, hi, 0x20));
+            _mm256_storeu_ps(o.add(8), _mm256_permute2f128_ps(lo, hi, 0x31));
         }
     }
 }

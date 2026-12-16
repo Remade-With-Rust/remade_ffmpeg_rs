@@ -305,15 +305,17 @@ impl TransformState {
             // D12: both channels' synthesis in one pass, written interleaved
             // straight into the frame's PCM (no per-channel copy, no per-sample
             // push).
-            let start = pcm.len();
-            pcm.resize(start + 2 * GRANULE_LINES, 0.0);
-            let Some(out) = pcm[start..].first_chunk_mut::<{ 2 * GRANULE_LINES }>() else {
-                return; // unreachable: just resized by exactly one stereo granule
+            pcm.reserve(2 * GRANULE_LINES);
+            let Some(out) = pcm.spare_capacity_mut().first_chunk_mut() else {
+                return; // unreachable: room for one stereo granule was just reserved
             };
             let [f0, f1] = synth_fifo;
             prof::time(&prof::SYNTH, || {
-                synthesis::polyphase_stereo([t0, t1], [f0, f1], out);
+                synthesis::polyphase_stereo_into([t0, t1], [f0, f1], out);
             });
+            // SAFETY: `out` was the first 1,152 spare slots, so they are within the
+            // capacity, and `polyphase_stereo_into` wrote every one of them.
+            unsafe { pcm.set_len(pcm.len() + 2 * GRANULE_LINES) };
         } else {
             let p = prof::time(&prof::SYNTH, || {
                 synthesis::polyphase(t0, &mut synth_fifo[0])
