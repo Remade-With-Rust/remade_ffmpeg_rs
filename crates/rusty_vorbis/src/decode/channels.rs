@@ -60,7 +60,16 @@ with_avx!(fn join_pair = join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]));
 
 #[inline(always)]
 fn join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]) {
-    for ((o, &a), &b) in out.chunks_exact_mut(2).zip(a).zip(b) {
+    let mut blocks = out.chunks_exact_mut(16);
+    let (mut pa, mut pb) = (a.chunks_exact(8), b.chunks_exact(8));
+    for ((out, a), b) in (&mut blocks).zip(&mut pa).zip(&mut pb) {
+        let a: [f32; 8] = a.try_into().expect("chunks of eight");
+        let b: [f32; 8] = b.try_into().expect("chunks of eight");
+        let v: [f32; 16] = std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
+        out.copy_from_slice(&v);
+    }
+    let rest = blocks.into_remainder().chunks_exact_mut(2);
+    for ((o, &a), &b) in rest.zip(pa.remainder()).zip(pb.remainder()) {
         (o[0], o[1]) = (a, b);
     }
 }
@@ -86,20 +95,29 @@ fn uncouple_body(mag: &mut [f32], ang: &mut [f32]) {
 /// Values `at..at + 4` of every frame into four planes, four frames at a time.
 fn split_four(iv: &[f32], nv: usize, at: usize, planes: [&mut [f32]; 4]) {
     let [a, b, c, d] = planes;
-    let frames = a.len();
-    let mut f = 0;
-    while f + 4 <= frames {
-        let row = |k: usize| four(&iv[(f + k) * nv + at..]);
+    let mut blocks = iv.chunks_exact(4 * nv);
+    let mut a = a.chunks_exact_mut(4);
+    let mut b = b.chunks_exact_mut(4);
+    let mut c = c.chunks_exact_mut(4);
+    let mut d = d.chunks_exact_mut(4);
+    for ((((v, a), b), c), d) in (&mut blocks)
+        .zip(&mut a)
+        .zip(&mut b)
+        .zip(&mut c)
+        .zip(&mut d)
+    {
+        let row = |k: usize| four(&v[k * nv + at..]);
         let [p, q, r, s] = transpose([row(0), row(1), row(2), row(3)]);
-        a[f..f + 4].copy_from_slice(&p);
-        b[f..f + 4].copy_from_slice(&q);
-        c[f..f + 4].copy_from_slice(&r);
-        d[f..f + 4].copy_from_slice(&s);
-        f += 4;
+        a.copy_from_slice(&p);
+        b.copy_from_slice(&q);
+        c.copy_from_slice(&r);
+        d.copy_from_slice(&s);
     }
-    for f in f..frames {
-        let v = four(&iv[f * nv + at..]);
-        (a[f], b[f], c[f], d[f]) = (v[0], v[1], v[2], v[3]);
+    let rest = blocks.remainder().chunks_exact(nv);
+    let planes = a.into_remainder().iter_mut().zip(b.into_remainder());
+    let planes = planes.zip(c.into_remainder()).zip(d.into_remainder());
+    for (v, (((a, b), c), d)) in rest.zip(planes) {
+        [*a, *b, *c, *d] = four(&v[at..]);
     }
 }
 
@@ -136,28 +154,46 @@ pub(super) fn join(planar: &[f32], stride: usize, frames: usize, out: &mut [f32]
 
 /// Four planes into values `at..at + 4` of every frame, four frames at a time.
 fn join_four(planes: [&[f32]; 4], ch: usize, at: usize, out: &mut [f32]) {
-    let [a, b, c, d] = planes;
-    let frames = a.len();
-    let mut f = 0;
-    while f + 4 <= frames {
-        let rows = transpose([four(&a[f..]), four(&b[f..]), four(&c[f..]), four(&d[f..])]);
+    let [a, b, c, d] = planes.map(|p| p.chunks_exact(4));
+    let rest = (a.remainder().iter().zip(b.remainder())).zip(c.remainder());
+    let rest = rest.zip(d.remainder());
+    let mut blocks = out.chunks_exact_mut(4 * ch);
+    for ((((v, a), b), c), d) in (&mut blocks).zip(a).zip(b).zip(c).zip(d) {
+        let rows = transpose([four(a), four(b), four(c), four(d)]);
         for (k, row) in rows.iter().enumerate() {
-            out[(f + k) * ch + at..][..4].copy_from_slice(row);
+            v[k * ch + at..][..4].copy_from_slice(row);
         }
-        f += 4;
     }
-    for f in f..frames {
-        out[f * ch + at..][..4].copy_from_slice(&[a[f], b[f], c[f], d[f]]);
+    let frames = blocks.into_remainder().chunks_exact_mut(ch);
+    for (v, (((&a, &b), &c), &d)) in frames.zip(rest) {
+        v[at..][..4].copy_from_slice(&[a, b, c, d]);
     }
 }
 
 #[inline(always)]
 fn four(s: &[f32]) -> [f32; 4] {
-    [s[0], s[1], s[2], s[3]]
+    s[..4].try_into().expect("four")
 }
 
 #[inline(always)]
 fn transpose(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SSE is part of x86-64. Left to itself the compiler moves the sixteen
+        // values one by one.
+        // SAFETY: each load and store covers one `[f32; 4]`.
+        unsafe {
+            let [mut a, mut b, mut c, mut d] = m.map(|r| _mm_loadu_ps(r.as_ptr()));
+            _MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
+            [a, b, c, d].map(|r| {
+                let mut out = [0.0; 4];
+                _mm_storeu_ps(out.as_mut_ptr(), r);
+                out
+            })
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
 }
 
