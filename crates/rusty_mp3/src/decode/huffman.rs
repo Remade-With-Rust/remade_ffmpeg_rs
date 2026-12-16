@@ -489,6 +489,11 @@ pub(crate) fn decode_dequant_coded(
 /// ([`DeqSink`]). Monomorphised, so the integer path is the code it was.
 trait LineSink {
     fn put(&mut self, i: usize, v: i32);
+    /// [`put`](Self::put) for a count1 line, whose value is -1, 0 or +1.
+    #[inline]
+    fn put_unit(&mut self, i: usize, v: i32) {
+        self.put(i, v);
+    }
     /// Zero `i..i + 4` again (the dropped straddling quad).
     fn clear4(&mut self, i: usize);
     /// Write zeros to `from..to` (a region coded with the empty book).
@@ -521,14 +526,30 @@ struct DeqSink<'a> {
     band_end: usize,
 }
 
-impl LineSink for DeqSink<'_> {
+impl DeqSink<'_> {
+    /// The scale of line `i`'s band.
     #[inline]
-    fn put(&mut self, i: usize, v: i32) {
+    fn scale(&mut self, i: usize) -> f64 {
         while i >= self.band_end && self.band < 21 {
             self.band += 1;
             self.band_end = self.off[self.band + 1] as usize;
         }
-        self.out[i] = super::requantize::dequant(v, self.pow, self.scales[self.band]);
+        self.scales[self.band]
+    }
+}
+
+impl LineSink for DeqSink<'_> {
+    #[inline]
+    fn put(&mut self, i: usize, v: i32) {
+        let scale = self.scale(i);
+        self.out[i] = super::requantize::dequant(v, self.pow, scale);
+    }
+    /// `|v|^(4/3)` is `|v|` here, so `sign(v) * |v|^(4/3)` is `v`: the same f64
+    /// product as `dequant`, without the table.
+    #[inline]
+    fn put_unit(&mut self, i: usize, v: i32) {
+        debug_assert!(v.unsigned_abs() <= 1);
+        self.out[i] = (f64::from(v) * self.scale(i)) as f32;
     }
     fn clear4(&mut self, i: usize) {
         self.out[i..i + 4].fill(0.0);
@@ -587,10 +608,10 @@ fn decode_into<S: LineSink>(
         r.consume(u32::from(e & 0xF));
         let e = i32::from(e);
         // Four 2-bit two's-complement values above the 4-bit length.
-        out.put(i, (e << 26) >> 30);
-        out.put(i + 1, (e << 24) >> 30);
-        out.put(i + 2, (e << 22) >> 30);
-        out.put(i + 3, (e << 20) >> 30);
+        out.put_unit(i, (e << 26) >> 30);
+        out.put_unit(i + 1, (e << 24) >> 30);
+        out.put_unit(i + 2, (e << 22) >> 30);
+        out.put_unit(i + 3, (e << 20) >> 30);
         i += 4;
     }
     // The straddling-quad rule of the reference (see `decode_reference`).
