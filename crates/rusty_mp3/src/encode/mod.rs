@@ -213,6 +213,8 @@ pub struct Mp3Encode {
     /// keeps the joint-stereo path allocation-free in steady state — it used to
     /// build two fresh zero-filled `Vec`s (plus an outer one) every frame.
     ms_scratch: [Vec<f32>; 2],
+    /// How a two-channel stream is coded ([`set_stereo_mode`](Self::set_stereo_mode)).
+    stereo_mode: StereoMode,
 }
 
 impl Default for Mp3Encode {
@@ -226,6 +228,7 @@ impl Default for Mp3Encode {
             resv_bank: 0,
             resv_pe_avg: 0.0,
             ms_scratch: [Vec::new(), Vec::new()],
+            stereo_mode: StereoMode::Joint,
         }
     }
 }
@@ -236,6 +239,23 @@ const MAX_GRANULE_BITS: usize = 4095;
 
 /// B8 back-reference cap (`main_data_begin` is 9 bits): the most a frame can borrow.
 const RESV_MAX_BANK: usize = 511 * 8;
+
+/// How a two-channel stream is coded, fixed for the whole stream (the header's
+/// `mode` field never changes between frames, which FFmpeg's demuxer requires:
+/// see `analyze_frame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StereoMode {
+    /// Joint stereo: each frame is coded mid/side or left/right, whichever suits
+    /// it, and says which in the mode extension. The default.
+    #[default]
+    Joint,
+    /// Stereo: every frame codes left and right independently.
+    Stereo,
+    /// Dual channel: two independent programmes, such as two languages. Coded
+    /// like [`Stereo`](Self::Stereo); the header says dual channel so a player
+    /// can offer either one on its own.
+    DualChannel,
+}
 
 /// `MP3_STEREO` -- the joint-stereo decision override (see `decide_stereo`).
 #[derive(Clone, Copy)]
@@ -277,6 +297,19 @@ impl Mp3Encode {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Choose how two-channel frames are coded. Set it before the first frame
+    /// and leave it: a stream's frames must share one channel mode. Mono input
+    /// is unaffected.
+    pub fn set_stereo_mode(&mut self, mode: StereoMode) {
+        self.stereo_mode = mode;
+    }
+
+    /// How two-channel frames are coded.
+    #[must_use]
+    pub fn stereo_mode(&self) -> StereoMode {
+        self.stereo_mode
     }
 
     /// Encode one frame from per-channel PCM (`channels[ch]` holds this frame's
@@ -424,7 +457,11 @@ impl Mp3Encode {
         let nch = header.channel_mode.channels();
         let granules = header.version.granules();
 
-        let use_ms = nch == 2 && Self::decide_stereo(channels, granules, header.sample_rate);
+        // Mid/side is a joint-stereo tool: stereo and dual channel code left and
+        // right in every frame, so the decision (and `MP3_STEREO`) is not consulted.
+        let use_ms = nch == 2
+            && self.stereo_mode == StereoMode::Joint
+            && Self::decide_stereo(channels, granules, header.sample_rate);
         // The psymodel below is the only consumer of the CODED domain. For L/R that
         // IS `channels`, so borrow it; for M/S, fill scratch that persists across
         // frames. Neither branch allocates in steady state — the L/R branch used to
@@ -461,10 +498,18 @@ impl Mp3Encode {
         // ("Failed to find two consecutive MPEG audio frames", issue #69), and
         // a longer one has everything before its first agreeing pair skipped
         // as junk (`mp3_read_header`). LAME's joint mode signals it this way.
+        //
+        // Stereo and dual channel keep one mode field for the whole stream in
+        // the same way: every frame carries it, and so does the tag frame
+        // (`lametag::tag_header_for`).
         if nch == 2 {
-            fheader.channel_mode = crate::frame::ChannelMode::JointStereo {
-                ms_stereo: use_ms,
-                intensity_stereo: false,
+            fheader.channel_mode = match self.stereo_mode {
+                StereoMode::Joint => crate::frame::ChannelMode::JointStereo {
+                    ms_stereo: use_ms,
+                    intensity_stereo: false,
+                },
+                StereoMode::Stereo => crate::frame::ChannelMode::Stereo,
+                StereoMode::DualChannel => crate::frame::ChannelMode::DualMono,
             };
         }
 

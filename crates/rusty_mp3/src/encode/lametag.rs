@@ -20,6 +20,7 @@
 //!   exactly `frames * spf`, and `padding >= 529` for the last input sample to
 //!   be decoded at all.
 
+use super::StereoMode;
 use crate::frame::ChannelMode;
 use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
@@ -192,15 +193,27 @@ impl TagStats {
 /// muxer chooses it the same way).
 #[must_use]
 pub fn tag_header(stream: &FrameHeader) -> FrameHeader {
+    tag_header_for(stream, StereoMode::Joint)
+}
+
+/// [`tag_header`] for a stream coded in `mode`: the tag frame carries the same
+/// channel mode as the audio frames after it.
+#[must_use]
+pub fn tag_header_for(stream: &FrameHeader, mode: StereoMode) -> FrameHeader {
     let mut h = stream.clone();
     h.crc_protected = false;
     h.padding = false;
-    // Signalled like the audio frames after it (the encoder marks every stereo
-    // frame joint stereo), so the whole stream shares one channel mode.
+    // Signalled like the audio frames after it (in joint mode the encoder marks
+    // every stereo frame joint stereo), so the whole stream shares one channel
+    // mode.
     if h.channel_mode.channels() == 2 {
-        h.channel_mode = ChannelMode::JointStereo {
-            ms_stereo: false,
-            intensity_stereo: false,
+        h.channel_mode = match mode {
+            StereoMode::Joint => ChannelMode::JointStereo {
+                ms_stereo: false,
+                intensity_stereo: false,
+            },
+            StereoMode::Stereo => ChannelMode::Stereo,
+            StereoMode::DualChannel => ChannelMode::DualMono,
         };
     }
     let table: &[u32; 16] = if h.version == MpegVersion::V1 {
@@ -271,16 +284,18 @@ pub fn tag_frame(header: &FrameHeader, stats: &TagStats, info: &TagInfo) -> Vec<
     let padding = info.padding.min(0xFFF) as u32;
     f.extend_from_slice(&((delay << 12) | padding).to_be_bytes()[1..]);
     // Misc: source sample rate (bits 6-7: <=32 kHz, 44.1, 48, >48) and stereo
-    // mode (bits 2-4: 0 mono, 3 joint).
+    // mode (bits 2-4: 0 mono, 1 stereo, 2 dual channel, 3 joint), read from the
+    // tag header, which `tag_header_for` gives the stream's channel mode.
     let src_rate: u8 = match header.sample_rate {
         44100 => 1,
         48000 => 2,
         _ => 0,
     };
-    let stereo: u8 = if header.channel_mode.channels() == 2 {
-        3
-    } else {
-        0
+    let stereo: u8 = match header.channel_mode {
+        ChannelMode::Mono => 0,
+        ChannelMode::DualMono => 2,
+        ChannelMode::Stereo => 1,
+        ChannelMode::JointStereo { .. } => 3,
     };
     f.push((src_rate << 6) | (stereo << 2));
     f.push(0); // MP3 gain

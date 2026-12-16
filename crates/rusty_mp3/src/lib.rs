@@ -55,7 +55,7 @@ pub mod prometheus_telemetry {
 }
 
 pub use decode::Mp3Decode;
-pub use encode::Mp3Encode;
+pub use encode::{Mp3Encode, StereoMode};
 pub use error::{Error, Result};
 use header::FrameHeader;
 
@@ -1169,8 +1169,9 @@ pub fn vbr_quality_index(q: f32) -> f32 {
 
 /// Stream-level MP3 encoder: accumulates per-channel PCM, emits one MP3 frame per
 /// 1152 samples per channel (576 for MPEG-2/2.5). MPEG-1/2/2.5, CBR or VBR,
-/// psychoacoustic noise shaping; mono, stereo, or per-frame mid/side joint
-/// stereo. Configured via [`Mp3EncoderConfig`].
+/// psychoacoustic noise shaping; mono, per-frame mid/side joint stereo (the
+/// default for two channels), stereo, or dual channel. Configured via
+/// [`Mp3EncoderConfig`] and [`with_stereo_mode`](Mp3Encoder::with_stereo_mode).
 ///
 /// Push PCM with [`push_pcm_f32`](Mp3Encoder::push_pcm_f32) /
 /// [`push_pcm_s16`](Mp3Encoder::push_pcm_s16) (the first push fixes the header
@@ -1308,6 +1309,30 @@ impl Mp3Encoder {
         }
     }
 
+    /// Choose how a two-channel stream is coded: [`StereoMode::Joint`] (the
+    /// default), [`StereoMode::Stereo`] or [`StereoMode::DualChannel`]. The
+    /// choice belongs to this encoder alone, so two encoders in one process
+    /// can differ. Call it before the first push; mono input is unaffected.
+    ///
+    /// ```
+    /// use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
+    ///
+    /// let enc = Mp3Encoder::new(Mp3EncoderConfig::default())
+    ///     .with_stereo_mode(StereoMode::DualChannel);
+    /// assert_eq!(enc.stereo_mode(), StereoMode::DualChannel);
+    /// ```
+    #[must_use]
+    pub fn with_stereo_mode(mut self, mode: StereoMode) -> Self {
+        self.state.set_stereo_mode(mode);
+        self
+    }
+
+    /// How a two-channel stream is coded.
+    #[must_use]
+    pub fn stereo_mode(&self) -> StereoMode {
+        self.state.stereo_mode()
+    }
+
     /// Push interleaved f32 PCM in `[-1, 1]`. The first push fixes the frame
     /// header (MPEG version from `sample_rate`, mono/stereo from `channels`);
     /// if a later push carries fewer channels than the header, the last input
@@ -1404,7 +1429,7 @@ impl Mp3Encoder {
             // before: the buffered reservoir path queues nothing until
             // `finish`, where the tag is then completed in place -- as a
             // placeholder of the final length.
-            let tag_header = encode::lametag::tag_header(&header);
+            let tag_header = encode::lametag::tag_header_for(&header, self.state.stereo_mode());
             let stats = encode::lametag::TagStats::new(tag_header.frame_size());
             let info = self.tag_info(&header, 0);
             self.tag_placeholder = Some(encode::lametag::tag_frame(&tag_header, &stats, &info));
