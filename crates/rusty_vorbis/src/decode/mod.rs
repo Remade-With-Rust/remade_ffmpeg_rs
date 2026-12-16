@@ -50,9 +50,11 @@
 //! is a tolerance plus SNR, not bit-exactness).
 
 mod bits;
+mod channels;
 mod floor;
 mod header;
 mod imdct;
+mod overlap;
 pub mod prof;
 mod residue;
 
@@ -63,6 +65,7 @@ use bits::BitReader;
 use floor::FloorDecode;
 use header::{ilog, Floor, Setup};
 use imdct::Dct4;
+use overlap::{unfold, Slope};
 
 /// Per-channel floor outcome for the current packet.
 #[derive(Clone, Copy, PartialEq)]
@@ -70,18 +73,6 @@ enum ChFloor {
     Unused,
     One,
     Zero(u64),
-}
-
-/// The Vorbis window slope `sin(π/2 · sin²(π/2 · (x+½)/n))`, x in 0..n,
-/// computed in f64 (FFmpeg ships the same curve as precomputed tables).
-fn window_slope(n: usize) -> Vec<f32> {
-    use std::f64::consts::FRAC_PI_2;
-    (0..n)
-        .map(|x| {
-            let v = (FRAC_PI_2 * (x as f64 + 0.5) / n as f64).sin();
-            (FRAC_PI_2 * v * v).sin() as f32
-        })
-        .collect()
 }
 
 /// A Vorbis I decoder. See the [module docs](self).
@@ -97,19 +88,25 @@ pub struct Decoder {
     submap_channels: Vec<Vec<Vec<u8>>>,
     dct: [Dct4; 2],
     /// Window slopes for half-lengths `bs[0]/2` and `bs[1]/2`.
-    slope: [Vec<f32>; 2],
+    slope: [Slope; 2],
 
     // --- persistent overlap state ---
     has_prev: bool,
     prev_len: usize,
-    /// `channels x bs[1]/2`, channel `c` at `c * bs[1]/2`.
-    prev: Vec<f32>,
+    /// DCT-IV outputs of this block and of the previous one, which is where its
+    /// windowed right half comes from: `channels x bs[1]/2` each, channel `c` at
+    /// `c * bs[1]/2`. Swapped after every packet.
+    dct_out: Vec<f32>,
+    dct_prev: Vec<f32>,
 
     // --- per-packet scratch (sized once) ---
-    /// Spectra, `channels x n/2` with stride `n/2` of the current block.
+    /// Spectra, `channels x bs[1]/2`. Channel `c` is +0.0 from line `coded[c]`
+    /// up, between packets too, so a packet clears only what the last one left.
     spectra: Vec<f32>,
-    /// Residue-2 interleaved vector / unfold scratch (`channels x bs[1]/2`).
+    /// Residue-2 interleaved vector (`channels x bs[1]/2`), zero between packets.
     interleave: Vec<f32>,
+    /// Per channel: the lines of its spectrum that can be nonzero.
+    coded: Vec<usize>,
     /// Decoded PCM, planar, channel `c` at `c * max_frames`.
     pcm: Vec<f32>,
     /// Max frames one packet yields: `(3*bs[1] - bs[0]) / 4` (a long block
@@ -118,13 +115,13 @@ pub struct Decoder {
     pcm_frames: usize,
     floor_y: Vec<u32>,
     floor0: Vec<Vec<f32>>,
+    /// Rendered floor-1 gains.
+    curve: Vec<f32>,
     ch_floor: Vec<ChFloor>,
     no_residue: Vec<bool>,
     skip: Vec<bool>,
-    classes: Vec<u8>,
-    dct_out: Vec<f32>,
+    residue: residue::Scratch,
     fft_scratch: Vec<[f32; 2]>,
-    blk: Vec<f32>,
 }
 
 impl Decoder {
@@ -155,24 +152,25 @@ impl Decoder {
             mode_bits: ilog(setup.modes.len() as u64 - 1),
             submap_channels,
             dct: [Dct4::new(bs[0] / 2), Dct4::new(bs[1] / 2)],
-            slope: [window_slope(bs[0] / 2), window_slope(bs[1] / 2)],
+            slope: [Slope::new(bs[0] / 2), Slope::new(bs[1] / 2)],
             has_prev: false,
             prev_len: 0,
-            prev: vec![0.0; channels * half],
+            dct_out: vec![0.0; channels * half],
+            dct_prev: vec![0.0; channels * half],
             spectra: vec![0.0; channels * half],
             interleave: vec![0.0; channels * half],
+            coded: vec![0; channels],
             pcm: vec![0.0; channels * max_frames],
             max_frames,
             pcm_frames: 0,
             floor_y: vec![0; channels * 65],
             floor0: vec![Vec::new(); channels],
+            curve: vec![0.0; half + crate::curve::PAD],
             ch_floor: vec![ChFloor::Unused; channels],
             no_residue: vec![false; channels],
             skip: Vec::with_capacity(channels),
-            classes: Vec::new(),
-            dct_out: vec![0.0; half],
+            residue: residue::Scratch::default(),
             fft_scratch: vec![[0.0; 2]; half / 2],
-            blk: vec![0.0; bs[1]],
             ident,
             comment,
             setup,
@@ -325,38 +323,9 @@ impl Decoder {
         }
         let frames = self.decode(packet)?;
         let t0 = prof::now();
-        self.interleave_into(frames, out);
+        channels::join(&self.pcm, self.max_frames, frames, out);
         prof::add(prof::INTERLEAVE, t0);
         Ok(frames)
-    }
-
-    fn interleave_into(&self, frames: usize, out: &mut [f32]) {
-        let ch = self.channels;
-        let half = self.max_frames;
-        if frames == 0 {
-            return;
-        }
-        let out = &mut out[..frames * ch];
-        match ch {
-            1 => out.copy_from_slice(&self.pcm[..frames]),
-            2 => {
-                let (l, r) = (&self.pcm[..frames], &self.pcm[half..half + frames]);
-                for ((o, &a), &b) in out.chunks_exact_mut(2).zip(l).zip(r) {
-                    o[0] = a;
-                    o[1] = b;
-                }
-            }
-            _ => {
-                // Frame-major: `ch` sequential read streams, one contiguous
-                // write pass.
-                let pcm = &self.pcm;
-                for (f, o) in out.chunks_exact_mut(ch).enumerate() {
-                    for (c, d) in o.iter_mut().enumerate() {
-                        *d = pcm[c * half + f];
-                    }
-                }
-            }
-        }
     }
 
     fn decode_core(&mut self, packet: &[u8]) -> Result<usize> {
@@ -420,9 +389,11 @@ impl Decoder {
 
         tp = prof::add(prof::FLOOR_DECODE, tp);
         // 2. Residues, decoded straight into the spectra.
-        let spectra = &mut self.spectra[..ch * n2];
-        spectra.fill(0.0);
-        tp = prof::add(prof::OTHER, tp);
+        // A line past the coded ones needs no work until the IMDCT: it stays
+        // +0.0 through coupling and the floor.
+        let half = self.bs[1] / 2;
+        let spectra = &mut self.spectra[..];
+        let coded = &mut self.coded[..];
         {
             let setup = &self.setup;
             let mapping = &setup.mappings[mapping_idx];
@@ -434,85 +405,89 @@ impl Decoder {
                 self.skip.clear();
                 self.skip
                     .extend(chans.iter().map(|&c| self.no_residue[c as usize]));
+                let silent = self.skip.iter().all(|&s| s);
+                if silent || res.kind != 2 {
+                    for &c in chans {
+                        let c = c as usize;
+                        spectra[c * half..][..coded[c]].fill(0.0);
+                        coded[c] = 0;
+                    }
+                }
                 let bad = if res.kind == 2 {
-                    if self.skip.iter().all(|&s| s) {
+                    if silent {
                         Ok(())
                     } else {
                         let nv = chans.len();
                         let iv = &mut self.interleave[..nv * n2];
-                        iv.fill(0.0);
                         let r = residue::decode_inner(
                             res,
                             &setup.books,
                             &mut br,
                             nv * n2,
+                            nv * n2,
                             &[false],
                             iv,
-                            &mut self.classes,
+                            &mut self.residue,
                         );
                         tp = prof::add(prof::RESIDUE, tp);
-                        if r.is_ok() {
-                            // De-interleave into the submap's channels.
-                            if nv == 1 {
-                                let c = chans[0] as usize;
-                                spectra[c * n2..(c + 1) * n2].copy_from_slice(iv);
-                            } else if nv == 2 {
-                                // `chans` is ascending, so c0 < c1: two disjoint
-                                // channel slices, zipped (vectorisable).
-                                let (c0, c1) = (chans[0] as usize, chans[1] as usize);
-                                let (lo, hi) = spectra.split_at_mut(c1 * n2);
-                                let s0 = &mut lo[c0 * n2..(c0 + 1) * n2];
-                                for ((a, b), pair) in
-                                    s0.iter_mut().zip(&mut hi[..n2]).zip(iv.chunks_exact(2))
-                                {
-                                    *a = pair[0];
-                                    *b = pair[1];
+                        if let Ok(end) = r {
+                            let lines = end.div_ceil(nv);
+                            channels::split(&mut iv[..lines * nv], chans, spectra, half);
+                            for &c in chans {
+                                let c = c as usize;
+                                if lines < coded[c] {
+                                    spectra[c * half..][lines..coded[c]].fill(0.0);
                                 }
-                            } else {
-                                // Frame-major: one contiguous read pass, `nv`
-                                // sequential write streams.
-                                for (k, frame) in iv.chunks_exact(nv).enumerate() {
-                                    for (&c, &v) in chans.iter().zip(frame) {
-                                        spectra[c as usize * n2 + k] = v;
-                                    }
-                                }
+                                coded[c] = lines;
                             }
                         }
                         tp = prof::add(prof::DEINTERLEAVE, tp);
-                        r
+                        r.map(|_| ())
                     }
                 } else if chans.len() == ch {
                     // All channels in this submap, in order: decode in place.
-                    residue::decode_inner(
-                        res,
-                        &setup.books,
-                        &mut br,
-                        n2,
-                        &self.skip,
-                        spectra,
-                        &mut self.classes,
-                    )
-                } else {
-                    let nv = chans.len();
-                    let iv = &mut self.interleave[..nv * n2];
-                    iv.fill(0.0);
                     let r = residue::decode_inner(
                         res,
                         &setup.books,
                         &mut br,
                         n2,
+                        half,
+                        &self.skip,
+                        spectra,
+                        &mut self.residue,
+                    );
+                    if let Ok(lines) = r {
+                        coded.fill(lines);
+                    }
+                    r.map(|_| ())
+                } else {
+                    let nv = chans.len();
+                    let iv = &mut self.interleave[..nv * n2];
+                    let r = residue::decode_inner(
+                        res,
+                        &setup.books,
+                        &mut br,
+                        n2,
+                        n2,
                         &self.skip,
                         iv,
-                        &mut self.classes,
+                        &mut self.residue,
                     );
-                    for (j, &c) in chans.iter().enumerate() {
-                        spectra[c as usize * n2..(c as usize + 1) * n2]
-                            .copy_from_slice(&iv[j * n2..(j + 1) * n2]);
+                    if let Ok(lines) = r {
+                        for (iv, &c) in iv.chunks_exact_mut(n2).zip(chans) {
+                            let c = c as usize;
+                            coded[c] = lines;
+                            spectra[c * half..][..lines].copy_from_slice(&iv[..lines]);
+                            iv[..lines].fill(0.0);
+                        }
                     }
-                    r
+                    r.map(|_| ())
                 };
                 tp = prof::add(prof::RESIDUE, tp);
                 if bad.is_err() {
+                    spectra.fill(0.0);
+                    coded.fill(0);
+                    self.interleave.fill(0.0);
                     return Err(Error::invalid("vorbis: undecodable residue"));
                 }
             }
@@ -521,50 +496,39 @@ impl Decoder {
         // 3. Inverse coupling, last step first.
         for &(m, a) in self.setup.mappings[mapping_idx].coupling.iter().rev() {
             let (m, a) = (m as usize, a as usize);
+            let lines = coded[m].max(coded[a]);
+            (coded[m], coded[a]) = (lines, lines);
             let (mv, av) = if m < a {
-                let (lo, hi) = spectra.split_at_mut(a * n2);
-                (&mut lo[m * n2..(m + 1) * n2], &mut hi[..n2])
+                let (lo, hi) = spectra.split_at_mut(a * half);
+                (&mut lo[m * half..][..lines], &mut hi[..lines])
             } else {
-                let (lo, hi) = spectra.split_at_mut(m * n2);
-                (&mut hi[..n2], &mut lo[a * n2..(a + 1) * n2])
+                let (lo, hi) = spectra.split_at_mut(m * half);
+                (&mut hi[..lines], &mut lo[a * half..][..lines])
             };
-            for (pm, pa) in mv.iter_mut().zip(av.iter_mut()) {
-                let (m, a) = (*pm, *pa);
-                let (nm, na) = if m > 0.0 {
-                    if a > 0.0 {
-                        (m, m - a)
-                    } else {
-                        (m + a, m)
-                    }
-                } else if a > 0.0 {
-                    (m, m + a)
-                } else {
-                    (m - a, m)
-                };
-                *pm = nm;
-                *pa = na;
-            }
+            channels::uncouple(mv, av);
         }
 
         tp = prof::add(prof::COUPLING, tp);
         // 4. Floor curves, IMDCT, overlap-add.
         let blockflag = self.setup.modes[mode].blockflag as usize;
-        let half = self.bs[1] / 2;
         let out_len = rws - lws;
         let plen = self.prev_len;
-        let new_prev_len = rwe - rws;
         let mapping = &self.setup.mappings[mapping_idx];
         for c in 0..ch {
-            let spec = &mut spectra[c * n2..(c + 1) * n2];
-            let t = &mut self.dct_out[..n2];
+            let spec = &mut spectra[c * half..][..n2];
+            let t = &mut self.dct_out[c * half..c * half + n2];
+            let lines = coded[c];
             match self.ch_floor[c] {
                 ChFloor::Unused => t.fill(0.0),
+                _ if lines == 0 => t.fill(0.0),
                 fl => {
+                    let lit = &mut spec[..lines];
                     let floor =
                         &self.setup.floors[mapping.submap_floor[mapping.mux[c] as usize] as usize];
                     match (floor, fl) {
                         (Floor::One(f1), _) => {
-                            floor::floor1_apply(f1, &self.floor_y[c * 65..c * 65 + 65], spec)
+                            let y = &self.floor_y[c * 65..c * 65 + 65];
+                            floor::floor1_apply(f1, y, &mut self.curve, lit)
                         }
                         (Floor::Zero(f0), ChFloor::Zero(amp)) => {
                             floor::floor0_apply(
@@ -572,7 +536,7 @@ impl Decoder {
                                 &self.floor0[c],
                                 amp,
                                 &f0.cos_omega[blockflag],
-                                spec,
+                                lit,
                             );
                         }
                         _ => {}
@@ -582,61 +546,21 @@ impl Decoder {
                     tp = prof::add(prof::IMDCT, tp);
                 }
             }
-            // Unfold y[lws..rwe] of the IMDCT into `blk`.
-            let blk = &mut self.blk[..rwe - lws];
-            unfold(t, n, lws, rwe, blk);
-            let prev = &mut self.prev[c * half..c * half + half];
             if self.has_prev {
-                let pcm = &mut self.pcm[c * self.max_frames..c * self.max_frames + out_len];
-                let sl = &self.slope[left_slope][..plen];
-                for ((((o, &x), &p), &w), &wr) in pcm[..plen]
-                    .iter_mut()
-                    .zip(&blk[..plen])
-                    .zip(&prev[..plen])
-                    .zip(sl)
-                    .zip(sl.iter().rev())
-                {
-                    *o = x * w + p * wr;
-                }
-                pcm[plen..].copy_from_slice(&blk[plen..out_len]);
+                let pcm = &mut self.pcm[c * self.max_frames..][..out_len];
+                let (overlap, rest) = pcm.split_at_mut(plen);
+                let old = &self.dct_prev[c * half..][..half];
+                self.slope[left_slope].overlap(t, old, lws, overlap);
+                unfold(t, n, lws + plen, rws, rest);
             }
-            prev[..new_prev_len].copy_from_slice(&blk[rws - lws..rwe - lws]);
             tp = prof::add(prof::OLA, tp);
         }
         let _ = tp;
         let frames = if self.has_prev { out_len } else { 0 };
         self.has_prev = true;
-        self.prev_len = new_prev_len;
+        self.prev_len = rwe - rws;
+        std::mem::swap(&mut self.dct_out, &mut self.dct_prev);
         Ok(frames)
-    }
-}
-
-/// Write `y[a..b]` of the unscaled IMDCT of block size `n` (see `imdct`) from
-/// the DCT-IV output `t` into `dst[..b-a]`.
-fn unfold(t: &[f32], n: usize, a: usize, b: usize, dst: &mut [f32]) {
-    let n4 = n / 4;
-    let n34 = 3 * n4;
-    // Region 1: [0, n/4): t[n/4 + i].
-    let (s, e) = (a.min(n4), b.min(n4));
-    if s < e {
-        dst[s - a..e - a].copy_from_slice(&t[n4 + s..n4 + e]);
-    }
-    // Region 2: [n/4, 3n/4): -t[3n/4 - 1 - i].
-    let (s, e) = (a.max(n4).min(n34), b.max(n4).min(n34));
-    if s < e {
-        for (d, &v) in dst[s - a..e - a]
-            .iter_mut()
-            .zip(t[n34 - e..n34 - s].iter().rev())
-        {
-            *d = -v;
-        }
-    }
-    // Region 3: [3n/4, n): -t[i - 3n/4].
-    let (s, e) = (a.max(n34), b.max(n34));
-    if s < e {
-        for (d, &v) in dst[s - a..e - a].iter_mut().zip(&t[s - n34..e - n34]) {
-            *d = -v;
-        }
     }
 }
 

@@ -4,29 +4,70 @@
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE)
 
-A pure-Rust Ogg Vorbis **encoder and decoder** — to our knowledge **the first
-pure-Rust, permissively-licensed Vorbis encoder** (every other encoder is an
-FFI binding to libvorbis), plus a decoder that matches FFmpeg and is faster
-than the existing pure-Rust decoders. Zero dependencies, no C, no FFI,
-Apache-2.0. Vorbis itself is patent-free and royalty-free everywhere.
+**Ogg Vorbis encoding and decoding in pure Rust.** No C, no FFI, no
+dependencies, and a permissive license.
 
-- **The pipeline**: window → N/4-FFT forward MDCT → Bark-scale masking-threshold
-  floor (a real psychoacoustic model, not an energy envelope) → forward channel
-  coupling + point stereo → rate-distortion residue VQ, emitting an embedded
-  libvorbis setup header. Quality is the familiar Vorbis `-q` knob (−1..=10).
-- **Validated output**: packets decode in ffmpeg and in
-  [lewton](https://crates.io/crates/lewton) (the decoder oracle the encoder was
-  built against, brick by brick); the residue-class shortlist speed lever is
-  PEAQ-validated perceptually neutral (ΔODG ≤ 0.03).
-- **Honest performance**: ~5.3× faster than libvorbis wall-clock on stereo music
-  via frame-parallel encode (a 24-core figure — libvorbis is single-threaded per
-  stream); single-threaded we are ~1.4× behind libvorbis.
-- **A fast, faithful decoder**: `decode::Decoder` covers all of Vorbis I
-  (floor 0/1, residue 0/1/2, VQ lookup types 1/2, submaps, coupling, block
-  switching, up to 255 channels) and matches FFmpeg 8.1 to a max |diff| of
-  3e-8 on a libvorbis corpus (q0–q10, 1–8 channels, 8–96 kHz). Single-threaded
-  it is **1.5–1.6x faster than symphonia 0.5.5** and **2.5–3.1x faster than
-  lewton 0.10.2** (see *Decode* below).
+- **Decodes at about 2,600× real time on one core**, about twice as fast as
+  symphonia and nearly five times as fast as lewton.
+- **The first permissively licensed Vorbis encoder in Rust.** At matched quality
+  on music it encodes about twice as fast as libvorbis.
+- **Safe on untrusted input.** Damaged packets return an error, never a panic,
+  and headers cannot claim unbounded memory.
+- **Free to ship.** Apache-2.0, and Vorbis itself is royalty-free.
+
+```sh
+cargo add rusty_vorbis
+```
+
+## Performance
+
+The corpus is four 60-second stereo clips at 44.1 kHz: guitar, piano, vocals and
+applause.
+
+### Decode
+
+One core, files made by libvorbis:
+
+| Speed against | `-q 3` | `-q 5` | `-q 8` |
+|---|---:|---:|---:|
+| symphonia 0.5.5 | 2.0–2.5× | 1.8–2.4× | 1.8–2.4× |
+| lewton 0.10.2 | 4.7–5.1× | 4.7–5.0× | 4.5–4.9× |
+| FFmpeg 8.0.1 | 3.1–6.2× | 2.8–5.2× | 2.9–4.9× |
+| **Times real time** | **2,400–3,800×** | **2,000–3,400×** | **1,400–3,200×** |
+
+### Encode
+
+One core against libvorbis at `-q 3`, with our `-q` set so that the PEAQ score is
+about equal or better:
+
+| Clip | Speed against libvorbis | Times real time | Bitrate, ours / libvorbis |
+|---|---:|---:|---:|
+| Guitar | **2.1×** | 127× | 202 / 117 kbps |
+| Piano | **2.2×** | 168× | 159 / 96 kbps |
+| Vocals | **2.2×** | 143× | 113 / 88 kbps |
+
+With more cores the encoder works on many blocks at once; libvorbis uses one core
+per stream.
+
+**When to choose libvorbis instead:** it still gives better quality per bit. We
+need 1.3–1.7× its bitrate for the same score on music. Dense noise is harder:
+on applause our highest setting does not reach libvorbis at `-q 3`. Our `-q` values
+also produce much smaller files than libvorbis's, so choose them by ear or by
+bitrate. For music at PEAQ scores near transparent, use `-q 8` to `-q 10`.
+
+<details>
+<summary>How this was measured</summary>
+
+All runs were pinned to the same core, with the programs interleaved. Decoding was
+timed in-process on packets read beforehand, over 24 rounds; ours was faster than
+symphonia and lewton in all 24 of every cell, and two runs of our own decoder
+agreed within 4%. FFmpeg was timed as a process, less its time to copy the stream
+without decoding, over 9 rounds. Encoding was timed over 15 rounds, with
+libvorbis run through FFmpeg and FFmpeg's own input and output subtracted.
+Quality is PEAQ, averaged over both channels of a 10-second excerpt. System: WSL 2,
+December 2026.
+
+</details>
 
 ## Encode
 
@@ -65,19 +106,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-The pull calls follow FFmpeg's EAGAIN/EOF drain protocol: `Err(Error::Again)`
-means "feed more input", `Err(Error::Eof)` means the flushed stream is fully
-drained. Lower-level building blocks (the `setup` header parser and encode-side
-codebooks, per-block `frame::encode_long_packet` / `frame::encode_stream_bs`,
-the `mdct` filterbank, the `psy` masking model, the LSB-first `BitWriter`) are
-public too.
+Feed samples with `push_pcm_f32` or `push_pcm_s16`, then pull packets.
+`Err(Error::Again)` asks for more input, and `Err(Error::Eof)` means everything has
+been delivered.
 
 ## Decode
-
-The decoder is packet level and Ogg-agnostic: build it from the three header
-packets (identification, comment, setup), then feed audio packets in stream
-order. Output is `f32`, interleaved into your buffer (or planar via
-`decode` + `channel`), with no per-packet allocation.
 
 ```rust
 use rusty_vorbis::decode::Decoder;
@@ -94,58 +127,35 @@ fn decode(headers: [&[u8]; 3], packets: &[Vec<u8>]) -> rusty_vorbis::Result<Vec<
 }
 ```
 
-- **Semantics** match lewton (and FFmpeg's totals): the first audio packet
-  yields 0 frames, every later one the samples its window completes — which
-  is `prev_blocksize/4 + blocksize/4` except that a long block followed by a
-  short one returns its `(long - short)/4` tail one packet early. For end
-  trimming against a granule, count with `packet_blocksize` (the granule
-  convention), not with the per-packet output.
-  Channels come out in **Vorbis order** (e.g. 5.1 is FL C FR RL RR LFE), not
-  WAV/FFmpeg order — reorder in your adapter if needed.
-- **Robust**: malformed packets return `Err` and leave the decoder state
-  untouched; hostile setup headers cannot request unbounded memory (codebook,
-  VQ and Huffman-table allocations are capped). Fuzzed in the debug profile.
-- **Correctness gate** (`tests/corpus.rs`, `tests/synthetic.rs`): identical
-  frame counts and max |diff| <= 3e-8 (SNR >= 135 dB) vs FFmpeg on libvorbis
-  streams; vs lewton on 300 generated setups exercising every floor / residue
-  / lookup / mapping feature. Three lewton defects surfaced along the way
-  (wrong fast IMDCT at block size 64/128, swapped coupling roles when the
-  magnitude channel number is above the angle's, only 7 of 8 residue cascade
-  books read); this decoder follows the spec in each.
-- **Speed** (60 s files, in-process, packets demuxed once outside the timed
-  loop, one core pinned + High priority, arms interleaved ABBA, 24 rounds,
-  median of paired ratios, 24/24 paired wins in every row; null arm within
-  2%):
+The decoder works on packets, so it fits any container. It allocates nothing per
+packet.
 
-  | file | vs symphonia 0.5.5 | vs lewton 0.10.2 |
-  |---|---:|---:|
-  | stereo 44.1 kHz q3 | 1.63x faster | 3.04x faster |
-  | stereo 44.1 kHz q5 | 1.61x faster | 3.05x faster |
-  | stereo 44.1 kHz q8 | 1.55x faster | 3.11x faster |
-  | 5.1 48 kHz q5 | 1.52x faster | 2.48x faster |
+- **Coverage:** all of Vorbis I, up to 255 channels: both floor types, all three
+  residue formats, channel coupling and block switching.
+- **Accuracy:** within 3e-8 of FFmpeg on a libvorbis corpus from `-q 0` to `-q 10`,
+  1 to 8 channels and 8 to 96 kHz.
+- **Channel order:** Vorbis order, so 5.1 is FL C FR RL RR LFE.
+- **First packet:** it yields no samples; it only primes the overlap.
+- **End of stream:** trim to the final granule position, counting packets with
+  `packet_blocksize`.
 
-  How: a 64-bit buffered bit reader kept in registers through each residue
-  partition, multi-level lookup-table Huffman decode, residue decoded straight
-  into the spectra, floor-1 curves rendered as constant-gain runs, and a
-  power-of-two DCT-IV IMDCT with AVX/NEON FFT twins. `--features profile`
-  prints the per-stage breakdown (`examples/vorbisdec.rs`).
+## Reliability
+
+- **Checked against two other decoders.** Every change is compared with lewton and
+  FFmpeg, on real files and on 300 generated streams that use features libvorbis
+  never emits.
+- **Optimised without changing output.** Each speed-up has to reproduce the bits of
+  the code it replaces, on valid, truncated and corrupted packets.
+- **Portable.** AVX and AVX2 are picked at run time on x86-64, and aarch64 has a NEON
+  transform. Every other target runs the portable code; `default-features = false`
+  selects it everywhere. The minimum Rust version is 1.85.
 
 ## Part of Remade With Rust
 
-This crate is the standalone Vorbis engine of
-**[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)** — a
-ground-up, permissively-licensed Rust rebuild of FFmpeg: a drop-in
-`ffmpeg`/`ffprobe` CLI on pure-Rust codecs, with no copyleft. Also check out our
-sister project **[FFAI](https://github.com/Remade-With-Rust/FFAI)** — media for
-an AI-first world — and the rest of
-**[github.com/remade-with-rust](https://github.com/remade-with-rust)**, including
-the sibling codec crates
-[`rusty_h264`](https://crates.io/crates/rusty_h264),
-[`rusty_vp9`](https://crates.io/crates/rusty_vp9),
-[`rusty_mp3`](https://crates.io/crates/rusty_mp3),
-[`rusty_aac`](https://crates.io/crates/rusty_aac),
-[`rusty-opus`](https://crates.io/crates/rusty-opus), and the
-[rusty-av1-toolkit](https://github.com/Remade-With-Rust/rusty-av1-toolkit) forks.
+`rusty_vorbis` is the Vorbis engine of
+**[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)**, a
+pure-Rust rebuild of FFmpeg with the same command line. More codecs and tools are at
+**[github.com/remade-with-rust](https://github.com/remade-with-rust)**.
 
 ## About Mata Network
 

@@ -111,7 +111,9 @@ pub fn decode_lewton(file: &[u8]) -> Result<Pcm, String> {
 /// emits its own channel order; channels are returned as FFmpeg orders them.
 pub fn decode_ffmpeg(path: &std::path::Path, channels: usize, rate: u32) -> Option<Pcm> {
     let out = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        // Its plain C decoder: the SIMD one of 8.0.1 (Ubuntu) garbles the second
+        // channel of streams its own C code, lewton and this crate agree on.
+        .args(["-v", "error", "-cpuflags", "0", "-i"])
         .arg(path)
         .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
         .output()

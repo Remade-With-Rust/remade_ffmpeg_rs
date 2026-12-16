@@ -20,6 +20,8 @@
 //! out of range).
 
 use super::bits::BitReader;
+use super::floor::Posts;
+use super::residue::{split_classes, Class, Step};
 use crate::{Error, Result};
 
 /// Header-parse allocation caps. Real libvorbis streams use a few thousand
@@ -36,6 +38,9 @@ const MAX_TOTAL_TABLE: usize = 1 << 21;
 const FAST_BITS: u32 = 10;
 /// Width of each second-and-later level for longer codes.
 const SUB_BITS: u32 = 8;
+
+/// Largest class table kept per residue (real ones are a few hundred bytes).
+const MAX_CLASS_ROWS: usize = 1 << 14;
 
 struct Budget {
     entries: usize,
@@ -208,6 +213,8 @@ pub(crate) struct Codebook {
     pub entries: u32,
     /// Width of the first table level.
     fast_bits: u32,
+    /// Longest codeword in bits.
+    pub max_len: u32,
     /// Leaf: `entry << 6 | code_len` (len 1..=32). Link: `base << 11 |
     /// sub_bits << 6` (low six bits zero). Empty when no entry is used.
     table: Vec<u32>,
@@ -228,9 +235,22 @@ impl Codebook {
     /// [`BitReader::eop`] is set; callers check it.
     #[inline(always)]
     pub fn decode(&self, br: &mut BitReader) -> u32 {
+        self.decode_with(self.first_level(), br)
+    }
+
+    /// The first table level, for [`Self::decode_with`].
+    #[inline(always)]
+    pub fn first_level(&self) -> &[u32] {
+        &self.table[..1 << self.fast_bits]
+    }
+
+    /// [`Self::decode`] with [`Self::first_level`] at hand: its length is the
+    /// mask, so a loop over codewords looks them up without a bounds check.
+    #[inline(always)]
+    pub fn decode_with(&self, first: &[u32], br: &mut BitReader) -> u32 {
         br.ensure32();
         let w = br.window();
-        let mut e = self.table[(w & ((1u64 << self.fast_bits) - 1)) as usize];
+        let mut e = first[w as usize & (first.len() - 1)];
         if e & 63 == 0 {
             e = self.decode_long(w, e);
         }
@@ -536,6 +556,7 @@ fn read_codebook(br: &mut BitReader, budget: &mut Budget) -> Result<Codebook> {
         dim: dim as usize,
         entries,
         fast_bits,
+        max_len: lengths.iter().copied().max().unwrap_or(0).into(),
         table,
         has_vq: lookup_type != 0,
         vq,
@@ -558,22 +579,26 @@ pub(crate) struct Floor0 {
 }
 
 pub(crate) struct Floor1 {
-    pub partition_class: Vec<u8>,
-    pub class_dims: [u8; 16],
-    pub class_subclasses: [u8; 16],
-    pub class_masterbook: [u8; 16],
-    pub subclass_books: [[i16; 8]; 16],
+    /// The partitions in stream order, each with its class resolved.
+    pub partitions: Vec<FloorPartition>,
     pub multiplier: u32,
     /// `[256, 128, 86, 64][multiplier - 1]`.
     pub range: i32,
     /// Bits of the two endpoint values: `ilog(range - 1)`.
     pub ybits: u32,
-    pub x_list: Vec<u32>,
-    /// Per post `i >= 2`: the low / high neighbour indices (§7.2.4).
-    pub low: Vec<u8>,
-    pub high: Vec<u8>,
-    /// Post indices in ascending `x` order.
-    pub sorted: Vec<u8>,
+    pub posts: Posts,
+}
+
+/// How the posts of one floor-1 partition are coded.
+#[derive(Clone, Copy)]
+pub(crate) struct FloorPartition {
+    pub dim: u8,
+    /// Bits of the class word each post takes to pick its book.
+    pub subclass_bits: u32,
+    /// Reads the class word when `subclass_bits > 0`.
+    pub masterbook: u8,
+    /// Per subclass: the post's book, or negative for a value of 0.
+    pub books: [i16; 8],
 }
 
 pub(crate) enum Floor {
@@ -688,49 +713,23 @@ fn read_floor(br: &mut BitReader, books: &[Codebook], bs: (u8, u8)) -> Result<Fl
             if br.eop() {
                 return Err(eop_err("setup"));
             }
-            let mut sorted: Vec<u8> = (0..x_list.len() as u8).collect();
-            sorted.sort_by_key(|&i| x_list[i as usize]);
-            if sorted
-                .windows(2)
-                .any(|w| x_list[w[0] as usize] == x_list[w[1] as usize])
-            {
-                return Err(Error::invalid("vorbis setup: duplicate floor1 x value"));
-            }
-            // Neighbours: the closest earlier post below / above (first wins on
-            // ties, which cannot occur — x values are unique).
-            let mut low = vec![0u8; x_list.len()];
-            let mut high = vec![0u8; x_list.len()];
-            for i in 2..x_list.len() {
-                let x = x_list[i];
-                let (mut lo, mut hi) = (0usize, 1usize);
-                let (mut lx, mut hx) = (0u32, u32::MAX);
-                for (k, &xk) in x_list[..i].iter().enumerate() {
-                    if xk < x && xk >= lx {
-                        lo = k;
-                        lx = xk;
-                    }
-                    if xk > x && xk < hx {
-                        hi = k;
-                        hx = xk;
-                    }
-                }
-                low[i] = lo as u8;
-                high[i] = hi as u8;
-            }
+            let posts = Posts::new(&x_list)
+                .ok_or_else(|| Error::invalid("vorbis setup: duplicate floor1 x value"))?;
             let range = [256, 128, 86, 64][(multiplier - 1) as usize];
             Ok(Floor::One(Box::new(Floor1 {
-                partition_class,
-                class_dims,
-                class_subclasses,
-                class_masterbook,
-                subclass_books,
+                partitions: partition_class
+                    .iter()
+                    .map(|&c| FloorPartition {
+                        dim: class_dims[c as usize],
+                        subclass_bits: class_subclasses[c as usize].into(),
+                        masterbook: class_masterbook[c as usize],
+                        books: subclass_books[c as usize],
+                    })
+                    .collect(),
                 multiplier,
                 range,
                 ybits: ilog((range - 1) as u64),
-                x_list,
-                low,
-                high,
-                sorted,
+                posts,
             })))
         }
         _ => Err(Error::invalid("vorbis setup: bad floor type")),
@@ -748,8 +747,15 @@ pub(crate) struct Residue {
     pub partition_size: u32,
     pub classifications: u32,
     pub classbook: u8,
-    /// Per classification, per pass: the VQ book, or -1.
-    pub books: Vec<[i16; 8]>,
+    /// The classifications; a class number is below 64, so it needs no bounds
+    /// check here. Those past `classifications` have no books.
+    pub classes: Box<[Class; 64]>,
+    /// How far past its partition a book's last vector can reach (0 when every
+    /// book's dimension divides the partition size, as in real streams).
+    pub spill: usize,
+    /// Per class word, the classes it carries (`classbook.dim` of them); empty
+    /// when that would exceed [`MAX_CLASS_ROWS`].
+    pub class_rows: Vec<u8>,
 }
 
 fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
@@ -793,6 +799,28 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
             "vorbis setup: residue classbook out of range",
         ));
     }
+    let mut classes = Box::new([Class::SILENT; 64]);
+    for ((class, row), &cascade) in classes.iter_mut().zip(&rbooks).zip(&cascade) {
+        class.cascade = cascade;
+        class.steps = row.map(|b| Step::new(kind, b, partition_size as usize, books));
+    }
+    let spill = rbooks
+        .iter()
+        .flatten()
+        .filter(|&&b| b >= 0)
+        .map(|&b| books[b as usize].dim)
+        .filter(|&dim| partition_size as usize % dim != 0)
+        .max()
+        .unwrap_or(0);
+    let words = &books[classbook as usize];
+    let mut class_rows = Vec::new();
+    let size = (words.entries as usize).saturating_mul(words.dim);
+    if size <= MAX_CLASS_ROWS && words.dim > 0 {
+        class_rows.resize(size, 0);
+        for (word, row) in class_rows.chunks_exact_mut(words.dim).enumerate() {
+            split_classes(word as u32, classifications, row);
+        }
+    }
     Ok(Residue {
         kind: kind as u8,
         begin,
@@ -800,7 +828,9 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         partition_size,
         classifications,
         classbook,
-        books: rbooks,
+        classes,
+        class_rows,
+        spill,
     })
 }
 
@@ -1006,6 +1036,7 @@ mod tests {
             dim: 1,
             entries: lengths.len() as u32,
             fast_bits,
+            max_len: 32,
             table,
             vq: Vec::new(),
             has_vq: false,
@@ -1082,6 +1113,7 @@ mod tests {
                 dim: 1,
                 entries: leaves.len() as u32,
                 fast_bits,
+                max_len: 32,
                 table,
                 vq: Vec::new(),
                 has_vq: false,

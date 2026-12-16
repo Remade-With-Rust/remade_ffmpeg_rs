@@ -6216,7 +6216,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_vorbis"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "lewton",
  "rusty_alloc-api",

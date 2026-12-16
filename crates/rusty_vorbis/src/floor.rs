@@ -6,6 +6,9 @@
 //! the class / subclass / masterbook structure. The exact reconstructed curve is returned so
 //! the caller divides it out of the spectrum to form a well-conditioned residue.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::curve::{self, MAX_POINTS};
 use crate::{Error, Result};
 
 use super::setup::{Codebook, Floor1};
@@ -105,29 +108,6 @@ fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
     }
 }
 
-/// Rasterize a floor line segment into `v` (lewton's `render_line`).
-fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, v: &mut Vec<u32>) {
-    let dy = y1 as i32 - y0 as i32;
-    let adx = x1 as i32 - x0 as i32;
-    let mut ady = dy.abs();
-    let base = dy / adx;
-    let mut y = y0 as i32;
-    let mut err = 0i32;
-    let sy = base + if dy < 0 { -1 } else { 1 };
-    ady -= base.abs() * adx;
-    v.push(y as u32);
-    for _ in (x0 + 1)..x1 {
-        err += ady;
-        if err >= adx {
-            err -= adx;
-            y += sy;
-        } else {
-            y += base;
-        }
-        v.push(y as u32);
-    }
-}
-
 /// Decode a coded floor residual `val` back to a final post value, given the neighbour
 /// prediction (the per-post branch of `floor_one_curve_compute_amplitude`).
 fn decode_val(val: i32, predicted: i32, range: i32) -> i32 {
@@ -198,17 +178,26 @@ fn fit_val_to_books(fl: &Floor1, codebooks: &[Codebook], c: usize, val: u32) -> 
 
 /// Nearest floor post value whose curve amplitude best matches `mag`.
 fn db_index_for(mag: f32, multiplier: u8, range: i32) -> u32 {
-    let max_y = (range as u32).min(256 / multiplier as u32);
-    let mut best = 0u32;
-    let mut best_d = f32::INFINITY;
-    for y in 0..max_y {
-        let d = (FLOOR1_INV_DB[(y * multiplier as u32) as usize] - mag).abs();
-        if d < best_d {
-            best_d = d;
-            best = y;
+    let step = usize::from(multiplier);
+    let max_y = (range as usize).min(256 / step);
+    let distance = |y: usize| (FLOOR1_INV_DB[y * step] - mag).abs();
+    // The table ascends, so the nearest value is one of the two around `mag`.
+    let (mut lo, mut hi) = (0, max_y);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if FLOOR1_INV_DB[mid * step] < mag {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-    best
+    let mut best = lo.min(max_y - 1);
+    // The lowest of equals: below `mag` that is a plain tie, and for a magnitude so far above the
+    // table that its distances all round to the same number it is a long way down.
+    while best > 0 && distance(best - 1) <= distance(best) {
+        best -= 1;
+    }
+    best as u32
 }
 
 /// Which class each post index (`>= 2`) belongs to, from the partition layout.
@@ -225,6 +214,58 @@ fn post_classes(fl: &Floor1) -> Vec<usize> {
     classes
 }
 
+/// What follows from a floor's post positions and partitions alone.
+struct Layout {
+    key: (Vec<u32>, Vec<u8>, Vec<u8>),
+    /// [`post_classes`].
+    classes: Vec<usize>,
+    /// Each post's [`low_neighbor`] and [`high_neighbor`].
+    neighbors: Vec<((usize, u32), (usize, u32))>,
+    /// The posts by ascending position.
+    order: Vec<usize>,
+}
+
+impl Layout {
+    fn new(fl: &Floor1) -> Layout {
+        let x = &fl.x_list[..];
+        let mut order: Vec<usize> = (0..x.len()).collect();
+        order.sort_by_key(|&i| x[i]);
+        Layout {
+            key: (
+                x.to_vec(),
+                fl.partition_class.clone(),
+                fl.class_dimensions.clone(),
+            ),
+            classes: post_classes(fl),
+            neighbors: (0..x.len())
+                .map(|i| (low_neighbor(x, i), high_neighbor(x, i)))
+                .collect(),
+            order,
+        }
+    }
+
+    /// The layout of `fl`, kept from the last time it was asked for. A setup has a few floors.
+    fn get(fl: &Floor1) -> Arc<Layout> {
+        const KEEP: usize = 8;
+        static RECENT: Mutex<Vec<Arc<Layout>>> = Mutex::new(Vec::new());
+        // The list is only ever pushed to and popped from, so a panic elsewhere leaves it usable.
+        let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |l: &&Arc<Layout>| {
+            let (x, partitions, dims) = &l.key;
+            *x == fl.x_list && *partitions == fl.partition_class && *dims == fl.class_dimensions
+        };
+        if let Some(layout) = recent.iter().find(same) {
+            return Arc::clone(layout);
+        }
+        let layout = Arc::new(Layout::new(fl));
+        if recent.len() == KEEP {
+            recent.remove(0);
+        }
+        recent.push(Arc::clone(&layout));
+        layout
+    }
+}
+
 /// Fit + encode a floor-1 for one channel, emit its bits, and return the reconstructed
 /// curve (length `m`). `spectrum` is the channel's `m` MDCT coefficients.
 pub fn fit_and_encode_floor(
@@ -237,7 +278,7 @@ pub fn fit_and_encode_floor(
     let range = RANGES[(fl.multiplier - 1) as usize];
     let b = 32 - (range as u32 - 1).leading_zeros();
     let nposts = fl.x_list.len();
-    let classes = post_classes(fl);
+    let layout = Layout::get(fl);
 
     // Fit each post to the (masking-threshold) target magnitude at its bin.
     let target: Vec<i32> = (0..nposts)
@@ -261,8 +302,7 @@ pub fn fit_and_encode_floor(
     floor1_y[1] = target[1] as u32;
 
     for i in 2..nposts {
-        let (li, lx) = low_neighbor(&fl.x_list, i);
-        let (hi_i, hx) = high_neighbor(&fl.x_list, i);
+        let ((li, lx), (hi_i, hx)) = layout.neighbors[i];
         let predicted = render_point(
             lx,
             final_y[li] as u32,
@@ -271,7 +311,7 @@ pub fn fit_and_encode_floor(
             fl.x_list[i],
         ) as i32;
         let raw = encode_val(target[i], predicted, range);
-        let (val, sc) = fit_val_to_books(fl, codebooks, classes[i], raw);
+        let (val, sc) = fit_val_to_books(fl, codebooks, layout.classes[i], raw);
         floor1_y[i] = val;
         subclass[i] = sc;
         if val > 0 {
@@ -309,7 +349,7 @@ pub fn fit_and_encode_floor(
         idx += cdim;
     }
 
-    Ok(synthesize_curve(&final_y, &step2, fl, m))
+    Ok(synthesize_curve(&final_y, &step2, fl, &layout.order, m))
 }
 
 fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
@@ -323,37 +363,27 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
     Ok(())
 }
 
-/// Render the floor curve from the final post values + step2 flags (lewton's
+/// Render the floor curve from the final post values + step2 flags, `order` being the posts by
+/// position (lewton's
 /// `floor_one_curve_synthesis`), mapped through the inverse-dB table.
-fn synthesize_curve(final_y: &[i32], step2: &[bool], fl: &Floor1, n: usize) -> Vec<f32> {
-    // Posts sorted by x.
-    let mut order: Vec<usize> = (0..fl.x_list.len()).collect();
-    order.sort_by_key(|&i| fl.x_list[i]);
-
-    let mult = fl.multiplier as i32;
-    let mut idx = vec![0u32; 0];
-    let mut lx = 0u32;
-    let mut ly = (final_y[order[0]] * mult) as u32;
-    let mut hx = 0u32;
-    let mut hy = 0u32;
-    for &oi in order.iter().skip(1) {
-        if step2[oi] {
-            hy = (final_y[oi] * mult) as u32;
-            hx = fl.x_list[oi];
-            render_line(lx, ly, hx, hy, &mut idx);
-            lx = hx;
-            ly = hy;
-        }
+fn synthesize_curve(
+    final_y: &[i32],
+    step2: &[bool],
+    fl: &Floor1,
+    order: &[usize],
+    n: usize,
+) -> Vec<f32> {
+    let mult = i32::from(fl.multiplier);
+    let mut points = [(0u32, 0i32); MAX_POINTS];
+    let mut used = 0;
+    for &i in order.iter().filter(|&&i| step2[i]) {
+        points[used] = (fl.x_list[i], final_y[i] * mult);
+        used += 1;
     }
-    if (hx as usize) < n {
-        render_line(hx, hy, n as u32, hy, &mut idx);
-    } else if hx as usize > n {
-        idx.truncate(n);
-    }
-    idx.truncate(n);
-    idx.into_iter()
-        .map(|i| FLOOR1_INV_DB[(i as usize).min(255)])
-        .collect()
+    let mut curve = vec![0.0f32; n + curve::PAD];
+    curve::render(&points[..used], n, &mut curve);
+    curve.truncate(n);
+    curve
 }
 
 #[cfg(test)]
@@ -373,6 +403,40 @@ mod tests {
                         "range={range} predicted={predicted} target={target}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn db_index_matches_a_scan_of_the_table() {
+        for (multiplier, range) in (1..=4u8).zip(RANGES) {
+            let scan = |mag: f32| {
+                let (mut best, mut best_d) = (0u32, f32::INFINITY);
+                for y in 0..(range as u32).min(256 / u32::from(multiplier)) {
+                    let d = (FLOOR1_INV_DB[(y * u32::from(multiplier)) as usize] - mag).abs();
+                    if d < best_d {
+                        (best_d, best) = (d, y);
+                    }
+                }
+                best
+            };
+            let mut mags = vec![
+                0.0,
+                1e-30,
+                0.999,
+                1.5,
+                3e7,
+                1e9,
+                f32::MAX,
+                f32::INFINITY,
+                f32::NAN,
+            ];
+            for w in FLOOR1_INV_DB.windows(2) {
+                let mid = (w[0] + w[1]) / 2.0;
+                mags.extend([w[0], mid, f32::from_bits(mid.to_bits() + 1)]);
+            }
+            for mag in mags {
+                assert_eq!(db_index_for(mag, multiplier, range), scan(mag), "{mag}");
             }
         }
     }

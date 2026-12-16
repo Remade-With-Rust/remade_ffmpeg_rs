@@ -11,9 +11,9 @@
 //! **End of packet.** Vorbis defines reading past the end of a packet as the
 //! end-of-packet condition, which is *normal* inside residue decode (the encoder
 //! may truncate) and means "floor unused" inside floor decode. The reader pads
-//! the stream with zero bits so lookups never branch on the boundary, and keeps a
-//! signed count of the real bits left: a read that consumed padding drives it
-//! negative, and the caller checks [`BitReader::eop`] after the read. Values
+//! the stream with zero bytes so lookups never branch on the boundary, and counts
+//! them in its position: once more bits are consumed than the packet has,
+//! [`BitReader::eop`] is true, and the caller checks it after the read. Values
 //! decoded from padding are discarded by every caller.
 
 /// The LSb-first packet bit reader. See the module docs. `Copy`, and no
@@ -22,7 +22,7 @@
 #[derive(Clone, Copy)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
-    /// Next byte of `data` to load into `buf`.
+    /// Next byte of `data` to load into `buf`; runs on past the end.
     pos: usize,
     /// Bit window; bit 0 is the next stream bit. Bits at and above `cnt` are
     /// either zero or the correct following stream bits (a refill ORs the same
@@ -30,9 +30,6 @@ pub(crate) struct BitReader<'a> {
     buf: u64,
     /// Valid bits in `buf` (real data or zero padding past the end).
     cnt: u32,
-    /// Real (non-padding) bits not yet consumed; negative once a read ran past
-    /// the end of the packet.
-    left: isize,
 }
 
 impl<'a> BitReader<'a> {
@@ -42,8 +39,6 @@ impl<'a> BitReader<'a> {
             pos: 0,
             buf: 0,
             cnt: 0,
-            // A slice never exceeds isize::MAX bytes; saturate the *8 regardless.
-            left: (data.len() as isize).saturating_mul(8),
         };
         r.refill();
         r
@@ -93,7 +88,6 @@ impl<'a> BitReader<'a> {
         debug_assert!(n <= self.cnt);
         self.buf >>= n;
         self.cnt -= n;
-        self.left -= n as isize;
     }
 
     /// Read `n` (0..=32) bits as an unsigned value. Past the end of the packet
@@ -127,17 +121,19 @@ impl<'a> BitReader<'a> {
     /// True once any read has consumed bits past the end of the packet.
     #[inline(always)]
     pub(crate) fn eop(&self) -> bool {
-        self.left < 0
+        self.bits_consumed() > self.data.len() * 8
     }
 
     /// Real bits not yet consumed (0 once past the end).
+    #[inline(always)]
     pub(crate) fn bits_left(&self) -> usize {
-        self.left.max(0) as usize
+        (self.data.len() * 8).saturating_sub(self.bits_consumed())
     }
 
     /// Bits consumed so far (may exceed the packet length after an overrun).
+    #[inline(always)]
     pub(crate) fn bits_consumed(&self) -> usize {
-        ((self.data.len() as isize).saturating_mul(8) - self.left) as usize
+        self.pos * 8 - self.cnt as usize
     }
 }
 
@@ -149,9 +145,7 @@ fn refill_tail(data: &[u8], mut pos: usize, mut buf: u64, mut cnt: u32) -> (usiz
     while cnt <= 56 {
         let b = data.get(pos).copied().unwrap_or(0);
         buf |= u64::from(b) << cnt;
-        if pos < data.len() {
-            pos += 1;
-        }
+        pos += 1;
         cnt += 8;
     }
     (pos, buf, cnt)

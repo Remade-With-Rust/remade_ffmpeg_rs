@@ -5,9 +5,11 @@
 //! residue-2 partition/classify/cascade-VQ (brick 4) → the packet bitstream. Brick 5 adds the
 //! perceptual (masking-driven) bit allocation on top of the `LAMBDA` / floor-scale knobs.
 
+use crate::kernels;
+use crate::simd::with_avx;
 use crate::{Error, Result};
 
-use super::mdct::{apply_window, mdct_forward, vorbis_window_bs, window_bounds};
+use super::mdct::{mdct_forward, window_bounds, window_for};
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
 
@@ -48,6 +50,7 @@ fn predict_class(energy: f32, nclasses: usize) -> usize {
 /// Forward channel coupling: given the two per-channel residues `(m_out, a_out)` that
 /// the decoder must reconstruct, return the encoded `(m, a)`. Exact inverse of lewton's
 /// `inverse_couple` (verified in tests).
+#[inline(always)]
 fn forward_couple(m_out: f32, a_out: f32) -> (f32, f32) {
     if m_out > 0.0 {
         if a_out < m_out {
@@ -59,6 +62,18 @@ fn forward_couple(m_out: f32, a_out: f32) -> (f32, f32) {
         (m_out, a_out - m_out)
     } else {
         (a_out, a_out - m_out)
+    }
+}
+
+with_avx!(
+    /// [`forward_couple`] over two channels, in place.
+    fn couple = couple_body(m_row: &mut [f32], a_row: &mut [f32])
+);
+
+#[inline(always)]
+fn couple_body(m_row: &mut [f32], a_row: &mut [f32]) {
+    for (m, a) in m_row.iter_mut().zip(a_row) {
+        (*m, *a) = forward_couple(*m, *a);
     }
 }
 
@@ -74,58 +89,63 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
     Ok(())
 }
 
-/// VQ-encode one partition segment with a book across one cascade pass: for each `dim`-wide
-/// chunk, pick the (rate-distortion) best entry, optionally write its codeword, and subtract
-/// the reconstructed vector (so later passes refine the residual — the decode ADDs). Returns
-/// the number of codeword bits (written or simulated).
-fn vq_pass(
-    seg: &mut [f32],
-    book: &Codebook,
-    lambda: f32,
-    mut bw: Option<&mut BitWriter>,
-) -> Result<u32> {
-    let dim = book.dimensions as usize;
-    let vq = book
-        .vq
-        .as_ref()
-        .expect("residue book must have a VQ lookup");
-    let mut bits = 0u32;
-    let mut i = 0;
-    while i + dim <= seg.len() {
-        let e = book.quantize_vector(&seg[i..i + dim], lambda) as usize;
-        bits += book.lengths[e] as u32;
-        if let Some(bw) = bw.as_deref_mut() {
-            write_entry(bw, book, e as u32)?;
-        }
-        for d in 0..dim {
-            seg[i + d] -= vq[e * dim + d];
-        }
-        i += dim;
-    }
-    Ok(bits)
-}
-
-/// Distortion (residual energy) and bit cost of coding `seg` with class `c`'s full cascade.
-/// `work` is a caller-owned scratch buffer (reused across the classify trials to avoid a
-/// per-trial allocation); its prior contents are overwritten.
+/// Rate-distortion cost (`distortion + λ·bits`) of coding `seg` with the cascade `books`, or
+/// `None` once it is certain not to be below `best`. `least_bits` is the least the cascade can
+/// take (every codeword the shortest of its book).
+///
+/// The trial is abandoned when the bits spent so far plus the least the rest can take, with the
+/// distortion of the vectors already final, cost `best` or more. The distortion is a running sum of
+/// squares in order, so a prefix of it is a partial sum of the finished one and never above it; the
+/// bits are whole numbers; and rounding keeps the order of both.
+///
+/// `work` and `entries` are caller-owned buffers (reused across the classify trials to avoid a
+/// per-trial allocation); their prior contents are overwritten. `entries` receives the codebook
+/// entries chosen, pass by pass, which is what the emitter writes if this class wins.
 fn cascade_cost(
     seg: &[f32],
-    resid: &Residue,
+    books: &[i16; 8],
     codebooks: &[Codebook],
-    c: usize,
     lambda: f32,
+    (mut least_bits, best): (u32, f32),
     work: &mut Vec<f32>,
-) -> Result<(f32, u32)> {
+    entries: &mut Vec<u32>,
+) -> Option<f32> {
     work.clear();
     work.extend_from_slice(seg);
-    let mut bits = 0u32;
-    for pass in 0..8 {
-        let book = resid.books[c][pass];
-        if book >= 0 {
-            bits += vq_pass(work, &codebooks[book as usize], lambda, None)?;
+    entries.clear();
+    let mut distortion = 0.0f32;
+    let mut passes = books.iter().filter(|&&b| b >= 0).peekable();
+    while let Some(&b) = passes.next() {
+        let book = &codebooks[b as usize];
+        let last = passes.peek().is_none();
+        let dim = usize::from(book.dimensions);
+        let rows = book
+            .vq
+            .as_ref()
+            .expect("residue book must have a VQ lookup");
+        let mut vectors = work.chunks_exact_mut(dim);
+        for x in &mut vectors {
+            let e = book.quantize_vector(x, lambda) as usize;
+            entries.push(e as u32);
+            least_bits += u32::from(book.lengths[e] - book.min_len);
+            for (x, u) in x.iter_mut().zip(&rows[e * dim..(e + 1) * dim]) {
+                *x -= u;
+                if last {
+                    distortion += *x * *x;
+                }
+            }
+            if distortion + lambda * least_bits as f32 >= best {
+                return None;
+            }
+        }
+        if last {
+            for x in vectors.into_remainder() {
+                distortion += *x * *x;
+            }
         }
     }
-    Ok((work.iter().map(|x| x * x).sum(), bits))
+    let cost = distortion + lambda * least_bits as f32;
+    (cost < best).then_some(cost)
 }
 
 /// Encode a residue-2 submap: interleave the channel vectors, partition, classify each
@@ -139,16 +159,18 @@ fn encode_residue2(
     lambda: f32,
 ) -> Result<()> {
     let ch = channels.len();
-    // Interleave: v[ch*i + j] = channel j at bin i.
-    let mut v = vec![0.0f32; ch * m];
-    for (j, chan) in channels.iter().enumerate() {
-        for i in 0..m {
-            v[ch * i + j] = chan[i];
-        }
+    let begin = (resid.begin as usize).min(ch * m);
+    let end = (resid.end as usize).min(ch * m);
+    // Interleave the lines the residue covers: v[ch*i + j] = channel j at bin i.
+    let lines = end.div_ceil(ch);
+    let mut v = Vec::with_capacity(lines * ch);
+    if let [left, right] = channels {
+        v.resize(lines * ch, 0.0);
+        kernels::interleave(&left[..lines], &right[..lines], &mut v);
+    } else {
+        v.extend((0..lines).flat_map(|i| channels.iter().map(move |chan| chan[i])));
     }
 
-    let begin = (resid.begin as usize).min(v.len());
-    let end = (resid.end as usize).min(v.len());
     let psize = resid.partition_size as usize;
     let n_to_read = end - begin;
     let partitions = n_to_read / psize;
@@ -166,10 +188,45 @@ fn encode_residue2(
     let window = class_window();
     let mut classes = vec![0u8; partitions];
     let mut work = Vec::with_capacity(psize);
+    // The winning trials' codebook entries, partition after partition, each in pass order; and
+    // where the next pass of each partition starts.
+    let mut chosen: Vec<u32> = Vec::with_capacity(v.len());
+    let mut next = vec![0u32; partitions];
+    let (mut trial, mut winner) = (Vec::with_capacity(3 * psize), Vec::with_capacity(3 * psize));
+    // Per class, two bounds that rule a trial out before it is run.
+    // - The peak below which every book of its cascade returns the all-zero vector: the class then
+    //   leaves the partition as it is and pays bits for it, so class 0 cannot lose.
+    // - The least rate its cascade can cost, with every codeword the shortest of its book. The cost
+    //   of a trial is that rate or more plus a distortion that is never negative, and rounding
+    //   keeps the order of both, so it cannot come out below.
+    let bounds: Vec<(f32, u32)> = resid
+        .books
+        .iter()
+        .map(|books| {
+            let (mut radius, mut bits) = (f32::INFINITY, 0u32);
+            for &b in books.iter().filter(|&&b| b >= 0) {
+                let book = &codebooks[b as usize];
+                radius = radius.min(book.zero_radius);
+                let vectors = psize / usize::from(book.dimensions).max(1);
+                bits += vectors as u32 * u32::from(book.min_len);
+            }
+            (radius, bits)
+        })
+        .collect();
+    // Above this energy some line is outside every radius, so the peak need not be looked for.
+    let widest = bounds.iter().skip(1).fold(0.0f32, |a, b| a.max(b.0));
+    let peak_matters = psize as f32 * widest * widest * 1.01;
     for (p, cl) in classes.iter_mut().enumerate() {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
         // Class 0 has no books: its RD cost is exactly the partition residual energy (0 bits).
         let energy: f32 = seg.iter().map(|x| x * x).sum();
+        // Magnitudes order as their bit patterns do, and an integer maximum vectorizes.
+        let peak = if energy < peak_matters {
+            let bits = seg.iter().map(|x| x.abs().to_bits() as i32).max();
+            f32::from_bits(bits.unwrap_or(0) as u32)
+        } else {
+            f32::INFINITY
+        };
         let mut best_c = 0usize;
         let mut best_cost = energy;
         // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
@@ -183,15 +240,26 @@ fn encode_residue2(
                 (center + window).min(nclasses_us - 1),
             )
         };
-        for c in lo..=hi {
-            let (dist, bits) = cascade_cost(seg, resid, codebooks, c, lambda, &mut work)?;
-            let cost = dist + lambda * bits as f32;
-            if cost < best_cost {
+        let trials = bounds.iter().enumerate().take(hi + 1).skip(lo);
+        for (c, &(radius, least_bits)) in trials {
+            if peak < radius || best_cost <= lambda * least_bits as f32 {
+                continue;
+            }
+            let limits = (least_bits, best_cost);
+            let books = &resid.books[c];
+            if let Some(cost) =
+                cascade_cost(seg, books, codebooks, lambda, limits, &mut work, &mut trial)
+            {
                 best_cost = cost;
                 best_c = c;
+                std::mem::swap(&mut trial, &mut winner);
             }
         }
         *cl = best_c as u8;
+        next[p] = chosen.len() as u32;
+        if best_c != 0 {
+            chosen.extend_from_slice(&winner);
+        }
         #[cfg(test)]
         if classdump::ON.load(std::sync::atomic::Ordering::Relaxed) {
             classdump::DATA.lock().unwrap().push((energy, best_c as u8));
@@ -206,7 +274,6 @@ fn encode_residue2(
     // 2. Emit — exactly mirroring residue_packet_decode_inner's pass/partition order.
     #[cfg(test)]
     let _te = std::time::Instant::now();
-    let mut work = v.clone();
     for pass in 0..8 {
         let mut pc = 0;
         while pc < partitions {
@@ -231,8 +298,13 @@ fn encode_residue2(
                 let c = classes[pc] as usize;
                 let book = resid.books[c][pass];
                 if book >= 0 {
-                    let seg = &mut work[begin + pc * psize..begin + (pc + 1) * psize];
-                    vq_pass(seg, &codebooks[book as usize], lambda, Some(bw))?;
+                    let book = &codebooks[book as usize];
+                    let from = next[pc] as usize;
+                    let to = from + psize / usize::from(book.dimensions);
+                    for &e in &chosen[from..to] {
+                        write_entry(bw, book, e)?;
+                    }
+                    next[pc] = to as u32;
                 }
                 pc += 1;
             }
@@ -283,6 +355,21 @@ pub fn encode_long_packet(
     encode_block(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
 }
 
+/// [`encode_long_packet`] from blocks borrowed out of the stream's buffers.
+pub(crate) fn encode_long_packet_from(
+    setup: &SetupTables,
+    ch_blocks: &[&[f32]],
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let mode_idx = setup
+        .modes
+        .iter()
+        .position(|m| m.blockflag)
+        .ok_or_else(|| Error::invalid("vorbis encode: no long-block mode"))?;
+    encode_block_from(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
+}
+
 /// Encode one block of any size/mode for all channels into a Vorbis audio packet. `mode_idx`
 /// selects long (blockflag) or short; `prev_long`/`next_long` are the neighbour sizes, driving the
 /// long block's transition window + its emitted window flags (short blocks are always symmetric and
@@ -296,21 +383,44 @@ pub fn encode_block(
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<u8>> {
+    let blocks: Vec<&[f32]> = ch_blocks.iter().map(Vec::as_slice).collect();
+    encode_block_from(
+        setup,
+        &blocks,
+        mode_idx,
+        prev_long,
+        next_long,
+        sample_rate,
+        quality,
+    )
+}
+
+/// [`encode_block`] from borrowed blocks: the window is applied on the way out of them, so a block
+/// is never copied first.
+fn encode_block_from(
+    setup: &SetupTables,
+    ch_blocks: &[&[f32]],
+    mode_idx: usize,
+    prev_long: bool,
+    next_long: bool,
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
     let mode = &setup.modes[mode_idx];
     let mapping: &Mapping = &setup.mappings[mode.mapping as usize];
     let n = ch_blocks[0].len();
     let m = n / 2;
-    let window = vorbis_window_bs(n, prev_long, next_long);
+    let window = window_for(n, prev_long, next_long);
     let channels = ch_blocks.len();
 
     // Window + forward MDCT per channel.
     #[cfg(test)]
     let _tm = std::time::Instant::now();
     let mut spectra = Vec::with_capacity(channels);
+    let mut windowed = vec![0.0f32; n];
     for block in ch_blocks {
-        let mut w = block.clone();
-        apply_window(&mut w, &window);
-        spectra.push(mdct_forward(&w));
+        kernels::multiply(block, &window, &mut windowed);
+        spectra.push(mdct_forward(&windowed));
     }
     #[cfg(test)]
     prof::MDCT_NS.fetch_add(
@@ -332,23 +442,18 @@ pub fn encode_block(
     // residue = spectrum / floor curve.
     #[cfg(test)]
     let _tf = std::time::Instant::now();
-    let mut residue = vec![vec![0.0f32; m]; channels];
-    for c in 0..channels {
+    for (c, spectrum) in spectra.iter_mut().enumerate() {
         let submap = mapping.mux[c] as usize;
         let floor_cfg = &setup.floors[mapping.submap_floors[submap] as usize];
         let Floor::One(fl) = floor_cfg else {
             return Err(Error::invalid("vorbis encode: expected floor type 1"));
         };
-        let target = psy::masking_curve(&spectra[c], sample_rate, quality);
+        let target = psy::masking_curve(spectrum, sample_rate, quality);
         let curve = floor::fit_and_encode_floor(&mut bw, &target, fl, &setup.codebooks, m)?;
-        for i in 0..m {
-            residue[c][i] = if curve[i] > 0.0 {
-                spectra[c][i] / curve[i]
-            } else {
-                0.0
-            };
-        }
+        // The curve is made of table gains, all positive, so every line has a quotient.
+        kernels::divide(spectrum, &curve);
     }
+    let mut residue = spectra;
     #[cfg(test)]
     prof::FLOOR_NS.fetch_add(
         _tf.elapsed().as_nanos() as u64,
@@ -365,11 +470,7 @@ pub fn encode_block(
         } else {
             (&mut right[0], &mut left[angle])
         };
-        for (mv, av) in m_row.iter_mut().zip(a_row.iter_mut()) {
-            let (nm, na) = forward_couple(*mv, *av);
-            *mv = nm;
-            *av = na;
-        }
+        couple(m_row, a_row);
     }
 
     // Point stereo: collapse the coupling angle above the perceptual cutoff (high-frequency

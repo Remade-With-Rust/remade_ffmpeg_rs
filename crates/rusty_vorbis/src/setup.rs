@@ -183,8 +183,10 @@ pub struct Codebook {
     /// entry is the per-dimension nearest in `O(dim·levels)` vs `O(entries·dim)`. Quality-neutral
     /// (it's the min-error entry, same as the brute-force search at λ=0; verified).
     pub lattice: Option<(Vec<f32>, u32)>,
-    /// Used-entry VQ vectors in **structure-of-arrays** layout: `used_vq[d·used_count + i]` is
-    /// dimension `d` of the `i`-th used entry, so each dimension's column is contiguous. Sparse
+    /// Used-entry VQ vectors in **structure-of-arrays** layout: `used_vq[d·stride + i]` is
+    /// dimension `d` of the `i`-th used entry, so each dimension's column is contiguous. `stride` is
+    /// the used count rounded up to a whole number of 8-lane vectors ([`used_stride`]); the padding
+    /// has infinite `used_len`, so it costs infinity (or NaN at λ = 0) and is never chosen. Sparse
     /// books (e.g. the dim-8 residue book uses 81 of 6561 entries) iterate only the live entries;
     /// the SoA columns let the branchless distance pass in [`quantize_vector`] auto-vectorize.
     used_vq: Vec<f32>,
@@ -193,6 +195,202 @@ pub struct Codebook {
     /// Codeword length (as `f32`) for each packed used column `i` — a contiguous column so the
     /// rate-distortion term `λ·len` adds into the cost vector without a gather.
     used_len: Vec<f32>,
+    /// Every vector whose components are all smaller than this in magnitude quantizes to the
+    /// all-zero entry, at any λ >= 0 (0 if the book gives no such guarantee). See [`zero_radius`].
+    pub(crate) zero_radius: f32,
+    /// Length of the shortest codeword in use.
+    pub(crate) min_len: u8,
+    /// The windowed search for a sparse two-dimensional book.
+    grid: Option<Grid>,
+    /// The levels of a `lattice` book, if they are evenly spaced.
+    levels: Option<Levels>,
+}
+
+/// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
+///
+/// Against the all-zero entry, choosing a row `u` changes the distance to `x` by
+/// `Σ u_d² - 2·u_d·x_d >= Σ |u_d|·(|u_d| - 2·|x_d|)`, which is positive while every `|x_d|` is
+/// under half the smallest non-zero `|u_d|`; and if the all-zero entry is the first used one and
+/// none is shorter, its rate is no larger and it wins a tie. The radius stops 0.2% short of that
+/// half, orders of magnitude more than the rounding of the summed f32 distances.
+fn zero_radius(vq: &[f32], lengths: &[u8], dim: usize) -> f32 {
+    let mut used = vq.chunks_exact(dim).zip(lengths).filter(|(_, &l)| l > 0);
+    let Some((zero, &zero_len)) = used.next() else {
+        return 0.0;
+    };
+    let mut smallest = f32::INFINITY;
+    for (row, &len) in used {
+        if len < zero_len {
+            return 0.0;
+        }
+        let nonzero = row.iter().map(|u| u.abs()).filter(|&u| u > 0.0);
+        smallest = nonzero.fold(smallest, f32::min);
+    }
+    if zero.iter().any(|&u| u != 0.0) || !smallest.is_finite() {
+        return 0.0;
+    }
+    smallest * 0.499
+}
+
+/// Evenly spaced levels, sorted, for finding the one nearest to a value by rounding.
+struct Levels {
+    /// `(level, its index in the book's own order)`, ascending, between infinite sentinels.
+    sorted: Vec<(f32, u32)>,
+    first: f32,
+    inv_step: f32,
+}
+
+/// The positions of `values` in ascending order and one over their spacing, if it is even.
+fn even_steps(values: &[f32]) -> Option<(Vec<usize>, f32)> {
+    let n = values.len();
+    if n < 2 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let step = (values[order[n - 1]] - values[order[0]]) / (n - 1) as f32;
+    let even = |w: &[usize]| ((values[w[1]] - values[w[0]]) - step).abs() <= step * 1e-3;
+    (step > 0.0 && order.windows(2).all(even)).then(|| (order, 1.0 / step))
+}
+
+impl Levels {
+    fn new(values: &[f32]) -> Option<Levels> {
+        let (order, inv_step) = even_steps(values)?;
+        let mut sorted = vec![(f32::INFINITY, 0)];
+        sorted.extend(order.iter().map(|&i| (values[i], i as u32)));
+        sorted.push((f32::INFINITY, 0));
+        Some(Levels {
+            first: values[order[0]],
+            sorted,
+            inv_step,
+        })
+    }
+
+    /// What scanning the levels in book order for the least squared distance returns: the nearest
+    /// level, the one first in book order on a tie, and 0 for NaN.
+    #[inline]
+    fn nearest(&self, x: f32) -> u32 {
+        // The level rounded to is at most one off the nearest, so its neighbours settle it.
+        // Saturating: anything off the end lands on the last level.
+        let at = ((x - self.first) * self.inv_step + 0.5) as usize;
+        let at = at.min(self.sorted.len() - 3);
+        let (mut best, mut best_j) = (f32::INFINITY, 0u32);
+        for &(level, j) in &self.sorted[at..at + 3] {
+            let d = (x - level) * (x - level);
+            if d < best || (d == best && j < best_j) {
+                (best, best_j) = (d, j);
+            }
+        }
+        best_j
+    }
+}
+
+/// A two-dimensional book whose components both take the same evenly spaced levels, with some of
+/// the combinations unused: its entries laid out as a grid, so the rate-distortion search can look
+/// only where the answer can be.
+///
+/// Any used entry's cost `C` bounds the best one. An entry's cost is at least its squared distance
+/// in either single component plus the cheapest rate, so a level further away than that leaves is
+/// out, with every entry on it. What remains is a small rectangle around the vector: for the
+/// 217-entry book typically 2 to 4 levels a side.
+struct Grid {
+    /// The levels, ascending.
+    levels: Vec<f32>,
+    inv_step: f32,
+    /// Per cell `row * levels.len() + column` (second component, first component): the entry and
+    /// its codeword length, infinite if unused.
+    cells: Vec<(f32, u32)>,
+    /// Per cell, the used cell nearest to it: where the search gets its first bound.
+    seeds: Vec<u16>,
+}
+
+impl Grid {
+    /// `None` unless the book has the shape described on [`Grid`].
+    fn new(values: &[f32], lengths: &[u8], dim: u16) -> Option<Grid> {
+        let n = values.len();
+        if dim != 2 || !(2..=64).contains(&n) || lengths.len() > n * n {
+            return None;
+        }
+        let (order, inv_step) = even_steps(values)?;
+        let levels: Vec<f32> = order.iter().map(|&i| values[i]).collect();
+        // Entry `j1 * n + j0` is (values[j0], values[j1]).
+        let mut cells = Vec::with_capacity(n * n);
+        for &j1 in &order {
+            for &j0 in &order {
+                let e = j1 * n + j0;
+                let len = lengths.get(e).map_or(0, |&l| l);
+                let len = if len > 0 {
+                    f32::from(len)
+                } else {
+                    f32::INFINITY
+                };
+                cells.push((len, e as u32));
+            }
+        }
+        let used: Vec<usize> = (0..n * n).filter(|&c| cells[c].0.is_finite()).collect();
+        let distance = |a: usize, b: usize| {
+            let (dy, dx) = ((a / n).abs_diff(b / n), (a % n).abs_diff(b % n));
+            dy * dy + dx * dx
+        };
+        let seeds: Option<Vec<u16>> = (0..n * n)
+            .map(|c| {
+                used.iter()
+                    .min_by_key(|&&u| distance(c, u))
+                    .map(|&u| u as u16)
+            })
+            .collect();
+        Some(Grid {
+            inv_step,
+            levels,
+            cells,
+            seeds: seeds?,
+        })
+    }
+
+    /// The entry the exhaustive search picks: the least `(x0-u0)² + (x1-u1)² + λ·len`, computed in
+    /// that order, the lowest entry number on a tie. `least_rate` is λ times the book's shortest
+    /// codeword.
+    fn search(&self, x: [f32; 2], lambda: f32, least_rate: f32) -> u32 {
+        let n = self.levels.len();
+        let levels = &self.levels[..];
+        let square = |x: f32, i: usize| (x - levels[i]) * (x - levels[i]);
+        // Saturating: anything off the grid (or NaN) lands on an edge.
+        let near = |x: f32| (((x - levels[0]) * self.inv_step + 0.5) as usize).min(n - 1);
+        let (c0, c1) = (near(x[0]), near(x[1]));
+        let seed = usize::from(self.seeds[c1 * n + c0]);
+        let (len, mut best_entry) = self.cells[seed];
+        let mut best = square(x[0], seed % n) + square(x[1], seed / n) + lambda * len;
+        // The slack is a hundred times what rounding the three-term sum can lose.
+        let reach = best - least_rate + best * 1e-5;
+        let range = |x: f32, c: usize| {
+            let (mut lo, mut hi) = (c, c);
+            while lo > 0 && square(x, lo - 1) <= reach {
+                lo -= 1;
+            }
+            while hi + 1 < n && square(x, hi + 1) <= reach {
+                hi += 1;
+            }
+            lo..hi + 1
+        };
+        let columns = range(x[0], c0);
+        for row in range(x[1], c1) {
+            let d1 = square(x[1], row);
+            let cells = &self.cells[row * n..(row + 1) * n];
+            for column in columns.clone() {
+                let (len, entry) = cells[column];
+                let cost = square(x[0], column) + d1 + lambda * len;
+                if cost < best || (cost == best && entry < best_entry) {
+                    (best, best_entry) = (cost, entry);
+                }
+            }
+        }
+        best_entry
+    }
+}
+
+/// Column length in [`Codebook::used_vq`] for `used` entries: whole 8-lane vectors.
+fn used_stride(used: usize) -> usize {
+    used.next_multiple_of(8)
 }
 
 /// Cached AVX2 availability — the residue-VQ quantizer is called hundreds of thousands of times
@@ -224,10 +422,26 @@ impl Codebook {
     /// (`‖v−vq‖² + λ·codeword_len`). Both give the min-error entry at λ=0.
     pub fn quantize_vector(&self, vector: &[f32], lambda: f32) -> u32 {
         let dim = self.dimensions as usize;
+        let vector = &vector[..dim];
+        if vector.iter().all(|x| x.abs() < self.zero_radius) {
+            // The all-zero entry, which a non-zero radius promises is the first one used (and a
+            // lattice uses every entry).
+            return self.used_entry.first().copied().unwrap_or(0);
+        }
+        if let (Some(grid), &[x0, x1]) = (&self.grid, vector) {
+            return grid.search([x0, x1], lambda, lambda * f32::from(self.min_len));
+        }
         if let Some((levels, base)) = &self.lattice {
             let mut entry = 0u32;
             let mut mul = 1u32;
-            for &v in &vector[..dim] {
+            if let Some(levels) = &self.levels {
+                for &v in vector {
+                    entry += levels.nearest(v) * mul;
+                    mul *= *base;
+                }
+                return entry;
+            }
+            for &v in vector {
                 let mut best_j = 0usize;
                 let mut best_d = f32::INFINITY;
                 for (j, &lvl) in levels.iter().enumerate() {
@@ -242,37 +456,30 @@ impl Codebook {
             }
             return entry;
         }
-        // Brute force over only the *used* entries. `cost` is a fresh single-provenance scratch
-        // slice (stack for the common small case) so the SoA distance passes carry clean `noalias`;
-        // a heap buffer covers the rare oversized book.
-        let uc = self.used_entry.len();
-        if uc == 0 {
-            return 0;
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        if have_avx2() && !self.used_entry.is_empty() {
+            // SAFETY: `have_avx2()` confirmed the ISA; `vector` is checked to hold `dim` values and
+            // the columns hold `dim * used` and `used` values, which is all the kernel reads.
+            let i = unsafe { self.brute_argmin_avx2(vector, lambda) };
+            return self.used_entry[i];
         }
-        const CAP: usize = 512;
-        if uc <= CAP {
-            let mut cost = [0.0f32; CAP];
-            self.brute_quantize(vector, lambda, &mut cost[..uc])
-        } else {
-            let mut cost = vec![0.0f32; uc];
-            self.brute_quantize(vector, lambda, &mut cost)
+        // Brute force over only the *used* entries. `cost` is a fresh single-provenance scratch
+        // slice so the SoA distance passes carry clean `noalias`, sized to the book: books of up to
+        // 256 used entries (every residue book but one) take the small buffer, so a search does not
+        // start by zeroing 2 KB it never reads.
+        match self.used_entry.len() {
+            0 => 0,
+            uc @ 1..=32 => self.brute_quantize(vector, lambda, &mut [0.0f32; 32][..uc]),
+            uc @ 33..=96 => self.brute_quantize(vector, lambda, &mut [0.0f32; 96][..uc]),
+            uc @ 97..=256 => self.brute_quantize(vector, lambda, &mut [0.0f32; 256][..uc]),
+            uc => self.brute_quantize(vector, lambda, &mut vec![0.0f32; uc]),
         }
     }
 
     /// Rate-distortion nearest used entry: fill `cost[i] = Σ_d (v[d]−col_d[i])² + λ·len[i]` then
-    /// take the first-wins argmin. Dispatches to the AVX2 kernel when available (byte-identical —
-    /// no FMA, same accumulation order), else the scalar path.
+    /// take the first-wins argmin. The fallback (and oracle) for [`Self::brute_argmin_avx2`].
     #[inline]
     fn brute_quantize(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) -> u32 {
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if have_avx2() {
-                // SAFETY: `have_avx2()` confirmed the ISA; the kernel only does aligned-agnostic
-                // `loadu`/`storeu` within `[0, cost.len())` and the SoA columns of matching length.
-                unsafe { self.brute_cost_avx2(vector, lambda, cost) };
-                return self.argmin_entry(cost);
-            }
-        }
         self.brute_cost_scalar(vector, lambda, cost);
         self.argmin_entry(cost)
     }
@@ -283,13 +490,17 @@ impl Codebook {
     fn brute_cost_scalar(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) {
         let dim = self.dimensions as usize;
         let uc = cost.len();
+        let stride = used_stride(uc);
         let v0 = vector[0];
         for (c, &u) in cost.iter_mut().zip(&self.used_vq[0..uc]) {
             let diff = v0 - u;
             *c = diff * diff;
         }
         for (d, &vd) in vector[..dim].iter().enumerate().skip(1) {
-            for (c, &u) in cost.iter_mut().zip(&self.used_vq[d * uc..(d + 1) * uc]) {
+            for (c, &u) in cost
+                .iter_mut()
+                .zip(&self.used_vq[d * stride..d * stride + uc])
+            {
                 let diff = vd - u;
                 *c += diff * diff;
             }
@@ -299,48 +510,54 @@ impl Codebook {
         }
     }
 
-    /// AVX2 fill of the cost vector — 8 used entries per iteration. Uses `mul`+`add` (NOT `fmadd`)
-    /// and the same `d`-ascending accumulation as [`Self::brute_cost_scalar`], so every `cost[i]`
-    /// is bit-identical to the scalar path (gated by `brute_quantize_matches_reference`). The
-    /// first-wins argmin is left to the scalar [`Self::argmin_entry`] (min-fold + early-exit
-    /// `position` measured faster than a vectorized scan on these ~80–220-entry books).
+    /// The index (into the used columns) of the rate-distortion nearest entry: 8 used entries per
+    /// iteration, each lane keeping its best cost and that cost's index, so the costs are never
+    /// stored or read back. Uses `mul`+`add` (NOT `fmadd`) and the same `d`-ascending accumulation
+    /// as [`Self::brute_cost_scalar`], so every cost has the scalar path's bits; a lane only moves
+    /// on a strictly smaller cost and the lanes are reduced lowest index first, so a tie goes to the
+    /// first entry, as in [`Self::argmin_entry`] (gated by `brute_quantize_matches_reference`).
     ///
     /// # Safety
-    /// Requires the `avx2` target feature (checked by the caller). Reads/writes stay within
-    /// `cost[0..uc]` and the `dim` SoA columns `used_vq[d*uc .. (d+1)*uc]`, each of length `uc`.
+    /// Requires the `avx2` target feature (checked by the caller), `vector.len() == dimensions`,
+    /// and the packed columns' own invariant: `used_len` holds `stride` values, a multiple of 8, and
+    /// `used_vq` holds `dim * stride`. Reads stay below those lengths.
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn brute_cost_avx2(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) {
+    unsafe fn brute_argmin_avx2(&self, vector: &[f32], lambda: f32) -> usize {
         use std::arch::x86_64::*;
-        let dim = self.dimensions as usize;
-        let uc = cost.len();
+        let stride = self.used_len.len();
         let lam = _mm256_set1_ps(lambda);
         let vq = self.used_vq.as_ptr();
         let lens = self.used_len.as_ptr();
-        let out = cost.as_mut_ptr();
+        let mut best = _mm256_set1_ps(f32::INFINITY);
+        let mut best_i = _mm256_setzero_si256();
+        let mut index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mut i = 0usize;
-        while i + 8 <= uc {
+        while i < stride {
             let mut acc = _mm256_setzero_ps();
-            for d in 0..dim {
-                let vd = _mm256_set1_ps(*vector.get_unchecked(d));
-                let col = _mm256_loadu_ps(vq.add(d * uc + i));
-                let diff = _mm256_sub_ps(vd, col);
+            for (d, &v) in vector.iter().enumerate() {
+                let column = _mm256_loadu_ps(vq.add(d * stride + i));
+                let diff = _mm256_sub_ps(_mm256_set1_ps(v), column);
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(diff, diff));
             }
-            let rd = _mm256_mul_ps(lam, _mm256_loadu_ps(lens.add(i)));
-            _mm256_storeu_ps(out.add(i), _mm256_add_ps(acc, rd));
+            let rate = _mm256_mul_ps(lam, _mm256_loadu_ps(lens.add(i)));
+            let cost = _mm256_add_ps(acc, rate);
+            let less = _mm256_cmp_ps::<_CMP_LT_OQ>(cost, best);
+            best = _mm256_blendv_ps(best, cost, less);
+            best_i = _mm256_blendv_epi8(best_i, index, _mm256_castps_si256(less));
+            index = _mm256_add_epi32(index, _mm256_set1_epi32(8));
             i += 8;
         }
-        // Scalar tail (same order → same rounding).
-        while i < uc {
-            let mut e = 0.0f32;
-            for d in 0..dim {
-                let diff = *vector.get_unchecked(d) - *vq.add(d * uc + i);
-                e += diff * diff;
+        let (mut costs, mut at) = ([0f32; 8], [0u32; 8]);
+        _mm256_storeu_ps(costs.as_mut_ptr(), best);
+        _mm256_storeu_si256(at.as_mut_ptr().cast(), best_i);
+        let (mut best_cost, mut best_at) = (costs[0], at[0] as usize);
+        for (&c, &a) in costs.iter().zip(&at).skip(1) {
+            if c < best_cost || (c == best_cost && (a as usize) < best_at) {
+                (best_cost, best_at) = (c, a as usize);
             }
-            *out.add(i) = e + lambda * *lens.add(i);
-            i += 1;
         }
+        best_at
     }
 
     /// First-wins argmin over a filled cost vector, mapped back to a codebook entry. `min` value
@@ -439,8 +656,8 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
     if lookup_type > 2 {
         return Err(Error::invalid("vorbis setup: bad codebook lookup type"));
     }
-    let (vq, lattice) = if lookup_type == 0 {
-        (None, None)
+    let (vq, lattice, grid) = if lookup_type == 0 {
+        (None, None, None)
     } else {
         let min = rdr.read_f32()?;
         let delta = rdr.read_f32()?;
@@ -480,7 +697,16 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         } else {
             None
         };
-        (Some(vq), lattice)
+        let grid = if lookup_type == 1 && !seq_p && lattice.is_none() {
+            let values: Vec<f32> = multiplicands
+                .iter()
+                .map(|&mc| mc as f32 * delta + min)
+                .collect();
+            Grid::new(&values, &lengths, dimensions)
+        } else {
+            None
+        };
+        (Some(vq), lattice, grid)
     };
 
     let natural = make_words_natural(&lengths)?;
@@ -503,20 +729,33 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
                     len_f.push(len as f32);
                 }
             }
-            let uc = entry.len();
-            let mut uvq = vec![0.0f32; dim * uc];
+            let stride = used_stride(entry.len());
+            let mut uvq = vec![0.0f32; dim * stride];
             for (i, &e) in entry.iter().enumerate() {
                 let src = e as usize * dim;
                 for d in 0..dim {
-                    uvq[d * uc + i] = v[src + d];
+                    uvq[d * stride + i] = v[src + d];
                 }
             }
+            len_f.resize(stride, f32::INFINITY);
             (uvq, entry, len_f)
         }
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
 
+    let zero_radius = vq
+        .as_ref()
+        .map_or(0.0, |v| zero_radius(v, &lengths, usize::from(dimensions)));
+
+    let min_len = lengths.iter().copied().filter(|&l| l > 0).min();
+
     Ok(Codebook {
+        levels: lattice
+            .as_ref()
+            .and_then(|(l, _): &(Vec<f32>, u32)| Levels::new(l)),
+        grid,
+        min_len: min_len.unwrap_or(0),
+        zero_radius,
         dimensions,
         entries,
         codewords,
@@ -1136,6 +1375,28 @@ mod tests {
             nbrute += 1;
             let dim = cb.dimensions as usize;
             let vq = cb.vq.as_ref().unwrap();
+            // Anywhere in and around the book: inside it, on the half-way lines where two entries
+            // tie in distance, and off its edge.
+            let span = vq.iter().fold(0.0f32, |a, x| a.max(x.abs())) * 1.2;
+            let mut st = 0x1234_5679u32;
+            for trial in 0..3000usize {
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let x = ((st >> 8) as f32 / (1u32 << 23) as f32 - 1.0) * span;
+                        let x = if trial % 5 == 0 { x * 0.1 } else { x };
+                        if trial % 3 == 0 {
+                            (x * 2.0).round() / 2.0
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                for lambda in [0.0, 0.037, 0.177, 0.25, 0.6, 3.0] {
+                    let (got, want) = (cb.quantize_vector(&v, lambda), reference(cb, &v, lambda));
+                    assert_eq!(got, want, "dim={dim} λ={lambda} {v:?}");
+                }
+            }
             for seed in 0..40usize {
                 let v: Vec<f32> = (0..dim)
                     .map(|d| {
@@ -1158,6 +1419,76 @@ mod tests {
 
     /// The lattice fast quantizer must return the exact same entry as the brute-force min-error
     /// search (so it's a pure speedup, quality-neutral).
+    #[test]
+    fn vectors_inside_the_zero_radius_quantize_to_zero() {
+        let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let mut st = 0x9E37_79B9u32;
+        let mut covered = 0;
+        for cb in s.codebooks.iter().filter(|cb| cb.zero_radius > 0.0) {
+            covered += 1;
+            let dim = cb.dimensions as usize;
+            let vq = cb.vq.as_ref().unwrap();
+            for trial in 0..400 {
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let unit = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+                        // Half of them right at the edge, where a non-zero entry comes closest.
+                        let unit = if trial % 2 == 0 { unit.signum() } else { unit };
+                        unit * cb.zero_radius * 0.999_99
+                    })
+                    .collect();
+                for lambda in [0.0, 0.04, 0.17, 0.6, 1e6] {
+                    let e = cb.quantize_vector(&v, lambda) as usize;
+                    assert!(vq[e * dim..][..dim].iter().all(|&u| u == 0.0), "{v:?}");
+                }
+            }
+        }
+        // The residue books: 28-40.
+        assert_eq!(covered, 13);
+    }
+
+    /// Rounding to a level gives what the scan over the levels does: everywhere, half-way between
+    /// two levels, off both ends, and for infinities and NaN.
+    #[test]
+    fn nearest_level_matches_the_scan() {
+        let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let lattices = s.codebooks.iter().filter_map(|cb| cb.lattice.as_ref());
+        let mut covered = 0;
+        for (values, _) in lattices {
+            covered += 1;
+            let levels = Levels::new(values).expect("residue levels are evenly spaced");
+            let span = values.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let scan = |x: f32| {
+                let (mut best_j, mut best_d) = (0usize, f32::INFINITY);
+                for (j, &lvl) in values.iter().enumerate() {
+                    let d = (x - lvl) * (x - lvl);
+                    if d < best_d {
+                        (best_d, best_j) = (d, j);
+                    }
+                }
+                best_j as u32
+            };
+            let mut xs = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -0.0];
+            xs.extend((-6000..=6000).map(|i| i as f32 / 5000.0 * span));
+            for pair in values
+                .iter()
+                .flat_map(|a| values.iter().map(move |b| (a + b) / 2.0))
+            {
+                let bits = pair.to_bits();
+                xs.extend([
+                    pair,
+                    f32::from_bits(bits + 1),
+                    f32::from_bits(bits.max(1) - 1),
+                ]);
+            }
+            for x in xs {
+                assert_eq!(levels.nearest(x), scan(x), "{x}");
+            }
+        }
+        assert_eq!(covered, 6);
+    }
+
     #[test]
     fn lattice_quantize_matches_brute_force() {
         let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();

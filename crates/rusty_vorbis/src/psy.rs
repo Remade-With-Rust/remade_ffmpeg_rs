@@ -7,6 +7,8 @@
 //! floor. `quality` (0 = low, 1 = high) shifts the whole threshold — lower threshold → more
 //! of the spectrum rises above the floor → more residue bits → higher quality.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 /// Env-tunable psychoacoustic parameters, loaded once. Defaults reproduce the shipped model, so
 /// an unset environment is a no-op; the `VORBIS_*` overrides drive PEAQ-gated A/B tuning.
 pub(crate) struct PsyTune {
@@ -60,32 +62,89 @@ fn spreading(dz: f32, t: &PsyTune) -> f32 {
     10f32.powf(slope_db * dz.abs() / 10.0)
 }
 
+/// What the model needs to know about the bands, which is the same for every block of a stream:
+/// it depends on the block size, the sample rate and the quality only.
+struct Bands {
+    key: (usize, u32, u32),
+    /// Band `b` is the bins `start[b]..start[b + 1]`; ~0.5 Bark each.
+    start: Vec<usize>,
+    /// Bark value of each band's centre.
+    bark: Vec<f32>,
+    /// How far each band's noise floor sits above the one at DC (the crude ATH), as a factor.
+    ath: Vec<f32>,
+    /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
+    spread: Vec<f32>,
+}
+
+impl Bands {
+    fn new(m: usize, sample_rate: u32, quality: f32) -> Bands {
+        let t = tune();
+        let bin_hz = sample_rate as f32 / (2.0 * m as f32);
+        let mut start = vec![0usize];
+        let mut last_bark = hz_to_bark(0.5 * bin_hz);
+        for k in 1..m {
+            let bark = hz_to_bark((k as f32 + 0.5) * bin_hz);
+            if bark - last_bark >= 0.5 {
+                start.push(k);
+                last_bark = bark;
+            }
+        }
+        start.push(m);
+        let nyq = sample_rate as f32 * 0.5;
+        // The ATH tilt only helps at LOWER rates — at high `-q` the quiet HF is actually audible and
+        // must be coded, so ramp the tilt fully off by q≈0.78 (measured: win ≤ q0.7, neutral by q0.8).
+        let ath = t.ath_tilt * ((0.78 - quality) / 0.10).clamp(0.0, 1.0);
+        let centre = |w: &[usize]| (w[0] + w[1]) as f32 / 2.0 * bin_hz;
+        // Crude ATH: raise the noise floor toward Nyquist (∝ (f/nyq)²), so quiet high-frequency
+        // content that sits below the raised floor isn't coded (inaudible → bits go elsewhere).
+        let tilt = |fc: f32| {
+            let frac = (fc / nyq).clamp(0.0, 1.0);
+            10f32.powf(ath * frac * frac / 20.0)
+        };
+        let bark: Vec<f32> = start.windows(2).map(|w| hz_to_bark(centre(w))).collect();
+        let masker = |from: f32| bark.iter().map(move |to| spreading(to - from, t));
+        Bands {
+            key: (m, sample_rate, quality.to_bits()),
+            spread: bark.iter().flat_map(|&from| masker(from)).collect(),
+            bark,
+            ath: start.windows(2).map(|w| tilt(centre(w))).collect(),
+            start,
+        }
+    }
+
+    /// The bands for these parameters, kept from the last time they were asked for. A stream uses
+    /// two (its block sizes), so a handful serves several encoders at once.
+    fn get(m: usize, sample_rate: u32, quality: f32) -> Arc<Bands> {
+        const KEEP: usize = 8;
+        static RECENT: Mutex<Vec<Arc<Bands>>> = Mutex::new(Vec::new());
+        let key = (m, sample_rate, quality.to_bits());
+        // The list is only ever pushed to and popped from, so a panic elsewhere leaves it usable.
+        let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bands) = recent.iter().find(|b| b.key == key) {
+            return Arc::clone(bands);
+        }
+        let bands = Arc::new(Bands::new(m, sample_rate, quality));
+        if recent.len() == KEEP {
+            recent.remove(0);
+        }
+        recent.push(Arc::clone(&bands));
+        bands
+    }
+}
+
 /// Per-bin masking threshold (magnitude) for one channel's `m` MDCT coefficients.
 /// `quality` in [0, 1] shifts the threshold (higher = lower threshold = more bits).
 pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f32> {
     let m = spectrum.len();
-    let bin_hz = sample_rate as f32 / (2.0 * m as f32);
+    let bands = Bands::get(m, sample_rate, quality);
+    let band_start = &bands.start;
+    let nb = bands.bark.len();
 
-    // Partition bins into ~0.5-Bark bands.
-    let mut band_start = vec![0usize];
-    let mut last_bark = hz_to_bark(0.5 * bin_hz);
-    for k in 1..m {
-        let bark = hz_to_bark((k as f32 + 0.5) * bin_hz);
-        if bark - last_bark >= 0.5 {
-            band_start.push(k);
-            last_bark = bark;
-        }
-    }
-    band_start.push(m);
-    let nb = band_start.len() - 1;
-
-    // Per-band energy, Bark centre, and tonality (from spectral flatness).
+    // Per-band energy and tonality (from spectral flatness).
     let mut energy = vec![0.0f32; nb];
-    let mut bark_c = vec![0.0f32; nb];
     let mut tonal = vec![0.0f32; nb];
     for b in 0..nb {
         let (s, e) = (band_start[b], band_start[b + 1]);
-        bark_c[b] = hz_to_bark((s + e) as f32 / 2.0 * bin_hz);
         let cnt = (e - s).max(1) as f32;
         let mut sum = 0.0f32;
         let mut logsum = 0.0f32;
@@ -106,12 +165,16 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
     let t = tune();
     let q_db = (quality - 0.5) * t.q_scale;
+    // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
+    // order, but a row of bands per step.
     let mut thr = vec![0.0f32; nb];
-    for i in 0..nb {
-        let mut spread = 0.0f32;
-        for j in 0..nb {
-            spread += energy[j] * spreading(bark_c[i] - bark_c[j], t);
+    for (&e, row) in energy.iter().zip(bands.spread.chunks_exact(nb)) {
+        for (sum, &s) in thr.iter_mut().zip(row) {
+            *sum += e * s;
         }
+    }
+    for i in 0..nb {
+        let spread = thr[i];
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
         let offset_db = (t.smr_base + tonal[i] * t.smr_tonal + q_db).max(0.0);
@@ -121,20 +184,12 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a
     // crude ATH; the upper bound keeps the floor below the frame peak so the loudest content
     // is always coded — dense signals whose summed masking exceeds every bin don't black out.
-    let peak = spectrum.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    let peak = crate::kernels::peak(spectrum);
     let noise_floor = peak * t.nfloor;
     let ceiling = peak * t.ceil;
-    let nyq = sample_rate as f32 * 0.5;
-    // The ATH tilt only helps at LOWER rates — at high `-q` the quiet HF is actually audible and
-    // must be coded, so ramp the tilt fully off by q≈0.78 (measured: win ≤ q0.7, neutral by q0.8).
-    let ath = t.ath_tilt * ((0.78 - quality) / 0.10).clamp(0.0, 1.0);
     let mut out = vec![noise_floor; m];
     for b in 0..nb {
-        // Crude ATH: raise the noise floor toward Nyquist (∝ (f/nyq)²), so quiet high-frequency
-        // content that sits below the raised floor isn't coded (inaudible → bits go elsewhere).
-        let fc = (band_start[b] + band_start[b + 1]) as f32 / 2.0 * bin_hz;
-        let frac = (fc / nyq).clamp(0.0, 1.0);
-        let nf_b = noise_floor * 10f32.powf(ath * frac * frac / 20.0);
+        let nf_b = noise_floor * bands.ath[b];
         let tv = thr[b].max(0.0).sqrt().clamp(nf_b, ceiling.max(nf_b));
         for o in out[band_start[b]..band_start[b + 1]].iter_mut() {
             *o = tv;
