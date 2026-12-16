@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use crate::bits::BoolDecoder;
+use crate::bits::{BoolDecoder, Window};
 use crate::prob_tables::*;
 use crate::scan_tables::*;
 use crate::transform::TxType;
@@ -57,10 +57,10 @@ pub(crate) fn get_coef_context(nb: &[i16], cache: &[u8], c: usize) -> usize {
 /// Read an `n`-bit magnitude MSB-first, each bit with its own probability
 /// (libvpx `read_coeff`).
 #[inline]
-fn read_coeff(bd: &mut BoolDecoder, probs: &[u8], n: usize) -> i32 {
+fn read_coeff(w: &mut Window, probs: &[u8], n: usize) -> i32 {
     let mut val = 0i32;
-    for i in 0..n {
-        val = (val << 1) | bd.read_bool(probs[i]) as i32;
+    for &p in &probs[..n] {
+        val = (val << 1) | w.read(p) as i32;
     }
     val
 }
@@ -134,23 +134,25 @@ pub fn decode_coefs(
     let nb = &nb[..2 * max_eob + 2];
     let band_translate = &band_translate[..max_eob];
 
+    let mut w = bd.window();
     let mut c = 0usize;
     while c < max_eob {
         let mut band = band_translate[c] as usize;
         let mut prob = coef_probs[band][ctx];
         // EOB branch is visited every position; EOB_MODEL token counted on exit.
         eob_cnt[band][ctx] += 1;
-        if bd.read_bool(prob[0]) == 0 {
+        if !w.read(prob[0]) {
             coef_cnt[band][ctx][3] += 1; // EOB_MODEL_TOKEN
             break;
         }
         // Run of ZERO tokens.
-        while bd.read_bool(prob[1]) == 0 {
+        while !w.read(prob[1]) {
             coef_cnt[band][ctx][0] += 1; // ZERO_TOKEN
             token_cache[scan[c] as usize & idx_mask] = 0;
             dqv = dq.1;
             c += 1;
             if c >= max_eob {
+                bd.restore(w);
                 return (c, max_row);
             }
             ctx = (1
@@ -162,37 +164,37 @@ pub fn decode_coefs(
         }
         let pos = scan[c] as usize & idx_mask;
         // Non-zero token. prob[2] is both the >=TWO decision and Pareto pivot.
-        let two_plus = bd.read_bool(prob[2]) != 0;
+        let two_plus = w.read(prob[2]);
         coef_cnt[band][ctx][if two_plus { 2 } else { 1 }] += 1; // TWO+ / ONE token
         let v: i32 = if two_plus {
             let p = &PARETO8_FULL[prob[2] as usize - 1];
-            if bd.read_bool(p[0]) != 0 {
-                if bd.read_bool(p[3]) != 0 {
+            if w.read(p[0]) {
+                if w.read(p[3]) {
                     token_cache[pos] = 5;
-                    let val = if bd.read_bool(p[5]) != 0 {
-                        if bd.read_bool(p[7]) != 0 {
-                            CAT_MIN_VAL[5] + read_coeff(bd, cat6_prob, cat6_bits)
+                    let val = if w.read(p[5]) {
+                        if w.read(p[7]) {
+                            CAT_MIN_VAL[5] + read_coeff(&mut w, cat6_prob, cat6_bits)
                         } else {
-                            CAT_MIN_VAL[4] + read_coeff(bd, &CAT5_PROB, 5)
+                            CAT_MIN_VAL[4] + read_coeff(&mut w, &CAT5_PROB, 5)
                         }
-                    } else if bd.read_bool(p[6]) != 0 {
-                        CAT_MIN_VAL[3] + read_coeff(bd, &CAT4_PROB, 4)
+                    } else if w.read(p[6]) {
+                        CAT_MIN_VAL[3] + read_coeff(&mut w, &CAT4_PROB, 4)
                     } else {
-                        CAT_MIN_VAL[2] + read_coeff(bd, &CAT3_PROB, 3)
+                        CAT_MIN_VAL[2] + read_coeff(&mut w, &CAT3_PROB, 3)
                     };
                     (val * dqv) >> dq_shift
                 } else {
                     token_cache[pos] = 4;
-                    let val = if bd.read_bool(p[4]) != 0 {
-                        CAT_MIN_VAL[1] + read_coeff(bd, &CAT2_PROB, 2)
+                    let val = if w.read(p[4]) {
+                        CAT_MIN_VAL[1] + read_coeff(&mut w, &CAT2_PROB, 2)
                     } else {
-                        CAT_MIN_VAL[0] + read_coeff(bd, &CAT1_PROB, 1)
+                        CAT_MIN_VAL[0] + read_coeff(&mut w, &CAT1_PROB, 1)
                     };
                     (val * dqv) >> dq_shift
                 }
-            } else if bd.read_bool(p[1]) != 0 {
+            } else if w.read(p[1]) {
                 token_cache[pos] = 3;
-                ((3 + bd.read_bool(p[2]) as i32) * dqv) >> dq_shift
+                ((3 + w.read(p[2]) as i32) * dqv) >> dq_shift
             } else {
                 token_cache[pos] = 2;
                 (2 * dqv) >> dq_shift
@@ -202,7 +204,7 @@ pub fn decode_coefs(
             dqv >> dq_shift
         };
         // Sign bit (probability 128 = equiprobable).
-        dqcoeff[pos] = if bd.read_bool(128) != 0 { -v } else { v };
+        dqcoeff[pos] = w.read_sign(v);
         max_row = max_row.max(pos >> row_shift);
         c += 1;
         ctx = (1
@@ -211,6 +213,7 @@ pub fn decode_coefs(
             >> 1;
         dqv = dq.1;
     }
+    bd.restore(w);
     (c, max_row)
 }
 
@@ -282,8 +285,9 @@ mod tests {
         // read_coeff must equal calling read_bool n times and packing MSB-first.
         let data = [0x9Au8, 0x3C, 0x71, 0xE5, 0x42, 0x88];
         let probs = [200u8, 50, 130, 90];
-        let mut a = BoolDecoder::new(&data).unwrap();
-        let got = read_coeff(&mut a, &probs, 4);
+        let a = BoolDecoder::new(&data).unwrap();
+        let mut w = a.window();
+        let got = read_coeff(&mut w, &probs, 4);
         let mut b = BoolDecoder::new(&data).unwrap();
         let mut want = 0i32;
         for i in 0..4 {

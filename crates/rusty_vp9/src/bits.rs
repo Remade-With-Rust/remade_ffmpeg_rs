@@ -97,35 +97,27 @@ impl<'a> BoolDecoder<'a> {
     /// Refill the window with as many whole bytes as fit (libvpx `vpx_reader_fill`).
     #[inline]
     fn fill(&mut self) {
-        let mut shift = 64 - 8 - (self.count + 8); // = 48 - count
-        let bytes_left = self.data.len() - self.pos;
-        if bytes_left * 8 > 64 {
-            // Fast path: one 8-byte big-endian load.
-            let bits = (shift & !7) + 8;
-            let mut be = [0u8; 8];
-            be.copy_from_slice(&self.data[self.pos..self.pos + 8]);
-            let nv = u64::from_be_bytes(be) >> (64 - bits);
-            self.count += bits;
-            self.pos += (bits >> 3) as usize;
-            self.value |= nv << (shift & 7);
-        } else {
-            // Tail path: byte at a time until the window is full or data ends.
-            let bits_over = shift + 8 - (bytes_left * 8) as i32;
-            let mut loop_end = 0;
-            if bits_over >= 0 {
-                self.count += LOTS_OF_BITS;
-                loop_end = bits_over;
-            }
-            if bits_over < 0 || bytes_left > 0 {
-                while shift >= loop_end {
-                    self.count += 8;
-                    let byte = self.data.get(self.pos).copied().unwrap_or(0);
-                    self.pos += 1;
-                    self.value |= (byte as u64) << shift;
-                    shift -= 8;
-                }
-            }
+        (self.value, self.count, self.pos) = refill(self.data, self.pos, self.value, self.count);
+    }
+
+    /// Take the window into locals for a run of reads. A caller that keeps
+    /// them in registers writes the state back once, with [`Self::restore`],
+    /// instead of three stores and three loads per bool.
+    #[inline(always)]
+    pub(crate) fn window(&self) -> Window<'a> {
+        Window {
+            data: self.data,
+            pos: self.pos,
+            value: self.value,
+            count: self.count,
+            range: self.range,
         }
+    }
+
+    /// Put back the state a [`Window`] ran on to.
+    #[inline(always)]
+    pub(crate) fn restore(&mut self, w: Window<'a>) {
+        (self.pos, self.value, self.count, self.range) = (w.pos, w.value, w.count, w.range);
     }
 
     /// Decode one boolean with probability `prob` (1..=255 of 256).
@@ -163,6 +155,109 @@ impl<'a> BoolDecoder<'a> {
             v = (v << 1) | self.read_bool(128);
         }
         v
+    }
+}
+
+/// The refill itself, on values: the caller's window can then live in
+/// registers, since nothing takes its address. Returns `(value, count, pos)`.
+#[inline(never)]
+fn refill(data: &[u8], mut pos: usize, mut value: u64, mut count: i32) -> (u64, i32, usize) {
+    let mut shift = 64 - 8 - (count + 8); // = 48 - count
+    let rest = data.get(pos..).unwrap_or(&[]);
+    if let Some(be) = rest.first_chunk::<8>().filter(|_| rest.len() > 8) {
+        // Fast path: one 8-byte big-endian load.
+        let bits = (shift & !7) + 8;
+        let nv = u64::from_be_bytes(*be) >> (64 - bits);
+        count += bits;
+        pos += (bits >> 3) as usize;
+        value |= nv << (shift & 7);
+    } else {
+        // Tail path: byte at a time until the window is full or data ends.
+        let bytes_left = rest.len();
+        let bits_over = shift + 8 - (bytes_left * 8) as i32;
+        let mut loop_end = 0;
+        if bits_over >= 0 {
+            count += LOTS_OF_BITS;
+            loop_end = bits_over;
+        }
+        if bits_over < 0 || bytes_left > 0 {
+            while shift >= loop_end {
+                count += 8;
+                let byte = data.get(pos).copied().unwrap_or(0);
+                pos += 1;
+                value |= (byte as u64) << shift;
+                shift -= 8;
+            }
+        }
+    }
+    (value, count, pos)
+}
+
+/// A [`BoolDecoder`]'s state held by value (see [`BoolDecoder::window`]).
+pub(crate) struct Window<'a> {
+    data: &'a [u8],
+    pos: usize,
+    value: u64,
+    count: i32,
+    range: u32,
+}
+
+impl Window<'_> {
+    /// [`BoolDecoder::read_bool`], as a branch: each outcome updates the state
+    /// on its own side, so a caller that branches on the result pays for one
+    /// comparison and no selects.
+    #[inline(always)]
+    pub(crate) fn read(&mut self, prob: u8) -> bool {
+        if self.count < 0 {
+            (self.value, self.count, self.pos) =
+                refill(self.data, self.pos, self.value, self.count);
+        }
+        let split = 1 + (((self.range - 1) * prob as u32) >> 8);
+        let bigsplit = (split as u64) << 56;
+        if self.value >= bigsplit {
+            self.value -= bigsplit;
+            self.range -= split;
+            self.normalize();
+            true
+        } else {
+            self.range = split;
+            self.normalize();
+            false
+        }
+    }
+
+    /// `range` is 1..=255 here; shift the window until it is at least 128.
+    #[inline(always)]
+    fn normalize(&mut self) {
+        let s = 7 ^ (self.range | 1).ilog2();
+        self.range <<= s;
+        self.value <<= s;
+        self.count -= s as i32;
+    }
+
+    /// The sign of a coefficient: one bool at probability 128, returned
+    /// applied to `v`. A sign is a coin toss, so this one stays free of
+    /// branches.
+    #[inline(always)]
+    pub(crate) fn read_sign(&mut self, v: i32) -> i32 {
+        if self.count < 0 {
+            (self.value, self.count, self.pos) =
+                refill(self.data, self.pos, self.value, self.count);
+        }
+        // `range` is 128..=255, so `split` is 64..=128 and `range - split` is
+        // 64..=127: one step of renormalisation, or none at a split of 128.
+        let split = (self.range + 1) >> 1;
+        let bigsplit = (split as u64) << 56;
+        let neg = self.value >= bigsplit;
+        let range = if neg { self.range - split } else { split };
+        self.value -= if neg { bigsplit } else { 0 };
+        self.range = range;
+        self.normalize();
+        if neg {
+            -v
+        } else {
+            v
+        }
     }
 }
 
