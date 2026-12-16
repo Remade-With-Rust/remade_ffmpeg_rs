@@ -20,6 +20,7 @@
 //! out of range).
 
 use super::bits::BitReader;
+use super::floor::Posts;
 use super::residue::{split_classes, Class, Step};
 use crate::{Error, Result};
 
@@ -588,12 +589,7 @@ pub(crate) struct Floor1 {
     pub range: i32,
     /// Bits of the two endpoint values: `ilog(range - 1)`.
     pub ybits: u32,
-    pub x_list: Vec<u32>,
-    /// Per post `i >= 2`: the low / high neighbour indices (§7.2.4).
-    pub low: Vec<u8>,
-    pub high: Vec<u8>,
-    /// Post indices in ascending `x` order.
-    pub sorted: Vec<u8>,
+    pub posts: Posts,
 }
 
 pub(crate) enum Floor {
@@ -708,35 +704,8 @@ fn read_floor(br: &mut BitReader, books: &[Codebook], bs: (u8, u8)) -> Result<Fl
             if br.eop() {
                 return Err(eop_err("setup"));
             }
-            let mut sorted: Vec<u8> = (0..x_list.len() as u8).collect();
-            sorted.sort_by_key(|&i| x_list[i as usize]);
-            if sorted
-                .windows(2)
-                .any(|w| x_list[w[0] as usize] == x_list[w[1] as usize])
-            {
-                return Err(Error::invalid("vorbis setup: duplicate floor1 x value"));
-            }
-            // Neighbours: the closest earlier post below / above (first wins on
-            // ties, which cannot occur — x values are unique).
-            let mut low = vec![0u8; x_list.len()];
-            let mut high = vec![0u8; x_list.len()];
-            for i in 2..x_list.len() {
-                let x = x_list[i];
-                let (mut lo, mut hi) = (0usize, 1usize);
-                let (mut lx, mut hx) = (0u32, u32::MAX);
-                for (k, &xk) in x_list[..i].iter().enumerate() {
-                    if xk < x && xk >= lx {
-                        lo = k;
-                        lx = xk;
-                    }
-                    if xk > x && xk < hx {
-                        hi = k;
-                        hx = xk;
-                    }
-                }
-                low[i] = lo as u8;
-                high[i] = hi as u8;
-            }
+            let posts = Posts::new(&x_list)
+                .ok_or_else(|| Error::invalid("vorbis setup: duplicate floor1 x value"))?;
             let range = [256, 128, 86, 64][(multiplier - 1) as usize];
             Ok(Floor::One(Box::new(Floor1 {
                 partition_class,
@@ -747,10 +716,7 @@ fn read_floor(br: &mut BitReader, books: &[Codebook], bs: (u8, u8)) -> Result<Fl
                 multiplier,
                 range,
                 ybits: ilog((range - 1) as u64),
-                x_list,
-                low,
-                high,
-                sorted,
+                posts,
             })))
         }
         _ => Err(Error::invalid("vorbis setup: bad floor type")),

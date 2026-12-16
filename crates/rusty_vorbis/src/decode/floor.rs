@@ -25,7 +25,7 @@ pub(crate) enum FloorDecode {
     BadPacket,
 }
 
-/// Decode floor-1 post values into `y` (length >= `x_list.len()`).
+/// Decode floor-1 post values into `y` (length >= `posts.len()`).
 pub(crate) fn floor1_decode(
     fl: &Floor1,
     books: &[Codebook],
@@ -79,76 +79,149 @@ pub(crate) fn floor1_decode(
     FloorDecode::Used
 }
 
-/// lewton's `render_point`, with its release-mode wrapping semantics.
-#[inline]
-fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
+/// Where a floor's posts lie, with everything about their prediction that does
+/// not depend on the packet.
+pub(crate) struct Posts {
+    /// Posts `2..`, in stream order.
+    predicted: Vec<Post>,
+    /// `(x, post)` in ascending `x`: post 0 (at 0) first, post 1 (at the end of
+    /// the range, above every other) last.
+    order: Vec<(u32, u8)>,
+}
+
+struct Post {
+    /// The nearest earlier posts below and above (§7.2.4).
+    low: u8,
+    high: u8,
+    /// Distance to `low`, and between the two.
+    dx: u32,
+    adx: u32,
+    /// `dx / adx` as a fraction of `2^SHIFT`, rounded up.
+    slope: u64,
+    /// Bits of this post and of its two neighbours, see [`Posts::bit`].
+    marks: u64,
+}
+
+/// `(ady · slope) >> SHIFT == ady · dx / adx` for `ady < 256`, `dx < adx <=
+/// 2^15`: the excess is below `ady · dx / 2^SHIFT < 2^-17`, the distance from a
+/// quotient to the next integer at least `1 / adx >= 2^-15`.
+const SHIFT: u32 = 40;
+
+impl Posts {
+    /// `x_list`: 2..=65 positions, the first 0 and the second above all others.
+    /// `None` when two are equal.
+    pub(crate) fn new(x_list: &[u32]) -> Option<Posts> {
+        let mut order: Vec<(u32, u8)> = x_list.iter().copied().zip(0..).collect();
+        order.sort_unstable();
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        let predicted = (2..x_list.len())
+            .map(|i| {
+                let x = x_list[i];
+                let earlier = || (0..i).map(|k| (x_list[k], k));
+                let (below, low) = earlier().filter(|e| e.0 < x).max()?;
+                let (above, high) = earlier().filter(|e| e.0 > x).min()?;
+                let (dx, adx) = (x - below, above - below);
+                Some(Post {
+                    low: low as u8,
+                    high: high as u8,
+                    dx,
+                    adx,
+                    slope: (u64::from(dx) * (1 << SHIFT)).div_ceil(adx.into()),
+                    marks: Self::bit(&order, i) | Self::bit(&order, low) | Self::bit(&order, high),
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Posts { predicted, order })
+    }
+
+    /// A post's bit in a set: its place among the inner posts in ascending `x`.
+    /// The two outermost are in every curve and have none.
+    fn bit(order: &[(u32, u8)], post: usize) -> u64 {
+        let rank = order.iter().position(|&(_, i)| usize::from(i) == post);
+        match rank {
+            Some(r) if r > 0 && r + 1 < order.len() => 1 << (r - 1),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+/// lewton's `render_point` between `y0` and `y1`, with its release-mode wrapping
+/// semantics on values no valid packet has.
+#[inline(always)]
+fn predict(post: &Post, y0: u32, y1: u32) -> i32 {
     let dy = (y1 as i32).wrapping_sub(y0 as i32);
-    let adx = x1.wrapping_sub(x0);
     let ady = dy.wrapping_abs() as u32;
-    let err = ady.wrapping_mul(x.wrapping_sub(x0));
-    let off = err.checked_div(adx).unwrap_or(0);
-    if dy < 0 {
+    let off = if ady < 256 {
+        ((u64::from(ady) * post.slope) >> SHIFT) as u32
+    } else {
+        ady.wrapping_mul(post.dx) / post.adx
+    };
+    let y = if dy < 0 {
         y0.wrapping_sub(off)
     } else {
         y0.wrapping_add(off)
-    }
+    };
+    y as i32
 }
 
 /// Floor-1 curve synthesis multiplied into `spec` (up to `n/2` lines); `curve` is
 /// scratch of at least `spec.len() + PAD`.
 pub(crate) fn floor1_apply(fl: &Floor1, y: &[u32], curve: &mut [f32], spec: &mut [f32]) {
-    let np = fl.x_list.len();
     let range = fl.range;
-    let mut fy = [0u32; 65];
-    let mut step2 = [false; 65];
-    fy[0] = y[0];
-    fy[1] = y[1];
-    step2[0] = true;
-    step2[1] = true;
-    for i in 2..np {
-        let lo = fl.low[i] as usize;
-        let hi = fl.high[i] as usize;
-        let predicted =
-            render_point(fl.x_list[lo], fy[lo], fl.x_list[hi], fy[hi], fl.x_list[i]) as i32;
-        let val = y[i] as i32;
+    // 128 places, so that a masked index needs no bounds check.
+    let mut fy = [0u32; 128];
+    let at = |i: u8| usize::from(i & 127);
+    (fy[0], fy[1]) = (y[0], y[1]);
+    let mut used = 0u64;
+    for ((post, &val), i) in fl.posts.predicted.iter().zip(&y[2..]).zip(2u8..) {
+        let predicted = predict(post, fy[at(post.low)], fy[at(post.high)]);
+        let val = val as i32;
+        if val <= 0 {
+            fy[at(i)] = predicted as u32;
+            continue;
+        }
+        used |= post.marks;
         let highroom = range.wrapping_sub(predicted);
         let lowroom = predicted;
         let room = highroom.min(lowroom).wrapping_mul(2);
-        if val > 0 {
-            step2[lo] = true;
-            step2[hi] = true;
-            step2[i] = true;
-            fy[i] = if val >= room {
-                if highroom > lowroom {
-                    predicted.wrapping_add(val).wrapping_sub(lowroom)
-                } else {
-                    predicted
-                        .wrapping_sub(val)
-                        .wrapping_add(highroom)
-                        .wrapping_sub(1)
-                }
+        fy[at(i)] = if val >= room {
+            if highroom > lowroom {
+                predicted.wrapping_add(val).wrapping_sub(lowroom)
             } else {
-                let t = if val % 2 == 1 { -val - 1 } else { val };
-                predicted.wrapping_add(t >> 1)
-            } as u32;
+                predicted
+                    .wrapping_sub(val)
+                    .wrapping_add(highroom)
+                    .wrapping_sub(1)
+            }
         } else {
-            fy[i] = predicted as u32;
-        }
+            let t = if val % 2 == 1 { -val - 1 } else { val };
+            predicted.wrapping_add(t >> 1)
+        } as u32;
     }
-    for v in &mut fy[..np] {
-        *v = (*v).min(range as u32 - 1);
-    }
-    let mult = fl.multiplier as i32;
+    let order = &fl.posts.order[..];
+    let point = |rank: usize| {
+        let (x, i) = order[rank];
+        (
+            x,
+            fy[at(i)].min(range as u32 - 1) as i32 * fl.multiplier as i32,
+        )
+    };
     let mut points = [(0u32, 0i32); MAX_POINTS];
-    let mut n = 0;
-    for &s in &fl.sorted {
-        let s = s as usize;
-        if step2[s] {
-            points[n] = (fl.x_list[s], fy[s] as i32 * mult);
-            n += 1;
-        }
+    points[0] = point(0);
+    let mut n = 1;
+    while used != 0 {
+        points[n] = point(used.trailing_zeros() as usize + 1);
+        used &= used - 1;
+        n += 1;
     }
-    curve::render(&points[..n], spec.len(), curve);
+    points[n] = point(order.len() - 1);
+    curve::render(&points[..=n], spec.len(), curve);
     curve::scale(spec, curve);
 }
 
@@ -255,8 +328,7 @@ mod tests {
 
     /// lewton 0.10.2 `floor_one_curve_compute_amplitude` + `floor_one_curve_synthesis`,
     /// transcribed (O(n^2) neighbour search, full floor vector) as the oracle.
-    fn lewton_floor1(fl: &Floor1, y: &[u32], n: usize) -> Vec<f32> {
-        let x = &fl.x_list;
+    fn lewton_floor1(fl: &Floor1, x: &[u32], y: &[u32], n: usize) -> Vec<f32> {
         let low = |i: usize| -> (usize, u32) {
             let mut best: Option<(usize, u32)> = None;
             for (k, &v) in x[..i].iter().enumerate() {
@@ -352,29 +424,42 @@ mod tests {
             .collect()
     }
 
-    fn make_floor(x_list: Vec<u32>, multiplier: u32) -> Floor1 {
-        let n = x_list.len();
-        let mut sorted: Vec<u8> = (0..n as u8).collect();
-        sorted.sort_by_key(|&i| x_list[i as usize]);
-        let mut low = vec![0u8; n];
-        let mut high = vec![0u8; n];
-        for i in 2..n {
-            let (mut lo, mut hi, mut lx, mut hx) = (0, 1, 0, u32::MAX);
-            for k in 0..i {
-                let xk = x_list[k];
-                if xk < x_list[i] && xk >= lx {
-                    lo = k;
-                    lx = xk;
+    /// lewton's `render_point`.
+    fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
+        let dy = y1 as i32 - y0 as i32;
+        let off = dy.unsigned_abs() * (x - x0) / (x1 - x0);
+        if dy < 0 {
+            y0 - off
+        } else {
+            y0 + off
+        }
+    }
+
+    /// The reciprocal against the division it stands for: every distance the
+    /// header can code, over every height a valid packet has.
+    #[test]
+    fn prediction_matches_division() {
+        for adx in (2..600u32).chain((600..=1 << 15).step_by(if cfg!(miri) { 5003 } else { 97 })) {
+            for dx in [1, 2, adx / 3, adx / 2, adx - 1] {
+                if dx == 0 || dx >= adx {
+                    continue;
                 }
-                if xk > x_list[i] && xk < hx {
-                    hi = k;
-                    hx = xk;
+                let posts = Posts::new(&[0, adx, dx]).unwrap();
+                for ady in 0..256 {
+                    let want = ady * dx / adx;
+                    let up = predict(&posts.predicted[0], 0, ady);
+                    let down = predict(&posts.predicted[0], 255, 255 - ady);
+                    assert_eq!(
+                        (up, down),
+                        (want as i32, 255 - want as i32),
+                        "{ady}*{dx}/{adx}"
+                    );
                 }
             }
-            low[i] = lo as u8;
-            high[i] = hi as u8;
         }
-        let range = [256, 128, 86, 64][(multiplier - 1) as usize];
+    }
+
+    fn make_floor(x_list: &[u32], multiplier: u32) -> Floor1 {
         Floor1 {
             partition_class: Vec::new(),
             class_dims: [0; 16],
@@ -382,12 +467,9 @@ mod tests {
             class_masterbook: [0; 16],
             subclass_books: [[-1; 8]; 16],
             multiplier,
-            range,
+            range: [256, 128, 86, 64][(multiplier - 1) as usize],
             ybits: 8,
-            x_list,
-            low,
-            high,
-            sorted,
+            posts: Posts::new(x_list).unwrap(),
         }
     }
 
@@ -411,10 +493,10 @@ mod tests {
                 }
             }
             let mult = 1 + next(4) as u32;
-            let fl = make_floor(xs, mult);
+            let fl = make_floor(&xs, mult);
             let range = fl.range as u64;
             // Values within the legal coded range (no wrap-around).
-            let y: Vec<u32> = (0..fl.x_list.len())
+            let y: Vec<u32> = (0..xs.len())
                 .map(|i| {
                     if i < 2 {
                         next(range) as u32
@@ -424,11 +506,11 @@ mod tests {
                 })
                 .collect();
             let n = [16usize, 32, 64, 128, 1024][next(5) as usize];
-            let want = lewton_floor1(&fl, &y, n);
+            let want = lewton_floor1(&fl, &xs, &y, n);
             let mut spec = vec![1.0f32; n];
             let mut curve = vec![0.0; n + curve::PAD];
             floor1_apply(&fl, &y, &mut curve, &mut spec);
-            assert_eq!(spec, want, "case {case}: x={:?} y={y:?} n={n}", fl.x_list);
+            assert_eq!(spec, want, "case {case}: x={:?} y={y:?} n={n}", xs);
         }
     }
 }
