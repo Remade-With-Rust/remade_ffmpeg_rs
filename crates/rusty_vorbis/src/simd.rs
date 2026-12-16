@@ -23,3 +23,18 @@ macro_rules! with_avx {
     };
 }
 pub(crate) use with_avx;
+
+/// `s` as arrays of `N`, without the remainder.
+#[inline(always)]
+pub(crate) fn as_blocks<T: Copy, const N: usize>(s: &[T]) -> &[[T; N]] {
+    // SAFETY: `[T; N]` has the layout of `N` consecutive `T`, and the blocks
+    // cover at most `s.len()` of them.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len() / N) }
+}
+
+/// Mutable [`as_blocks`].
+#[inline(always)]
+pub(crate) fn as_blocks_mut<T: Copy, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
+    // SAFETY: as in `as_blocks`; the borrow is exclusive.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len() / N) }
+}

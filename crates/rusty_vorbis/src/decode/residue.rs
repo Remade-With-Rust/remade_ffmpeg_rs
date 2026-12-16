@@ -11,6 +11,7 @@
 use super::bits::BitReader;
 use super::header::{Codebook, Residue};
 use super::prof;
+use crate::simd::as_blocks;
 
 /// The packet is undecodable (classbook with zero dimensions).
 pub(crate) struct BadPacket;
@@ -38,7 +39,7 @@ fn partition_vectors<const D: usize, const CHECK_END: bool>(
 ) -> bool {
     let mut r = *br;
     let first = book.first_level();
-    let rows = as_rows::<D>(&book.vq);
+    let rows = as_blocks::<_, D>(&book.vq);
     for dst in v.chunks_exact_mut(D) {
         let e = book.decode_with(first, &mut r) as usize;
         prof::count(prof::EV_CODEWORDS, 1);
@@ -51,14 +52,6 @@ fn partition_vectors<const D: usize, const CHECK_END: bool>(
     }
     *br = r;
     false
-}
-
-/// `vq` as rows of `D` (a remainder, which no book has, is left out).
-#[inline(always)]
-fn as_rows<const D: usize>(vq: &[f32]) -> &[[f32; D]] {
-    // SAFETY: `[f32; D]` has the layout of `D` consecutive `f32`, and the rows
-    // cover at most `vq.len()` of them.
-    unsafe { std::slice::from_raw_parts(vq.as_ptr().cast(), vq.len() / D) }
 }
 
 #[inline(always)]

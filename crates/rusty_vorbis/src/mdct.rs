@@ -6,6 +6,7 @@
 //! reconstructs the input. lewton's IMDCT is an *unnormalized* DCT-IV + unfold, so the
 //! forward transform carries the `2/M` normalization (verified by the round-trip test).
 
+use crate::simd::{as_blocks, as_blocks_mut, with_avx};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -94,39 +95,9 @@ pub fn window_bounds(n: usize, prev_long: bool, next_long: bool) -> (usize, usiz
 }
 
 /// In-place radix-2 Cooley–Tukey FFT (forward, `exp(-i2πkn/N)`) of data already in bit-reversed
-/// order; `re.len()` must be a power of two and equal `im.len()`. Pure in-house `f64` — the fast
-/// MDCT's engine. Walks precomputed per-stage twiddles (`tw_c`/`tw_s`, flattened over stages), so a
-/// transform is pure multiply-add.
-#[inline]
-fn butterflies(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
-    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-    if have_avx() {
-        // SAFETY: AVX was detected; the function has no other requirement.
-        return unsafe { butterflies_avx(re, im, tw_c, tw_s) };
-    }
-    butterfly_stages(re, im, tw_c, tw_s);
-}
-
-/// Whether the AVX builds of the transform's loops may run.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-fn have_avx() -> bool {
-    static AVX: OnceLock<bool> = OnceLock::new();
-    *AVX.get_or_init(|| std::arch::is_x86_feature_detected!("avx"))
-}
-
-/// [`butterfly_stages`] compiled for AVX: the same safe loop, four lanes instead of two. Rust never
-/// fuses or reorders floating-point operations, so it rounds as the portable build does.
-///
-/// # Safety
-/// AVX must be available.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[target_feature(enable = "avx")]
-unsafe fn butterflies_avx(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
-    butterfly_stages(re, im, tw_c, tw_s);
-}
-
-// The body must inline into the `#[target_feature]` build for that build to mean anything.
-#[inline(always)]
+/// order; `re.len()` must be a power of two and equal `im.len()`. Walks precomputed per-stage
+/// twiddles (`tw_c`/`tw_s`, flattened over stages), so a transform is pure multiply-add. The plain
+/// form of what [`transform`] does in blocks of four; small sizes and the tests use it.
 fn butterfly_stages(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
     let n = re.len();
     let (mut tw_c, mut tw_s) = (tw_c, tw_s);
@@ -240,23 +211,290 @@ pub fn mdct_forward(xw: &[f32]) -> Vec<f32> {
             &owned
         }
     };
-    let mut out = Vec::with_capacity(l);
+    let mut out = vec![0.0; l];
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.resize(2 * m, 0.0);
         let (re, im) = scratch.split_at_mut(m);
-        fold_and_rotate(xw, tw, re, im);
-        butterflies(re, im, &tw.fft_c, &tw.fft_s);
-        // Post-rotate W = V·e^{-iπp/L}; X[2p]=Re(W), X[L-1-2p]=-Im(W); output scaled ×(2/M). Written
-        // in output order: the even line of pair `p` with the odd one of `m - 1 - p`.
-        let scale = 2.0 / l as f64;
-        let points = re.iter().zip(&*im).zip(tw.post_c.iter().zip(&tw.post_s));
-        for (((vr, vi), (c, s)), ((ur, ui), (uc, us))) in points.clone().zip(points.rev()) {
-            let even = (scale * (vr * c + vi * s)) as f32;
-            let odd = (scale * (ur * us - ui * uc)) as f32;
-            out.extend_from_slice(&[even, odd]);
+        if m >= 16 {
+            transform(xw, tw, re, im, &mut out);
+        } else {
+            transform_plain(xw, tw, re, im, &mut out);
         }
     });
     out
+}
+
+/// Fold, rotate, FFT, rotate, one value at a time.
+fn transform_plain(xw: &[f32], tw: &MdctTwiddles, re: &mut [f64], im: &mut [f64], out: &mut [f32]) {
+    fold_and_rotate(xw, tw, re, im);
+    butterfly_stages(re, im, &tw.fft_c, &tw.fft_s);
+    // Post-rotate W = V·e^{-iπp/L}; X[2p]=Re(W), X[L-1-2p]=-Im(W); output scaled ×(2/M). Written
+    // in output order: the even line of pair `p` with the odd one of `m - 1 - p`.
+    let scale = 2.0 / out.len() as f64;
+    let points = re.iter().zip(&*im).zip(tw.post_c.iter().zip(&tw.post_s));
+    let pairs = points.clone().zip(points.rev());
+    for (o, (((vr, vi), (c, s)), ((ur, ui), (uc, us)))) in out.chunks_exact_mut(2).zip(pairs) {
+        o[0] = (scale * (vr * c + vi * s)) as f32;
+        o[1] = (scale * (ur * us - ui * uc)) as f32;
+    }
+}
+
+/// Four neighbouring values.
+type Quad = [f64; 4];
+
+/// Four complex points, real and imaginary parts.
+type Points = (Quad, Quad);
+
+/// `f` in each lane.
+#[inline(always)]
+fn lanes(f: impl Fn(usize) -> f64) -> Quad {
+    std::array::from_fn(f)
+}
+
+/// `(a + b·w, a - b·w)`.
+#[inline(always)]
+fn butterfly(a: Points, b: Points, w: Points) -> (Points, Points) {
+    let tr = lanes(|i| w.0[i] * b.0[i] - w.1[i] * b.1[i]);
+    let ti = lanes(|i| w.0[i] * b.1[i] + w.1[i] * b.0[i]);
+    let sum = (lanes(|i| a.0[i] + tr[i]), lanes(|i| a.1[i] + ti[i]));
+    let dif = (lanes(|i| a.0[i] - tr[i]), lanes(|i| a.1[i] - ti[i]));
+    (sum, dif)
+}
+
+/// [`transform_plain`] for `re.len() >= 16`, four lanes wide: the same products and sums, so the
+/// same bits. The fold, the bit reversal and the first two FFT stages are one walk, and the later
+/// stages go two at a time, so a point is loaded and stored about half as often.
+fn transform(xw: &[f32], tw: &MdctTwiddles, re: &mut [f64], im: &mut [f64], out: &mut [f32]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx") {
+        // SAFETY: AVX was just detected, and the lengths are what `first_pass_avx` asserts.
+        unsafe { first_pass_avx(xw, tw, re, im) };
+        later_passes(re, im, tw, out);
+        return;
+    }
+    first_pass(xw, tw, re, im);
+    later_passes(re, im, tw, out);
+}
+
+with_avx!(
+    fn later_passes = later_passes_body(
+        re: &mut [f64],
+        im: &mut [f64],
+        tw: &MdctTwiddles,
+        out: &mut [f32]
+    )
+);
+
+#[inline(always)]
+fn later_passes_body(re: &mut [f64], im: &mut [f64], tw: &MdctTwiddles, out: &mut [f32]) {
+    late_stages(re, im, &tw.fft_c[3..], &tw.fft_s[3..]);
+    post_rotate(re, im, tw, out);
+}
+
+/// [`first_pass`] in AVX: the compiler takes its lanes apart again.
+///
+/// # Safety
+/// AVX must be available. The lengths are asserted.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn first_pass_avx(xw: &[f32], tw: &MdctTwiddles, re: &mut [f64], im: &mut [f64]) {
+    use std::arch::x86_64::*;
+    let m = re.len();
+    // Every access below is within `4 * m` samples, `m` rotations and `m` points: `k + 4 <= m / 2`,
+    // and `place` holds multiples of 4 below `m` for indices below `m / 4`.
+    assert!(m >= 16 && m.is_power_of_two() && xw.len() == 4 * m && im.len() == m);
+    assert!(tw.pre_c.len() == m && tw.pre_s.len() == m && tw.place.len() == m);
+    assert!(tw.fft_c.len() >= 3 && tw.fft_s.len() >= 3);
+    let (a, pre_c, pre_s) = (xw.as_ptr(), tw.pre_c.as_ptr(), tw.pre_s.as_ptr());
+    let (b, c, d) = (a.add(m), a.add(2 * m), a.add(3 * m));
+    // Samples `2k, 2k + 2, ..` from the front, and `m - 1 - 2k, m - 3 - 2k, ..` from the back.
+    let front = |x: *const f32, k: usize| {
+        let (lo, hi) = (_mm_loadu_ps(x.add(2 * k)), _mm_loadu_ps(x.add(2 * k + 4)));
+        _mm256_cvtps_pd(_mm_shuffle_ps::<0b10_00_10_00>(lo, hi))
+    };
+    let back = |x: *const f32, k: usize| {
+        let x = x.add(m - 8 - 2 * k);
+        let (lo, hi) = (_mm_loadu_ps(x), _mm_loadu_ps(x.add(4)));
+        _mm256_cvtps_pd(_mm_shuffle_ps::<0b01_11_01_11>(hi, lo))
+    };
+    let minus = _mm256_set1_pd(-0.0);
+    let minus_sum = |x, y| _mm256_sub_pd(_mm256_xor_pd(x, minus), y);
+    let rotate = |yr, yi, p: usize| {
+        let (c, s) = (_mm256_loadu_pd(pre_c.add(p)), _mm256_loadu_pd(pre_s.add(p)));
+        (
+            _mm256_add_pd(_mm256_mul_pd(yr, c), _mm256_mul_pd(yi, s)),
+            _mm256_sub_pd(_mm256_mul_pd(yi, c), _mm256_mul_pd(yr, s)),
+        )
+    };
+    let first = |k: usize| {
+        let yr = minus_sum(back(c, k), front(d, k));
+        rotate(yr, _mm256_sub_pd(back(a, k), front(b, k)), k)
+    };
+    let second = |k: usize| {
+        let yr = _mm256_sub_pd(front(a, k), back(b, k));
+        rotate(yr, minus_sum(front(c, k), back(d, k)), m / 2 + k)
+    };
+    let butterfly = |a: (__m256d, __m256d), b: (__m256d, __m256d), w: (__m256d, __m256d)| {
+        let tr = _mm256_sub_pd(_mm256_mul_pd(w.0, b.0), _mm256_mul_pd(w.1, b.1));
+        let ti = _mm256_add_pd(_mm256_mul_pd(w.0, b.1), _mm256_mul_pd(w.1, b.0));
+        let sum = (_mm256_add_pd(a.0, tr), _mm256_add_pd(a.1, ti));
+        (sum, (_mm256_sub_pd(a.0, tr), _mm256_sub_pd(a.1, ti)))
+    };
+    let twiddle = |i: usize| (_mm256_set1_pd(tw.fft_c[i]), _mm256_set1_pd(tw.fft_s[i]));
+    let (w0, w1, w2) = (twiddle(0), twiddle(1), twiddle(2));
+    let store_columns = |r: [__m256d; 4], places: &[u16; 4], to: *mut f64| {
+        let (lo0, hi0) = (
+            _mm256_unpacklo_pd(r[0], r[1]),
+            _mm256_unpackhi_pd(r[0], r[1]),
+        );
+        let (lo1, hi1) = (
+            _mm256_unpacklo_pd(r[2], r[3]),
+            _mm256_unpackhi_pd(r[2], r[3]),
+        );
+        let at = |i: usize| to.add(usize::from(places[i]));
+        _mm256_storeu_pd(at(0), _mm256_permute2f128_pd::<0x20>(lo0, lo1));
+        _mm256_storeu_pd(at(1), _mm256_permute2f128_pd::<0x20>(hi0, hi1));
+        _mm256_storeu_pd(at(2), _mm256_permute2f128_pd::<0x31>(lo0, lo1));
+        _mm256_storeu_pd(at(3), _mm256_permute2f128_pd::<0x31>(hi0, hi1));
+    };
+    for (q, places) in as_blocks::<_, 4>(&tw.place[..m / 4]).iter().enumerate() {
+        let r = 4 * q;
+        let (p0, p1) = butterfly(first(r), second(r), w0);
+        let (p2, p3) = butterfly(first(r + m / 4), second(r + m / 4), w0);
+        let (o0, o2) = butterfly(p0, p2, w1);
+        let (o1, o3) = butterfly(p1, p3, w2);
+        store_columns([o0.0, o1.0, o2.0, o3.0], places, re.as_mut_ptr());
+        store_columns([o0.1, o1.1, o2.1, o3.1], places, im.as_mut_ptr());
+    }
+}
+
+/// [`fold_and_rotate`] and the stages of half-length 1 and 2. Point `r` and those a quarter, a half
+/// and three quarters further on make up one block of four FFT inputs, so four neighbouring `r` are
+/// four such blocks side by side, and a transpose puts each in its place.
+#[inline(always)]
+fn first_pass(xw: &[f32], tw: &MdctTwiddles, re: &mut [f64], im: &mut [f64]) {
+    let m = re.len();
+    let (ab, cd) = xw.split_at(2 * m);
+    let ((a, b), (c, d)) = (ab.split_at(m), cd.split_at(m));
+    // Samples `2k, 2k + 2, ..` from the front, and `m - 1 - 2k, m - 3 - 2k, ..` from the back.
+    let front = |x: &[f32], k: usize| {
+        let x: [f32; 8] = x[2 * k..2 * k + 8].try_into().expect("eight");
+        lanes(|i| f64::from(x[2 * i]))
+    };
+    let back = |x: &[f32], k: usize| {
+        let x: [f32; 8] = x[m - 8 - 2 * k..m - 2 * k].try_into().expect("eight");
+        lanes(|i| f64::from(x[7 - 2 * i]))
+    };
+    let (pre_c, pre_s) = (as_blocks::<_, 4>(&tw.pre_c), as_blocks::<_, 4>(&tw.pre_s));
+    let rotate = |yr: Quad, yi: Quad, p: usize| {
+        let (c, s) = (pre_c[p / 4], pre_s[p / 4]);
+        let r = lanes(|i| yr[i] * c[i] + yi[i] * s[i]);
+        (r, lanes(|i| yi[i] * c[i] - yr[i] * s[i]))
+    };
+    // Points `p = k..` and `p = m/2 + k..` (see `fold_and_rotate`).
+    let first = |k: usize| {
+        let (c, d, a, b) = (back(c, k), front(d, k), back(a, k), front(b, k));
+        rotate(lanes(|i| -c[i] - d[i]), lanes(|i| a[i] - b[i]), k)
+    };
+    let second = |k: usize| {
+        let (a, b, c, d) = (front(a, k), back(b, k), front(c, k), back(d, k));
+        rotate(lanes(|i| a[i] - b[i]), lanes(|i| -c[i] - d[i]), m / 2 + k)
+    };
+    let twiddle = |i: usize| ([tw.fft_c[i]; 4], [tw.fft_s[i]; 4]);
+    let (w0, w1, w2) = (twiddle(0), twiddle(1), twiddle(2));
+    for (q, places) in as_blocks::<_, 4>(&tw.place[..m / 4]).iter().enumerate() {
+        let r = 4 * q;
+        let (p0, p1) = butterfly(first(r), second(r), w0);
+        let (p2, p3) = butterfly(first(r + m / 4), second(r + m / 4), w0);
+        let (o0, o2) = butterfly(p0, p2, w1);
+        let (o1, o3) = butterfly(p1, p3, w2);
+        store_columns([o0.0, o1.0, o2.0, o3.0], places, re);
+        store_columns([o0.1, o1.1, o2.1, o3.1], places, im);
+    }
+}
+
+/// Column `i` of `rows` to `to[places[i]..][..4]`.
+#[inline(always)]
+fn store_columns(rows: [Quad; 4], places: &[u16; 4], to: &mut [f64]) {
+    for (i, &at) in places.iter().enumerate() {
+        let column = lanes(|j| rows[j][i]);
+        to[usize::from(at)..][..4].copy_from_slice(&column);
+    }
+}
+
+/// The FFT stages from half-length 4 up; the twiddles start there too.
+#[inline(always)]
+fn late_stages(re: &mut [f64], im: &mut [f64], mut tw_c: &[f64], mut tw_s: &[f64]) {
+    let n = re.len();
+    let mut half = 4;
+    while 2 * half < n {
+        let h = half / 4; // in blocks of four
+        let (w_c, w_s) = (&as_blocks::<_, 4>(tw_c)[..h], &as_blocks::<_, 4>(tw_s)[..h]);
+        let next_c = as_blocks::<_, 4>(&tw_c[half..]).split_at(h);
+        let next_s = as_blocks::<_, 4>(&tw_s[half..]).split_at(h);
+        let (u_c, v_c) = (next_c.0, &next_c.1[..h]);
+        let (u_s, v_s) = (next_s.0, &next_s.1[..h]);
+        let blocks = as_blocks_mut::<_, 4>(re).chunks_exact_mut(4 * h);
+        for (re, im) in blocks.zip(as_blocks_mut::<_, 4>(im).chunks_exact_mut(4 * h)) {
+            let [ar, br, cr, dr] = quarters(re, h);
+            let [ai, bi, ci, di] = quarters(im, h);
+            for j in 0..h {
+                let w = (w_c[j], w_s[j]);
+                let (a, b) = butterfly((ar[j], ai[j]), (br[j], bi[j]), w);
+                let (c, d) = butterfly((cr[j], ci[j]), (dr[j], di[j]), w);
+                let (a, c) = butterfly(a, c, (u_c[j], u_s[j]));
+                let (b, d) = butterfly(b, d, (v_c[j], v_s[j]));
+                ((ar[j], ai[j]), (br[j], bi[j])) = (a, b);
+                ((cr[j], ci[j]), (dr[j], di[j])) = (c, d);
+            }
+        }
+        (tw_c, tw_s) = (&tw_c[3 * half..], &tw_s[3 * half..]);
+        half *= 4;
+    }
+    if half < n {
+        let h = half / 4;
+        let (w_c, w_s) = (&as_blocks::<_, 4>(tw_c)[..h], &as_blocks::<_, 4>(tw_s)[..h]);
+        let (ar, br) = as_blocks_mut::<_, 4>(re).split_at_mut(h);
+        let (ai, bi) = as_blocks_mut::<_, 4>(im).split_at_mut(h);
+        let (ai, br, bi) = (&mut ai[..h], &mut br[..h], &mut bi[..h]);
+        for j in 0..h {
+            let (a, b) = butterfly((ar[j], ai[j]), (br[j], bi[j]), (w_c[j], w_s[j]));
+            ((ar[j], ai[j]), (br[j], bi[j])) = (a, b);
+        }
+    }
+}
+
+/// `s` in four parts of `h`.
+#[inline(always)]
+fn quarters(s: &mut [Quad], h: usize) -> [&mut [Quad]; 4] {
+    let (a, rest) = s.split_at_mut(h);
+    let (b, rest) = rest.split_at_mut(h);
+    let (c, d) = rest.split_at_mut(h);
+    [a, b, c, &mut d[..h]]
+}
+
+/// The last step of [`transform_plain`].
+#[inline(always)]
+fn post_rotate(re: &[f64], im: &[f64], tw: &MdctTwiddles, out: &mut [f32]) {
+    let scale = 2.0 / out.len() as f64;
+    let (re, im) = (as_blocks::<_, 4>(re), as_blocks::<_, 4>(im));
+    let (post_c, post_s) = (as_blocks::<_, 4>(&tw.post_c), as_blocks::<_, 4>(&tw.post_s));
+    let points = re.iter().zip(im).zip(post_c.iter().zip(post_s));
+    let pairs = points.clone().zip(points.rev());
+    let outs = as_blocks_mut::<_, 8>(out).iter_mut();
+    for (o, (((vr, vi), (c, s)), ((ur, ui), (uc, us)))) in outs.zip(pairs) {
+        let even: [f32; 4] =
+            std::array::from_fn(|i| (scale * (vr[i] * c[i] + vi[i] * s[i])) as f32);
+        let odd: [f32; 4] =
+            std::array::from_fn(|i| (scale * (ur[i] * us[i] - ui[i] * uc[i])) as f32);
+        *o = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                even[i / 2]
+            } else {
+                odd[3 - i / 2]
+            }
+        });
+    }
 }
 
 thread_local! {
@@ -359,6 +597,32 @@ mod tests {
                     (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
                     "bs={bs}: {a} vs {b}"
                 );
+            }
+        }
+    }
+
+    /// The four-lane transform against the plain one, bit for bit, zeros of both signs included.
+    #[test]
+    fn transform_matches_plain() {
+        for n in [64usize, 128, 256, 1024, 2048, 4096] {
+            for coded in [n, n / 3, 1, 0] {
+                let xw: Vec<f32> = (0..n)
+                    .map(|i| match (i * 7919 + 13) % 1009 {
+                        _ if i >= coded => 0.0,
+                        v if v % 11 == 0 => -0.0,
+                        v => v as f32 / 504.0 - 1.0,
+                    })
+                    .collect();
+                let tw = MdctTwiddles::build(n);
+                let (mut re, mut im) = (vec![0.0; n / 4], vec![0.0; n / 4]);
+                let (mut got, mut want) = (vec![0.0; n / 2], vec![0.0; n / 2]);
+                transform(&xw, &tw, &mut re, &mut im, &mut got);
+                transform_plain(&xw, &tw, &mut re, &mut im, &mut want);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "n={n} coded={coded}");
+                first_pass(&xw, &tw, &mut re, &mut im);
+                later_passes_body(&mut re, &mut im, &tw, &mut got);
+                assert_eq!(bits(&got), bits(&want), "portable, n={n} coded={coded}");
             }
         }
     }
