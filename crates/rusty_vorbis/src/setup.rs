@@ -423,8 +423,10 @@ impl Codebook {
     pub fn quantize_vector(&self, vector: &[f32], lambda: f32) -> u32 {
         let dim = self.dimensions as usize;
         let vector = &vector[..dim];
-        if self.lattice.is_none() && vector.iter().all(|x| x.abs() < self.zero_radius) {
-            return self.used_entry[0]; // the all-zero entry: what a non-zero radius promises
+        if vector.iter().all(|x| x.abs() < self.zero_radius) {
+            // The all-zero entry, which a non-zero radius promises is the first one used (and a
+            // lattice uses every entry).
+            return self.used_entry.first().copied().unwrap_or(0);
         }
         if let (Some(grid), &[x0, x1]) = (&self.grid, vector) {
             return grid.search([x0, x1], lambda, lambda * f32::from(self.min_len));
