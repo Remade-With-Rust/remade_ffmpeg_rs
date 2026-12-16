@@ -7,6 +7,7 @@
 //! forward transform carries the `2/M` normalization (verified by the round-trip test).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::f32::consts::PI;
 use std::f64::consts::PI as PI64;
 use std::sync::OnceLock;
@@ -92,29 +93,10 @@ pub fn window_bounds(n: usize, prev_long: bool, next_long: bool) -> (usize, usiz
     (lws, rws)
 }
 
-/// In-place radix-2 Cooley–Tukey FFT (forward, `exp(-i2πkn/N)`); `re.len()` must be a power of
-/// two and equal `im.len()`. Pure in-house `f64` — the fast MDCT's engine. Uses precomputed
-/// per-stage twiddles (`tw_c`/`tw_s`, flattened over stages) so a transform is pure multiply-add.
-fn fft(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
-    let n = re.len();
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    butterflies(re, im, tw_c, tw_s);
-}
-
-/// The butterfly stages of [`fft`], walking the flattened per-stage twiddle tables.
+/// In-place radix-2 Cooley–Tukey FFT (forward, `exp(-i2πkn/N)`) of data already in bit-reversed
+/// order; `re.len()` must be a power of two and equal `im.len()`. Pure in-house `f64` — the fast
+/// MDCT's engine. Walks precomputed per-stage twiddles (`tw_c`/`tw_s`, flattened over stages), so a
+/// transform is pure multiply-add.
 #[inline]
 fn butterflies(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]
@@ -179,6 +161,8 @@ struct MdctTwiddles {
     post_s: Vec<f64>,
     fft_c: Vec<f64>,
     fft_s: Vec<f64>,
+    /// Where point `p` goes in the FFT's input: its index with the bits reversed.
+    place: Vec<u16>,
 }
 
 impl MdctTwiddles {
@@ -210,7 +194,10 @@ impl MdctTwiddles {
             }
             len <<= 1;
         }
+        let bits = m.trailing_zeros();
+        let place = (0..m as u32).map(|p| (p.reverse_bits() >> (32 - bits)) as u16);
         MdctTwiddles {
+            place: place.collect(),
             pre_c,
             pre_s,
             post_c,
@@ -242,7 +229,7 @@ fn mdct_twiddles(n: usize) -> Option<&'static MdctTwiddles> {
 pub fn mdct_forward(xw: &[f32]) -> Vec<f32> {
     let n = xw.len();
     let (l, m) = (n / 2, n / 4);
-    if n < 4 {
+    if n < 8 {
         return mdct_direct_f64(xw);
     }
     let owned;
@@ -253,32 +240,60 @@ pub fn mdct_forward(xw: &[f32]) -> Vec<f32> {
             &owned
         }
     };
-    // TDAC fold xw[0..N] → y[mm] (computed on the fly), for the two indices each p needs.
-    let (l2, l32) = (l / 2, 3 * l / 2);
-    let fold = |mm: usize| -> f64 {
-        if mm < l2 {
-            -(xw[l32 - 1 - mm] as f64) - (xw[mm + l32] as f64)
-        } else {
-            (xw[mm - l2] as f64) - (xw[l32 - 1 - mm] as f64)
+    let mut out = Vec::with_capacity(l);
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.resize(2 * m, 0.0);
+        let (re, im) = scratch.split_at_mut(m);
+        fold_and_rotate(xw, tw, re, im);
+        butterflies(re, im, &tw.fft_c, &tw.fft_s);
+        // Post-rotate W = V·e^{-iπp/L}; X[2p]=Re(W), X[L-1-2p]=-Im(W); output scaled ×(2/M). Written
+        // in output order: the even line of pair `p` with the odd one of `m - 1 - p`.
+        let scale = 2.0 / l as f64;
+        let points = re.iter().zip(&*im).zip(tw.post_c.iter().zip(&tw.post_s));
+        for (((vr, vi), (c, s)), ((ur, ui), (uc, us))) in points.clone().zip(points.rev()) {
+            let even = (scale * (vr * c + vi * s)) as f32;
+            let odd = (scale * (ur * us - ui * uc)) as f32;
+            out.extend_from_slice(&[even, odd]);
         }
-    };
-    // Pack + pre-rotate into M complex: v[p] = (y[2p] + i·y[L-1-2p])·e^{-iπ(4p+1)/4L}.
-    let (mut re, mut im) = (vec![0f64; m], vec![0f64; m]);
-    for p in 0..m {
-        let (yr, yi) = (fold(2 * p), fold(l - 1 - 2 * p));
-        re[p] = yr * tw.pre_c[p] + yi * tw.pre_s[p];
-        im[p] = yi * tw.pre_c[p] - yr * tw.pre_s[p];
-    }
-    fft(&mut re, &mut im, &tw.fft_c, &tw.fft_s);
-    // Post-rotate W = V·e^{-iπp/L}; X[2p]=Re(W), X[L-1-2p]=-Im(W); output scaled ×(2/M).
-    let scale = 2.0 / l as f64;
-    let mut out = vec![0.0f32; l];
-    for p in 0..m {
-        let (vr, vi) = (re[p], im[p]);
-        out[2 * p] = (scale * (vr * tw.post_c[p] + vi * tw.post_s[p])) as f32;
-        out[l - 1 - 2 * p] = (scale * (vr * tw.post_s[p] - vi * tw.post_c[p])) as f32;
-    }
+    });
     out
+}
+
+thread_local! {
+    /// The FFT's working storage (real parts, then imaginary), kept between transforms.
+    static SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// TDAC-fold the N windowed samples to L = N/2 and pack them into M = N/4 complex points with the
+/// pre-rotation `v[p] = (y[2p] + i·y[L-1-2p])·e^{-iπ(4p+1)/4L}`, each stored where the FFT wants it.
+///
+/// With the input in quarters `a b c d`, the fold is `y = [-c_r - d, a - b_r]` (`_r` reversed), so
+/// points in the first half of `p` read `c`, `d` / `a`, `b` and those in the second half read `a`,
+/// `b` / `c`, `d`: two straight loops, without a test per sample.
+fn fold_and_rotate(xw: &[f32], tw: &MdctTwiddles, re: &mut [f64], im: &mut [f64]) {
+    let m = re.len();
+    let (ab, cd) = xw.split_at(xw.len() / 2);
+    let ((a, b), (c, d)) = (ab.split_at(m), cd.split_at(m));
+    let rotation = tw.pre_c.iter().zip(&tw.pre_s).zip(&tw.place);
+    let mut store = |yr: f64, yi: f64, ((cos, sin), at): ((&f64, &f64), &u16)| {
+        let at = usize::from(*at) & (m - 1);
+        re[at] = yr * cos + yi * sin;
+        im[at] = yi * cos - yr * sin;
+    };
+    let first = c.rchunks_exact(2).zip(d.chunks_exact(2));
+    let first = first.zip(a.rchunks_exact(2).zip(b.chunks_exact(2)));
+    for (((c, d), (a, b)), r) in first.zip(rotation.clone()) {
+        let yr = -f64::from(c[1]) - f64::from(d[0]);
+        let yi = f64::from(a[1]) - f64::from(b[0]);
+        store(yr, yi, r);
+    }
+    let second = a.chunks_exact(2).zip(b.rchunks_exact(2));
+    let second = second.zip(c.chunks_exact(2).zip(d.rchunks_exact(2)));
+    for (((a, b), (c, d)), r) in second.zip(rotation.skip(m / 2)) {
+        let yr = f64::from(a[0]) - f64::from(b[1]);
+        let yi = -f64::from(c[0]) - f64::from(d[1]);
+        store(yr, yi, r);
+    }
 }
 
 /// Direct O(N²) MDCT in `f64` — the tiny-size (`N<4`) fallback the FFT path can't handle.
