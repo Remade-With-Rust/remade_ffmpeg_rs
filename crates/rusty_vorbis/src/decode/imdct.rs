@@ -240,8 +240,13 @@ impl Radix2Fft {
 /// Unscaled power-of-two DCT-IV: `out[m] = Σ x[k]·cos(π/L·(m+½)(k+½))`.
 pub(crate) struct Dct4 {
     l: usize,
+    /// `e^{-iθ_p} = [cos θ_p, -sin θ_p]`.
     pre: Vec<[f32; 2]>,
+    /// `[cos φ_p, sin φ_p]`.
     post: Vec<[f32; 2]>,
+    /// `[-sin φ_p, -cos φ_p]`: what the imaginary part is multiplied by.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    post_im: Vec<[f32; 2]>,
     fft: Radix2Fft,
 }
 
@@ -253,10 +258,10 @@ impl Dct4 {
         let pre = (0..m)
             .map(|p| {
                 let th = PI * (4.0 * p as f64 + 1.0) / (4.0 * l as f64);
-                [th.cos() as f32, th.sin() as f32]
+                [th.cos() as f32, -th.sin() as f32]
             })
             .collect();
-        let post = (0..m)
+        let post: Vec<[f32; 2]> = (0..m)
             .map(|p| {
                 let ph = PI * p as f64 / l as f64;
                 [ph.cos() as f32, ph.sin() as f32]
@@ -265,6 +270,8 @@ impl Dct4 {
         Self {
             l,
             pre,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            post_im: post.iter().map(|&[c, s]| [-s, -c]).collect(),
             post,
             fft: Radix2Fft::new(m),
         }
@@ -276,9 +283,29 @@ impl Dct4 {
 
     /// `out[..L] = DCT-IV(x[..L])`, using `scratch[..L/2]`.
     pub(crate) fn run(&self, x: &[f32], out: &mut [f32], scratch: &mut [[f32; 2]]) {
-        let m = self.l / 2;
         let x = &x[..self.l];
-        let v = &mut scratch[..m];
+        let out = &mut out[..self.l];
+        let v = &mut scratch[..self.l / 2];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        if self.fft.avx && self.l >= 32 {
+            self.pre_rotate(x, v);
+            self.fft.run(v);
+            // SAFETY: AVX detected at construction; the three slices are exactly
+            // `L`, `L` and `L/2` long and `L >= 32` is a power of two.
+            unsafe { self.post_rotate_avx(v, out) };
+            return;
+        }
+        self.run_scalar(x, out, v);
+    }
+
+    /// The rotations in scalar code around whichever FFT the target has.
+    fn run_scalar(&self, x: &[f32], out: &mut [f32], v: &mut [[f32; 2]]) {
+        self.pre_rotate(x, v);
+        self.fft.run(v);
+        self.post_rotate(v, out);
+    }
+
+    fn pre_rotate(&self, x: &[f32], v: &mut [[f32; 2]]) {
         // Pre-rotation: v[p] = (x[2p] + i·x[L-1-2p])·e^{-iθ_p}.
         for (((vp, a), b), &[c, s]) in v
             .iter_mut()
@@ -287,9 +314,11 @@ impl Dct4 {
             .zip(&self.pre)
         {
             let (yr, yi) = (a[0], b[1]);
-            *vp = [yr * c + yi * s, yi * c - yr * s];
+            *vp = [yr * c - yi * s, yi * c + yr * s];
         }
-        self.fft.run(v);
+    }
+
+    fn post_rotate(&self, v: &[[f32; 2]], out: &mut [f32]) {
         // out[2q] from v[q]; out[2q+1] = out[L-1-2p] from v[p], p = m-1-q.
         let post = v.iter().zip(&self.post);
         for ((o, (&[vr, vi], &[c, s])), (&[ur, ui], &[uc, us])) in out[..self.l]
@@ -301,6 +330,55 @@ impl Dct4 {
             o[1] = ur * us - ui * uc;
         }
     }
+
+    /// AVX twin of [`Self::post_rotate`]: the same two products and one sum per
+    /// output. The four points at `q` and the four mirrored at `m - 4 - q` fill
+    /// each other's odd outputs, so they go together.
+    ///
+    /// # Safety
+    /// AVX must be available; `v.len() == L/2`, `out.len() == L`, with `L/2` a
+    /// multiple of 8.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx")]
+    unsafe fn post_rotate_avx(&self, v: &[[f32; 2]], out: &mut [f32]) {
+        use std::arch::x86_64::*;
+        let m = self.l / 2;
+        debug_assert!(v.len() == m && out.len() == 2 * m && m % 8 == 0);
+        let pv = v.as_ptr().cast::<f32>();
+        let pw = self.post.as_ptr().cast::<f32>();
+        let pi = self.post_im.as_ptr().cast::<f32>();
+        let po = out.as_mut_ptr();
+        // [vr·c + vi·s, vr·s - vi·c] of the four points at float offset `o`.
+        let rotate = |o: usize| {
+            let z = _mm256_loadu_ps(pv.add(o));
+            let re = _mm256_mul_ps(_mm256_moveldup_ps(z), _mm256_loadu_ps(pw.add(o)));
+            let im = _mm256_mul_ps(_mm256_movehdup_ps(z), _mm256_loadu_ps(pi.add(o)));
+            _mm256_addsub_ps(re, im)
+        };
+        let mut lo = 0;
+        let mut hi = 2 * m - 8;
+        while lo < hi {
+            let (a, b) = (rotate(lo), rotate(hi));
+            let (ra, rb) = (reverse_pairs(a), reverse_pairs(b));
+            _mm256_storeu_ps(po.add(lo), _mm256_blend_ps::<0b1010_1010>(a, rb));
+            _mm256_storeu_ps(po.add(hi), _mm256_blend_ps::<0b1010_1010>(b, ra));
+            lo += 8;
+            hi -= 8;
+        }
+    }
+}
+
+/// Reverse the order of the four `[f32; 2]` in `v`.
+///
+/// # Safety
+/// AVX must be available.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn reverse_pairs(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let d = _mm256_castps_pd(_mm256_permute2f128_ps::<0x01>(v, v));
+    _mm256_castpd_ps(_mm256_permute_pd::<0b0101>(d))
 }
 
 #[cfg(test)]
@@ -336,6 +414,38 @@ mod tests {
             for (o, w) in out.iter().zip(&want) {
                 assert!((f64::from(*o) - w).abs() < 1e-5 * peak, "l={l}");
             }
+        }
+    }
+
+    /// Whole transforms, SIMD against scalar code, bit for bit: dense input,
+    /// one with a long run of zeros, and silence.
+    #[test]
+    fn dct4_simd_matches_scalar() {
+        let mut l = 32;
+        while l <= 4096 {
+            for coded in [l, l / 3, 1, 0] {
+                let x: Vec<f32> = (0..l)
+                    .map(|i| {
+                        let v = ((i * 7919 % 211) as f32 / 105.0 - 1.0) * (1.0 + (i % 5) as f32);
+                        if i < coded {
+                            v
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                let d = Dct4::new(l);
+                let mut v = vec![[0.0; 2]; l / 2];
+                let mut want = vec![0.0; l];
+                d.pre_rotate(&x, &mut v);
+                d.fft.run_scalar(&mut v);
+                d.post_rotate(&v, &mut want);
+                let mut got = vec![0.0; l];
+                d.run(&x, &mut got, &mut v);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "l={l} coded={coded}");
+            }
+            l *= 2;
         }
     }
 
