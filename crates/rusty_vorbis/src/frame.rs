@@ -240,8 +240,8 @@ fn encode_residue2(
                 (center + window).min(nclasses_us - 1),
             )
         };
-        for c in lo..=hi {
-            let (radius, least_bits) = bounds[c];
+        let trials = bounds.iter().enumerate().take(hi + 1).skip(lo);
+        for (c, &(radius, least_bits)) in trials {
             if peak < radius || best_cost <= lambda * least_bits as f32 {
                 continue;
             }

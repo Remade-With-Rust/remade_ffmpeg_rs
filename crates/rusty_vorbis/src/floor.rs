@@ -377,7 +377,7 @@ fn synthesize_curve(
     let mut points = [(0u32, 0i32); MAX_POINTS];
     let mut used = 0;
     for &i in order.iter().filter(|&&i| step2[i]) {
-        points[used] = (fl.x_list[i] as u32, final_y[i] * mult);
+        points[used] = (fl.x_list[i], final_y[i] * mult);
         used += 1;
     }
     let mut curve = vec![0.0f32; n + curve::PAD];
