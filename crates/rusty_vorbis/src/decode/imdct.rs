@@ -288,11 +288,13 @@ impl Dct4 {
         let v = &mut scratch[..self.l / 2];
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         if self.fft.avx && self.l >= 32 {
-            self.pre_rotate(x, v);
-            self.fft.run(v);
             // SAFETY: AVX detected at construction; the three slices are exactly
             // `L`, `L` and `L/2` long and `L >= 32` is a power of two.
-            unsafe { self.post_rotate_avx(v, out) };
+            unsafe {
+                self.pre_rotate_avx(x, v);
+                self.fft.run(v);
+                self.post_rotate_avx(v, out);
+            }
             return;
         }
         self.run_scalar(x, out, v);
@@ -331,6 +333,41 @@ impl Dct4 {
         }
     }
 
+    /// Four pre-rotated points, `p..p + 4`: the even inputs from the front and
+    /// the odd ones from the back, times `pre`.
+    ///
+    /// # Safety
+    /// AVX must be available, `x.len() == L` and `p + 4 <= L/2`.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx")]
+    #[inline]
+    unsafe fn pre_rotated(&self, x: &[f32], p: usize) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        debug_assert!(x.len() == self.l && p + 4 <= self.l / 2);
+        let front = _mm256_loadu_ps(x.as_ptr().add(2 * p));
+        let back = _mm256_loadu_ps(x.as_ptr().add(self.l - 8 - 2 * p));
+        let z = _mm256_blend_ps::<0b1010_1010>(front, reverse_pairs(back));
+        let w = _mm256_loadu_ps(self.pre.as_ptr().add(p).cast::<f32>());
+        complex_mul(z, w)
+    }
+
+    /// AVX twin of [`Self::pre_rotate`].
+    ///
+    /// # Safety
+    /// AVX must be available; `x.len() == L`, `v.len() == L/2`, a multiple of 4.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx")]
+    unsafe fn pre_rotate_avx(&self, x: &[f32], v: &mut [[f32; 2]]) {
+        use std::arch::x86_64::*;
+        debug_assert!(v.len() == self.l / 2 && v.len() % 4 == 0);
+        let mut p = 0;
+        while p < v.len() {
+            let z = self.pre_rotated(x, p);
+            _mm256_storeu_ps(v.as_mut_ptr().add(p).cast::<f32>(), z);
+            p += 4;
+        }
+    }
+
     /// AVX twin of [`Self::post_rotate`]: the same two products and one sum per
     /// output. The four points at `q` and the four mirrored at `m - 4 - q` fill
     /// each other's odd outputs, so they go together.
@@ -366,6 +403,25 @@ impl Dct4 {
             hi -= 8;
         }
     }
+}
+
+/// `z·w` of four complex pairs: `[zr·wr - zi·wi, zi·wr + zr·wi]`.
+///
+/// # Safety
+/// AVX must be available.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn complex_mul(
+    z: std::arch::x86_64::__m256,
+    w: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let swapped = _mm256_permute_ps::<0b10_11_00_01>(z);
+    _mm256_addsub_ps(
+        _mm256_mul_ps(z, _mm256_moveldup_ps(w)),
+        _mm256_mul_ps(swapped, _mm256_movehdup_ps(w)),
+    )
 }
 
 /// Reverse the order of the four `[f32; 2]` in `v`.
