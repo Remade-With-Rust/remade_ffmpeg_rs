@@ -56,6 +56,7 @@ mod imdct;
 pub mod prof;
 mod residue;
 
+pub(crate) use floor::render_line_mul;
 pub use header::{CommentHeader, IdentHeader};
 
 use crate::{Error, Result};

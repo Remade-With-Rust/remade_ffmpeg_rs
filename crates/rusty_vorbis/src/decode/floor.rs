@@ -108,7 +108,7 @@ fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
 /// one gain each — a vectorisable multiply per run instead of a
 /// data-dependent branch per bin. Steep segments keep the per-bin walk.
 #[inline]
-fn render_line_mul(x0: usize, y0: i32, x1: usize, y1: i32, spec: &mut [f32]) {
+pub(crate) fn render_line_mul(x0: usize, y0: i32, x1: usize, y1: i32, spec: &mut [f32]) {
     let end = x1.min(spec.len());
     if x0 >= end {
         return;

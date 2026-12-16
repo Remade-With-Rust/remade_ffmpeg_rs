@@ -6,6 +6,9 @@
 //! the class / subclass / masterbook structure. The exact reconstructed curve is returned so
 //! the caller divides it out of the spectrum to form a well-conditioned residue.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::decode::render_line_mul;
 use crate::{Error, Result};
 
 use super::setup::{Codebook, Floor1};
@@ -102,29 +105,6 @@ fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
         y0 - off
     } else {
         y0 + off
-    }
-}
-
-/// Rasterize a floor line segment into `v` (lewton's `render_line`).
-fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, v: &mut Vec<u32>) {
-    let dy = y1 as i32 - y0 as i32;
-    let adx = x1 as i32 - x0 as i32;
-    let mut ady = dy.abs();
-    let base = dy / adx;
-    let mut y = y0 as i32;
-    let mut err = 0i32;
-    let sy = base + if dy < 0 { -1 } else { 1 };
-    ady -= base.abs() * adx;
-    v.push(y as u32);
-    for _ in (x0 + 1)..x1 {
-        err += ady;
-        if err >= adx {
-            err -= adx;
-            y += sy;
-        } else {
-            y += base;
-        }
-        v.push(y as u32);
     }
 }
 
@@ -234,6 +214,58 @@ fn post_classes(fl: &Floor1) -> Vec<usize> {
     classes
 }
 
+/// What follows from a floor's post positions and partitions alone.
+struct Layout {
+    key: (Vec<u32>, Vec<u8>, Vec<u8>),
+    /// [`post_classes`].
+    classes: Vec<usize>,
+    /// Each post's [`low_neighbor`] and [`high_neighbor`].
+    neighbors: Vec<((usize, u32), (usize, u32))>,
+    /// The posts by ascending position.
+    order: Vec<usize>,
+}
+
+impl Layout {
+    fn new(fl: &Floor1) -> Layout {
+        let x = &fl.x_list[..];
+        let mut order: Vec<usize> = (0..x.len()).collect();
+        order.sort_by_key(|&i| x[i]);
+        Layout {
+            key: (
+                x.to_vec(),
+                fl.partition_class.clone(),
+                fl.class_dimensions.clone(),
+            ),
+            classes: post_classes(fl),
+            neighbors: (0..x.len())
+                .map(|i| (low_neighbor(x, i), high_neighbor(x, i)))
+                .collect(),
+            order,
+        }
+    }
+
+    /// The layout of `fl`, kept from the last time it was asked for. A setup has a few floors.
+    fn get(fl: &Floor1) -> Arc<Layout> {
+        const KEEP: usize = 8;
+        static RECENT: Mutex<Vec<Arc<Layout>>> = Mutex::new(Vec::new());
+        // The list is only ever pushed to and popped from, so a panic elsewhere leaves it usable.
+        let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |l: &&Arc<Layout>| {
+            let (x, partitions, dims) = &l.key;
+            *x == fl.x_list && *partitions == fl.partition_class && *dims == fl.class_dimensions
+        };
+        if let Some(layout) = recent.iter().find(same) {
+            return Arc::clone(layout);
+        }
+        let layout = Arc::new(Layout::new(fl));
+        if recent.len() == KEEP {
+            recent.remove(0);
+        }
+        recent.push(Arc::clone(&layout));
+        layout
+    }
+}
+
 /// Fit + encode a floor-1 for one channel, emit its bits, and return the reconstructed
 /// curve (length `m`). `spectrum` is the channel's `m` MDCT coefficients.
 pub fn fit_and_encode_floor(
@@ -246,7 +278,7 @@ pub fn fit_and_encode_floor(
     let range = RANGES[(fl.multiplier - 1) as usize];
     let b = 32 - (range as u32 - 1).leading_zeros();
     let nposts = fl.x_list.len();
-    let classes = post_classes(fl);
+    let layout = Layout::get(fl);
 
     // Fit each post to the (masking-threshold) target magnitude at its bin.
     let target: Vec<i32> = (0..nposts)
@@ -270,8 +302,7 @@ pub fn fit_and_encode_floor(
     floor1_y[1] = target[1] as u32;
 
     for i in 2..nposts {
-        let (li, lx) = low_neighbor(&fl.x_list, i);
-        let (hi_i, hx) = high_neighbor(&fl.x_list, i);
+        let ((li, lx), (hi_i, hx)) = layout.neighbors[i];
         let predicted = render_point(
             lx,
             final_y[li] as u32,
@@ -280,7 +311,7 @@ pub fn fit_and_encode_floor(
             fl.x_list[i],
         ) as i32;
         let raw = encode_val(target[i], predicted, range);
-        let (val, sc) = fit_val_to_books(fl, codebooks, classes[i], raw);
+        let (val, sc) = fit_val_to_books(fl, codebooks, layout.classes[i], raw);
         floor1_y[i] = val;
         subclass[i] = sc;
         if val > 0 {
@@ -318,7 +349,7 @@ pub fn fit_and_encode_floor(
         idx += cdim;
     }
 
-    Ok(synthesize_curve(&final_y, &step2, fl, m))
+    Ok(synthesize_curve(&final_y, &step2, fl, &layout.order, m))
 }
 
 fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
@@ -332,37 +363,31 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
     Ok(())
 }
 
-/// Render the floor curve from the final post values + step2 flags (lewton's
+/// Render the floor curve from the final post values + step2 flags, `order` being the posts by
+/// position (lewton's
 /// `floor_one_curve_synthesis`), mapped through the inverse-dB table.
-fn synthesize_curve(final_y: &[i32], step2: &[bool], fl: &Floor1, n: usize) -> Vec<f32> {
-    // Posts sorted by x.
-    let mut order: Vec<usize> = (0..fl.x_list.len()).collect();
-    order.sort_by_key(|&i| fl.x_list[i]);
-
-    let mult = fl.multiplier as i32;
-    let mut idx = vec![0u32; 0];
-    let mut lx = 0u32;
-    let mut ly = (final_y[order[0]] * mult) as u32;
-    let mut hx = 0u32;
-    let mut hy = 0u32;
-    for &oi in order.iter().skip(1) {
-        if step2[oi] {
-            hy = (final_y[oi] * mult) as u32;
-            hx = fl.x_list[oi];
-            render_line(lx, ly, hx, hy, &mut idx);
-            lx = hx;
-            ly = hy;
+fn synthesize_curve(
+    final_y: &[i32],
+    step2: &[bool],
+    fl: &Floor1,
+    order: &[usize],
+    n: usize,
+) -> Vec<f32> {
+    // The decoder multiplies a spectrum by the curve; a spectrum of ones gives the curve itself.
+    let mut curve = vec![1.0f32; n];
+    let mult = i32::from(fl.multiplier);
+    let (mut lx, mut ly) = (0usize, final_y[order[0]] * mult);
+    for &i in &order[1..] {
+        if step2[i] {
+            let (hx, hy) = (fl.x_list[i] as usize, final_y[i] * mult);
+            render_line_mul(lx, ly, hx, hy, &mut curve);
+            (lx, ly) = (hx, hy);
         }
     }
-    if (hx as usize) < n {
-        render_line(hx, hy, n as u32, hy, &mut idx);
-    } else if hx as usize > n {
-        idx.truncate(n);
+    if lx < n {
+        render_line_mul(lx, ly, n, ly, &mut curve); // flat past the last post
     }
-    idx.truncate(n);
-    idx.into_iter()
-        .map(|i| FLOOR1_INV_DB[(i as usize).min(255)])
-        .collect()
+    curve
 }
 
 #[cfg(test)]
