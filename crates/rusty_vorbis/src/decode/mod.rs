@@ -58,7 +58,6 @@ mod overlap;
 pub mod prof;
 mod residue;
 
-pub(crate) use floor::render_line_mul;
 pub use header::{CommentHeader, IdentHeader};
 
 use crate::{Error, Result};
@@ -116,6 +115,8 @@ pub struct Decoder {
     pcm_frames: usize,
     floor_y: Vec<u32>,
     floor0: Vec<Vec<f32>>,
+    /// Rendered floor-1 gains.
+    curve: Vec<f32>,
     ch_floor: Vec<ChFloor>,
     no_residue: Vec<bool>,
     skip: Vec<bool>,
@@ -164,6 +165,7 @@ impl Decoder {
             pcm_frames: 0,
             floor_y: vec![0; channels * 65],
             floor0: vec![Vec::new(); channels],
+            curve: vec![0.0; half + crate::curve::PAD],
             ch_floor: vec![ChFloor::Unused; channels],
             no_residue: vec![false; channels],
             skip: Vec::with_capacity(channels),
@@ -525,7 +527,8 @@ impl Decoder {
                         &self.setup.floors[mapping.submap_floor[mapping.mux[c] as usize] as usize];
                     match (floor, fl) {
                         (Floor::One(f1), _) => {
-                            floor::floor1_apply(f1, &self.floor_y[c * 65..c * 65 + 65], lit)
+                            let y = &self.floor_y[c * 65..c * 65 + 65];
+                            floor::floor1_apply(f1, y, &mut self.curve, lit)
                         }
                         (Floor::Zero(f0), ChFloor::Zero(amp)) => {
                             floor::floor0_apply(

@@ -38,6 +38,7 @@
 
 #![allow(dead_code)]
 
+mod curve;
 pub mod decode;
 mod error;
 pub mod floor;
@@ -45,6 +46,7 @@ pub mod frame;
 pub mod mdct;
 pub mod psy;
 pub mod setup;
+mod simd;
 
 use std::collections::VecDeque;
 

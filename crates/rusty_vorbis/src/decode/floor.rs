@@ -13,10 +13,7 @@
 
 use super::bits::BitReader;
 use super::header::{Codebook, Floor0, Floor1};
-
-/// Floor-1 inverse-dB table (Vorbis I §10.1); identical to lewton's
-/// `FLOOR1_INVERSE_DB_TABLE` and the encoder's [`crate::floor::FLOOR1_INV_DB`].
-use crate::floor::FLOOR1_INV_DB;
+use crate::curve::{self, MAX_POINTS};
 
 /// Outcome of a channel's floor decode.
 pub(crate) enum FloorDecode {
@@ -97,73 +94,9 @@ fn render_point(x0: u32, y0: u32, x1: u32, y1: u32, x: u32) -> u32 {
     }
 }
 
-/// Multiply `spec[x0..min(x1, len)]` by the inverse-dB curve of the line from
-/// `(x0, y0)` to `(x1, y1)` — lewton's `render_line` (`y` in 0..=255), bit for
-/// bit, but rendered as constant-gain runs.
-///
-/// lewton's Bresenham keeps `err` in `[0, adx)`, so after `k` steps it has
-/// taken `floor(k·ady/adx)` extra steps: `y(k) = y0 + k·base + sign·floor(k·ady/adx)`.
-/// For a shallow segment (`base == 0`, nearly every floor-1 segment) `y`
-/// changes only at `k_c = ceil(c·adx/ady)`, so the curve is `|dy| + 1` runs of
-/// one gain each — a vectorisable multiply per run instead of a
-/// data-dependent branch per bin. Steep segments keep the per-bin walk.
-#[inline]
-pub(crate) fn render_line_mul(x0: usize, y0: i32, x1: usize, y1: i32, spec: &mut [f32]) {
-    let end = x1.min(spec.len());
-    if x0 >= end {
-        return;
-    }
-    let dy = y1 - y0;
-    let adx = (x1 - x0) as i32;
-    let base = dy / adx;
-    let sign = if dy < 0 { -1 } else { 1 };
-    let ady = dy.abs() - base.abs() * adx;
-    let seg = &mut spec[x0..end];
-    if base == 0 {
-        let gain = |y: i32| FLOOR1_INV_DB[(y & 255) as usize];
-        if ady == 0 {
-            let g = gain(y0);
-            for s in seg.iter_mut() {
-                *s *= g;
-            }
-            return;
-        }
-        let (adx, ady) = (adx as usize, ady as usize);
-        let mut y = y0;
-        let mut k = 0usize;
-        let mut c = 1usize;
-        loop {
-            let stop = ((c * adx).div_ceil(ady)).min(seg.len());
-            let g = gain(y);
-            for s in &mut seg[k..stop] {
-                *s *= g;
-            }
-            if stop == seg.len() {
-                return;
-            }
-            k = stop;
-            y += sign;
-            c += 1;
-        }
-    }
-    let sy = base + sign;
-    let mut y = y0;
-    let mut err = 0i32;
-    seg[0] *= FLOOR1_INV_DB[(y & 255) as usize];
-    for s in &mut seg[1..] {
-        err += ady;
-        if err >= adx {
-            err -= adx;
-            y += sy;
-        } else {
-            y += base;
-        }
-        *s *= FLOOR1_INV_DB[(y & 255) as usize];
-    }
-}
-
-/// Floor-1 curve synthesis multiplied into `spec` (length `n/2`).
-pub(crate) fn floor1_apply(fl: &Floor1, y: &[u32], spec: &mut [f32]) {
+/// Floor-1 curve synthesis multiplied into `spec` (up to `n/2` lines); `curve` is
+/// scratch of at least `spec.len() + PAD`.
+pub(crate) fn floor1_apply(fl: &Floor1, y: &[u32], curve: &mut [f32], spec: &mut [f32]) {
     let np = fl.x_list.len();
     let range = fl.range;
     let mut fy = [0u32; 65];
@@ -206,29 +139,17 @@ pub(crate) fn floor1_apply(fl: &Floor1, y: &[u32], spec: &mut [f32]) {
         *v = (*v).min(range as u32 - 1);
     }
     let mult = fl.multiplier as i32;
-    let mut lx = 0usize;
-    let mut ly = fy[fl.sorted[0] as usize] as i32 * mult;
-    let mut hx = 0usize;
-    let mut hy = 0i32;
-    for &s in &fl.sorted[1..] {
+    let mut points = [(0u32, 0i32); MAX_POINTS];
+    let mut n = 0;
+    for &s in &fl.sorted {
         let s = s as usize;
         if step2[s] {
-            hy = fy[s] as i32 * mult;
-            hx = fl.x_list[s] as usize;
-            render_line_mul(lx, ly, hx, hy, spec);
-            if hx >= spec.len() {
-                return;
-            }
-            lx = hx;
-            ly = hy;
+            points[n] = (fl.x_list[s], fy[s] as i32 * mult);
+            n += 1;
         }
     }
-    if hx < spec.len() {
-        let g = FLOOR1_INV_DB[(hy & 255) as usize];
-        for s in &mut spec[hx..] {
-            *s *= g;
-        }
-    }
+    curve::render(&points[..n], spec.len(), curve);
+    curve::scale(spec, curve);
 }
 
 /// Decode floor-0 LSP coefficients (stored as `cos(coefficient)`, like
@@ -330,6 +251,7 @@ pub(crate) fn floor0_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::floor::FLOOR1_INV_DB;
 
     /// lewton 0.10.2 `floor_one_curve_compute_amplitude` + `floor_one_curve_synthesis`,
     /// transcribed (O(n^2) neighbour search, full floor vector) as the oracle.
@@ -504,7 +426,8 @@ mod tests {
             let n = [16usize, 32, 64, 128, 1024][next(5) as usize];
             let want = lewton_floor1(&fl, &y, n);
             let mut spec = vec![1.0f32; n];
-            floor1_apply(&fl, &y, &mut spec);
+            let mut curve = vec![0.0; n + curve::PAD];
+            floor1_apply(&fl, &y, &mut curve, &mut spec);
             assert_eq!(spec, want, "case {case}: x={:?} y={y:?} n={n}", fl.x_list);
         }
     }

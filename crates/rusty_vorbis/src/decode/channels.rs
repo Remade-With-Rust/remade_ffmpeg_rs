@@ -2,6 +2,8 @@
 //!
 //! Planar buffers hold channel `c` at `c * stride`.
 
+use crate::simd::with_avx;
+
 /// De-interleave `iv` (frames of `chans.len()` values) into the channels
 /// `chans` (ascending) of `planar`, zeroing `iv` on the way.
 pub(super) fn split(iv: &mut [f32], chans: &[u8], planar: &mut [f32], stride: usize) {
@@ -33,29 +35,6 @@ pub(super) fn split(iv: &mut [f32], chans: &[u8], planar: &mut [f32], stride: us
         }
     }
     iv.fill(0.0);
-}
-
-/// Give `$name` the body `$body`, in a build for AVX where the CPU has it. The
-/// operations are the same, so the results are too.
-macro_rules! with_avx {
-    ($(#[$doc:meta])* $vis:vis fn $name:ident = $body:ident($($arg:ident: $ty:ty),*)) => {
-        $(#[$doc])*
-        $vis fn $name($($arg: $ty),*) {
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-            {
-                #[target_feature(enable = "avx")]
-                unsafe fn avx($($arg: $ty),*) {
-                    $body($($arg),*);
-                }
-                if std::is_x86_feature_detected!("avx") {
-                    // SAFETY: AVX was just detected.
-                    unsafe { avx($($arg),*) };
-                    return;
-                }
-            }
-            $body($($arg),*);
-        }
-    };
 }
 
 with_avx!(fn split_pair = split_pair_body(iv: &mut [f32], a: &mut [f32], b: &mut [f32]));

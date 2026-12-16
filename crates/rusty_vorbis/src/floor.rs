@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::decode::render_line_mul;
+use crate::curve::{self, MAX_POINTS};
 use crate::{Error, Result};
 
 use super::setup::{Codebook, Floor1};
@@ -373,20 +373,16 @@ fn synthesize_curve(
     order: &[usize],
     n: usize,
 ) -> Vec<f32> {
-    // The decoder multiplies a spectrum by the curve; a spectrum of ones gives the curve itself.
-    let mut curve = vec![1.0f32; n];
     let mult = i32::from(fl.multiplier);
-    let (mut lx, mut ly) = (0usize, final_y[order[0]] * mult);
-    for &i in &order[1..] {
-        if step2[i] {
-            let (hx, hy) = (fl.x_list[i] as usize, final_y[i] * mult);
-            render_line_mul(lx, ly, hx, hy, &mut curve);
-            (lx, ly) = (hx, hy);
-        }
+    let mut points = [(0u32, 0i32); MAX_POINTS];
+    let mut used = 0;
+    for &i in order.iter().filter(|&&i| step2[i]) {
+        points[used] = (fl.x_list[i] as u32, final_y[i] * mult);
+        used += 1;
     }
-    if lx < n {
-        render_line_mul(lx, ly, n, ly, &mut curve); // flat past the last post
-    }
+    let mut curve = vec![0.0f32; n + curve::PAD];
+    curve::render(&points[..used], n, &mut curve);
+    curve.truncate(n);
     curve
 }
 
