@@ -208,11 +208,11 @@ const UNCOVERED: u16 = u16::MAX;
 /// min(|y|, 15)`. SSE2 is part of x86-64, so there is nothing to detect.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn pair_cells(lines: &[i32; 16]) -> [u16; 8] {
+fn pair_cells(lines: &[i32; 16]) -> [u8; 8] {
     use std::arch::x86_64::*;
-    let mut cells = [0u16; 8];
+    let mut cells = [0u8; 8];
     // SAFETY: SSE2 is baseline on x86_64. The loads read `lines[4v..4v + 4]` for
-    // `v < 4`, its 16 elements; the store writes the 16 bytes of `cells`.
+    // `v < 4`, its 16 elements; the store writes the 8 bytes of `cells`.
     unsafe {
         let p = lines.as_ptr().cast::<__m128i>();
         // Saturating to i16 keeps every magnitude of 15 and up at 15 and up.
@@ -223,7 +223,8 @@ fn pair_cells(lines: &[i32; 16]) -> [u16; 8] {
             // [x, y] -> x * 16 + y * 1
             _mm_madd_epi16(clamped, _mm_set1_epi32(0x0001_0010))
         };
-        _mm_storeu_si128(cells.as_mut_ptr().cast(), _mm_packs_epi32(half(0), half(2)));
+        let pairs = _mm_packs_epi32(half(0), half(2));
+        _mm_storel_epi64(cells.as_mut_ptr().cast(), _mm_packus_epi16(pairs, pairs));
     }
     cells
 }
@@ -231,16 +232,31 @@ fn pair_cells(lines: &[i32; 16]) -> [u16; 8] {
 /// Scalar twin of the SSE2 `pair_cells`, and the oracle it is tested against.
 #[cfg(any(test, not(target_arch = "x86_64")))]
 #[inline]
-fn pair_cells_scalar(lines: &[i32; 16]) -> [u16; 8] {
-    let mag = |c: i32| c.unsigned_abs().min(15) as u16;
+fn pair_cells_scalar(lines: &[i32; 16]) -> [u8; 8] {
+    let mag = |c: i32| c.unsigned_abs().min(15) as u8;
     std::array::from_fn(|i| mag(lines[2 * i]) * 16 + mag(lines[2 * i + 1]))
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 use pair_cells_scalar as pair_cells;
 
+/// The cells of every pair below line `big_end`, formed once for the regions that
+/// split them between them. (Whole blocks of 16 lines, so up to seven more.)
+#[inline]
+fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE_LINES / 2] {
+    let mut cells = [0u8; GRANULE_LINES / 2];
+    let blocks = coeffs.chunks_exact(16).zip(cells.chunks_exact_mut(8));
+    for (lines, out) in blocks.take(big_end.div_ceil(16)) {
+        if let Some(lines) = lines.first_chunk() {
+            out.copy_from_slice(&pair_cells(lines));
+        }
+    }
+    cells
+}
+
 /// Cheapest pair table covering `coeffs[lo..hi]` (whole pairs), and its bit cost;
-/// `(0, usize::MAX)` if the region holds a value beyond every escape.
+/// `(0, usize::MAX)` if the region holds a value beyond every escape. `cells` is
+/// [`spectrum_cells`] of `coeffs`, up to `hi` or further.
 ///
 /// A pair's cost under a book is its codeword (of the magnitudes clamped at 15,
 /// which no book's range exceeds), its sign bits, and `linbits` per clamped
@@ -250,39 +266,30 @@ use pair_cells_scalar as pair_cells;
 ///
 /// Pinned to costing all 32 tables one by one (`estimate_bits`) by
 /// `best_pair_table_matches_ref`.
-fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, usize) {
+fn best_pair_table(
+    coeffs: &[i32; GRANULE_LINES],
+    cells: &[u8; GRANULE_LINES / 2],
+    lo: usize,
+    hi: usize,
+) -> (u8, usize) {
     if lo >= hi {
         return (0, 0);
     }
-    let slice = &coeffs[lo..hi];
-    debug_assert!(slice.len() % 2 == 0, "regions are whole pairs");
+    debug_assert!(lo % 2 == 0 && hi % 2 == 0, "regions are whole pairs");
+    let cells = &cells[lo / 2..hi / 2];
 
     let costs = pair_costs();
     let mut sums = [0u16; 16];
-    let mut any = 0u16;
-    let mut add = |cell: u16| {
-        any |= cell;
-        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell & 255)]) {
+    for &cell in cells {
+        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell)]) {
             *sum = sum.saturating_add(cost);
         }
-    };
-    let mut blocks = slice.chunks_exact(16);
-    for block in &mut blocks {
-        if let Some(lines) = block.first_chunk() {
-            pair_cells(lines).into_iter().for_each(&mut add);
-        }
     }
-    let tail = blocks.remainder();
-    if !tail.is_empty() {
-        let mut lines = [0i32; 16];
-        lines[..tail.len()].copy_from_slice(tail);
-        pair_cells(&lines)
-            .into_iter()
-            .take(tail.len() / 2)
-            .for_each(&mut add);
-    }
-    if any == 0 {
-        return (0, 0); // the empty book codes an all-zero region at no cost
+    // Table 1 codes a (0, 0) pair in one bit and every other pair in three or more
+    // (or not at all), so one bit a pair means the region is all zero -- which the
+    // empty book codes at no cost.
+    if usize::from(sums[0]) == cells.len() {
+        return (0, 0);
     }
 
     // The escape books. A family (16-23, 24-31) is one codebook with `linbits` that
@@ -295,7 +302,8 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
     let peak = if escapes == 0 {
         0
     } else {
-        slice.iter().map(|c| c.unsigned_abs()).max().unwrap_or(0) as i32
+        let peak = coeffs[lo..hi].iter().map(|c| c.unsigned_abs()).max();
+        peak.unwrap_or(0) as i32
     };
     let plain = if peak > 15 { 11 } else { 13 };
     let mut best = (usize::from(UNCOVERED), 0u8);
@@ -446,9 +454,10 @@ pub fn select(
         let sfb = tables::sfb_long_offsets(header.sample_rate);
         let (r0c, r1c) = choose_regions(sfb, big_end);
         let (r1, r2) = region_bounds_long(sfb, r0c, r1c, big_end);
-        let (t0, c0) = best_pair_table(coeffs, 0, r1);
-        let (t1, c1) = best_pair_table(coeffs, r1, r2);
-        let (t2, c2) = best_pair_table(coeffs, r2, big_end);
+        let cells = spectrum_cells(coeffs, big_end);
+        let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
+        let (t1, c1) = best_pair_table(coeffs, &cells, r1, r2);
+        let (t2, c2) = best_pair_table(coeffs, &cells, r2, big_end);
         (
             GranuleSideInfo {
                 region0_count: r0c,
@@ -481,8 +490,9 @@ pub fn select(
 #[must_use]
 pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
     let r1 = 36.min(bv2);
-    let (t0, c0) = best_pair_table(coeffs, 0, r1);
-    let (t1, c1) = best_pair_table(coeffs, r1, bv2);
+    let cells = spectrum_cells(coeffs, bv2);
+    let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
+    let (t1, c1) = best_pair_table(coeffs, &cells, r1, bv2);
     ([t0, t1, 0], c0 + c1)
 }
 
@@ -802,7 +812,7 @@ mod tests {
             let lo = (rng() as usize % 100) & !1;
             let hi = (lo + 2 + (rng() as usize % 300 & !1)).min(GRANULE_LINES);
             assert_eq!(
-                best_pair_table(&c, lo, hi),
+                best_pair_table(&c, &spectrum_cells(&c, hi), lo, hi),
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
@@ -916,7 +926,8 @@ mod tests {
         let mut c = [0i32; GRANULE_LINES];
         let seed = [4, -3, 2, -1, 5, 6, -2, 1];
         c[..seed.len()].copy_from_slice(&seed);
-        let (table, _) = best_pair_table(&c, 0, seed.len());
+        let cells = spectrum_cells(&c, seed.len());
+        let (table, _) = best_pair_table(&c, &cells, 0, seed.len());
         let est = estimate_bits(&c[0..seed.len()], table);
 
         let t = PAIR_TABLES[table as usize];
