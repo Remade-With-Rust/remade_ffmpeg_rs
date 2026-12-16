@@ -144,16 +144,19 @@ fn encode_residue2(
     lambda: f32,
 ) -> Result<()> {
     let ch = channels.len();
-    // Interleave: v[ch*i + j] = channel j at bin i.
-    let mut v = vec![0.0f32; ch * m];
-    for (j, chan) in channels.iter().enumerate() {
-        for i in 0..m {
-            v[ch * i + j] = chan[i];
+    let begin = (resid.begin as usize).min(ch * m);
+    let end = (resid.end as usize).min(ch * m);
+    // Interleave the lines the residue covers: v[ch*i + j] = channel j at bin i.
+    let lines = end.div_ceil(ch);
+    let mut v = Vec::with_capacity(lines * ch);
+    if let [left, right] = channels {
+        for (&l, &r) in left[..lines].iter().zip(&right[..lines]) {
+            v.extend_from_slice(&[l, r]);
         }
+    } else {
+        v.extend((0..lines).flat_map(|i| channels.iter().map(move |chan| chan[i])));
     }
 
-    let begin = (resid.begin as usize).min(v.len());
-    let end = (resid.end as usize).min(v.len());
     let psize = resid.partition_size as usize;
     let n_to_read = end - begin;
     let partitions = n_to_read / psize;
@@ -424,23 +427,20 @@ fn encode_block_from(
     // residue = spectrum / floor curve.
     #[cfg(test)]
     let _tf = std::time::Instant::now();
-    let mut residue = vec![vec![0.0f32; m]; channels];
-    for c in 0..channels {
+    for (c, spectrum) in spectra.iter_mut().enumerate() {
         let submap = mapping.mux[c] as usize;
         let floor_cfg = &setup.floors[mapping.submap_floors[submap] as usize];
         let Floor::One(fl) = floor_cfg else {
             return Err(Error::invalid("vorbis encode: expected floor type 1"));
         };
-        let target = psy::masking_curve(&spectra[c], sample_rate, quality);
+        let target = psy::masking_curve(spectrum, sample_rate, quality);
         let curve = floor::fit_and_encode_floor(&mut bw, &target, fl, &setup.codebooks, m)?;
-        for i in 0..m {
-            residue[c][i] = if curve[i] > 0.0 {
-                spectra[c][i] / curve[i]
-            } else {
-                0.0
-            };
+        // The curve is made of table gains, all positive, so every line has a quotient.
+        for (x, gain) in spectrum.iter_mut().zip(&curve) {
+            *x /= gain;
         }
     }
+    let mut residue = spectra;
     #[cfg(test)]
     prof::FLOOR_NS.fetch_add(
         _tf.elapsed().as_nanos() as u64,
