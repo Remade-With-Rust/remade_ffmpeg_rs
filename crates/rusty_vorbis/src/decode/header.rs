@@ -20,7 +20,7 @@
 //! out of range).
 
 use super::bits::BitReader;
-use super::residue::split_classes;
+use super::residue::{split_classes, Step};
 use crate::{Error, Result};
 
 /// Header-parse allocation caps. Real libvorbis streams use a few thousand
@@ -212,6 +212,8 @@ pub(crate) struct Codebook {
     pub entries: u32,
     /// Width of the first table level.
     fast_bits: u32,
+    /// Longest codeword in bits.
+    pub max_len: u32,
     /// Leaf: `entry << 6 | code_len` (len 1..=32). Link: `base << 11 |
     /// sub_bits << 6` (low six bits zero). Empty when no entry is used.
     table: Vec<u32>,
@@ -232,9 +234,22 @@ impl Codebook {
     /// [`BitReader::eop`] is set; callers check it.
     #[inline(always)]
     pub fn decode(&self, br: &mut BitReader) -> u32 {
+        self.decode_with(self.first_level(), br)
+    }
+
+    /// The first table level, for [`Self::decode_with`].
+    #[inline(always)]
+    pub fn first_level(&self) -> &[u32] {
+        &self.table[..1 << self.fast_bits]
+    }
+
+    /// [`Self::decode`] with [`Self::first_level`] at hand: its length is the
+    /// mask, so a loop over codewords looks them up without a bounds check.
+    #[inline(always)]
+    pub fn decode_with(&self, first: &[u32], br: &mut BitReader) -> u32 {
         br.ensure32();
         let w = br.window();
-        let mut e = self.table[(w & ((1u64 << self.fast_bits) - 1)) as usize];
+        let mut e = first[w as usize & (first.len() - 1)];
         if e & 63 == 0 {
             e = self.decode_long(w, e);
         }
@@ -540,6 +555,7 @@ fn read_codebook(br: &mut BitReader, budget: &mut Budget) -> Result<Codebook> {
         dim: dim as usize,
         entries,
         fast_bits,
+        max_len: lengths.iter().copied().max().unwrap_or(0).into(),
         table,
         has_vq: lookup_type != 0,
         vq,
@@ -752,8 +768,8 @@ pub(crate) struct Residue {
     pub partition_size: u32,
     pub classifications: u32,
     pub classbook: u8,
-    /// Per classification, per pass: the VQ book, or -1.
-    pub books: Vec<[i16; 8]>,
+    /// Per classification, per pass: the VQ book and how to read it.
+    pub steps: Vec<[Step; 8]>,
     /// Per classification: bit `p` set when pass `p` has a book.
     pub cascade: Vec<u8>,
     /// How far past its partition a book's last vector can reach (0 when every
@@ -805,6 +821,10 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
             "vorbis setup: residue classbook out of range",
         ));
     }
+    let steps = rbooks
+        .iter()
+        .map(|row| row.map(|b| Step::new(kind, b, partition_size as usize, books)))
+        .collect();
     let spill = rbooks
         .iter()
         .flatten()
@@ -829,7 +849,7 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         partition_size,
         classifications,
         classbook,
-        books: rbooks,
+        steps,
         cascade: cascade[..classifications as usize].to_vec(),
         class_rows,
         spill,
@@ -1038,6 +1058,7 @@ mod tests {
             dim: 1,
             entries: lengths.len() as u32,
             fast_bits,
+            max_len: 32,
             table,
             vq: Vec::new(),
             has_vq: false,
@@ -1114,6 +1135,7 @@ mod tests {
                 dim: 1,
                 entries: leaves.len() as u32,
                 fast_bits,
+                max_len: 32,
                 table,
                 vq: Vec::new(),
                 has_vq: false,

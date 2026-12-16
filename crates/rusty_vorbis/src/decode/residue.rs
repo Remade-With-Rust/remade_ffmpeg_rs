@@ -15,42 +15,79 @@ use super::prof;
 /// The packet is undecodable (classbook with zero dimensions).
 pub(crate) struct BadPacket;
 
-/// Add one partition of format 1/2 VQ vectors into `v[..]` starting at 0.
-/// Returns `true` on end of packet.
+/// Add one partition of format 1/2 VQ vectors of a book with dimension `D`,
+/// which divides `v.len()`, the partition size. Returns `true` on end of packet.
 ///
-/// Fast path (the only one libvorbis streams take): `D` is the book's
-/// dimension and divides `psize`, so the partition is exactly `psize / D`
-/// fixed-size vectors — no per-vector bounds or spill checks — and the bit
-/// reader is a local copy that stays in registers for the whole partition.
+/// The only form real streams take. While the packet has bits for the longest
+/// codewords the partition could hold, its end needs no check per codeword; the
+/// bit reader is a local copy that stays in registers for the whole partition.
 #[inline(always)]
-fn partition_12<const D: usize>(
+fn partition_whole<const D: usize>(book: &Codebook, br: &mut BitReader, v: &mut [f32]) -> bool {
+    if br.bits_left() >= v.len() / D * book.max_len as usize {
+        partition_vectors::<D, false>(book, br, v)
+    } else {
+        partition_vectors::<D, true>(book, br, v)
+    }
+}
+
+#[inline(always)]
+fn partition_vectors<const D: usize, const CHECK_END: bool>(
     book: &Codebook,
     br: &mut BitReader,
     v: &mut [f32],
-    psize: usize,
 ) -> bool {
-    if D != 0 && psize % D == 0 && psize <= v.len() {
-        let mut r = *br;
-        let vq = &book.vq[..];
-        let mut eop = false;
-        for dst in v[..psize].chunks_exact_mut(D) {
-            let e = book.decode(&mut r) as usize;
-            prof::count(prof::EV_CODEWORDS, 1);
-            prof::count(prof::EV_SCALARS, D as u64);
-            if r.eop() {
-                eop = true;
-                break;
-            }
-            let row: &[f32; D] = vq[e * D..e * D + D].try_into().unwrap();
-            for (d, s) in dst.iter_mut().zip(row) {
-                *d += *s;
-            }
+    let mut r = *br;
+    let first = book.first_level();
+    let rows = as_rows::<D>(&book.vq);
+    for dst in v.chunks_exact_mut(D) {
+        let e = book.decode_with(first, &mut r) as usize;
+        prof::count(prof::EV_CODEWORDS, 1);
+        prof::count(prof::EV_SCALARS, D as u64);
+        if CHECK_END && r.eop() {
+            *br = r;
+            return true;
         }
-        *br = r;
-        return eop;
+        add_row(dst.try_into().expect("a chunk"), &rows[e]);
     }
-    // General form (lewton semantics): the last vector may spill past the
-    // partition into the rest of the channel vector, or end the partition.
+    *br = r;
+    false
+}
+
+/// `vq` as rows of `D` (a remainder, which no book has, is left out).
+#[inline(always)]
+fn as_rows<const D: usize>(vq: &[f32]) -> &[[f32; D]] {
+    // SAFETY: `[f32; D]` has the layout of `D` consecutive `f32`, and the rows
+    // cover at most `vq.len()` of them.
+    unsafe { std::slice::from_raw_parts(vq.as_ptr().cast(), vq.len() / D) }
+}
+
+#[inline(always)]
+fn add_row<const D: usize>(dst: &mut [f32; D], row: &[f32; D]) {
+    #[cfg(target_arch = "x86_64")]
+    if D == 2 {
+        use std::arch::x86_64::*;
+        // SSE2 is part of x86-64. The compiler sums a pair as two scalars and
+        // glues them together in an integer register.
+        // SAFETY: both arrays are `D == 2` floats, the eight bytes each access
+        // covers.
+        unsafe {
+            let a = _mm_loadl_epi64(dst.as_ptr().cast());
+            let b = _mm_loadl_epi64(row.as_ptr().cast());
+            let sum = _mm_add_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b));
+            _mm_storel_epi64(dst.as_mut_ptr().cast(), _mm_castps_si128(sum));
+        }
+        return;
+    }
+    // Summed by value: the compiler then needs no proof that the two are apart,
+    // and adds four lanes at a time.
+    let (a, b) = (*dst, *row);
+    *dst = std::array::from_fn(|k| a[k] + b[k]);
+}
+
+/// The general form of [`partition_whole`] (lewton semantics): the last vector
+/// may spill past the partition into the rest of the channel vector `v`, or end
+/// the partition.
+fn partition_spill(book: &Codebook, br: &mut BitReader, v: &mut [f32], psize: usize) -> bool {
     let dim = book.dim;
     let mut i = 0;
     while i < psize {
@@ -60,11 +97,10 @@ fn partition_12<const D: usize>(
         if br.eop() {
             return true;
         }
-        let row = &book.vq[e as usize * dim..e as usize * dim + dim];
         let Some(dst) = v.get_mut(i..i + dim) else {
             break;
         };
-        for (d, s) in dst.iter_mut().zip(row) {
+        for (d, s) in dst.iter_mut().zip(book.row(e)) {
             *d += *s;
         }
         i += dim;
@@ -89,17 +125,49 @@ fn partition_0(book: &Codebook, br: &mut BitReader, v: &mut [f32], psize: usize)
     false
 }
 
-#[inline]
-fn partition(kind: u8, book: &Codebook, br: &mut BitReader, v: &mut [f32], psize: usize) -> bool {
-    if kind == 0 {
-        return partition_0(book, br, v, psize);
-    }
-    match book.dim {
-        1 => partition_12::<1>(book, br, v, psize),
-        2 => partition_12::<2>(book, br, v, psize),
-        4 => partition_12::<4>(book, br, v, psize),
-        8 => partition_12::<8>(book, br, v, psize),
-        _ => partition_12::<0>(book, br, v, psize),
+/// How a partition is read, settled when the setup header is parsed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Path {
+    /// The class has no book in this pass.
+    Skip,
+    /// The book has no codewords: the residue ends here.
+    Unusable,
+    /// Formats 1 and 2 with a book dimension that divides the partition.
+    Dim1,
+    Dim2,
+    Dim4,
+    Dim8,
+    /// Formats 1 and 2, any other dimension.
+    Spill,
+    /// Format 0.
+    Scatter,
+}
+
+/// One pass of one classification.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    pub book: u8,
+    pub path: Path,
+}
+
+impl Step {
+    /// `book`: index into `books`, or negative for none.
+    pub fn new(kind: u32, book: i16, psize: usize, books: &[Codebook]) -> Self {
+        let Ok(index) = u8::try_from(book) else {
+            let path = Path::Skip;
+            return Step { book: 0, path };
+        };
+        let b = &books[usize::from(index)];
+        let path = match b.dim {
+            _ if !b.usable() => Path::Unusable,
+            _ if kind == 0 => Path::Scatter,
+            1 => Path::Dim1,
+            2 if psize % 2 == 0 => Path::Dim2,
+            4 if psize % 4 == 0 => Path::Dim4,
+            8 if psize % 8 == 0 => Path::Dim8,
+            _ => Path::Spill,
+        };
+        Step { book: index, path }
     }
 }
 
@@ -194,19 +262,25 @@ fn decode_passes(
     if !tabled {
         classes.resize(nvec * cpc, 0);
     }
-    let kind = res.kind;
     if live.len() < nvec * partitions {
         live.resize(nvec * partitions, Live::default());
     }
     let mut n_live = 0;
-    // Decode one partition with book `b`; `true` ends the residue.
-    let mut decode = |b: i16, at: usize, vec: usize, br: &mut BitReader| {
-        let book = &books[b as usize];
-        if !book.usable() {
-            return true;
-        }
+    // Decode one partition as `step` says; `true` ends the residue.
+    let mut decode = |step: Step, at: usize, vec: usize, br: &mut BitReader| {
+        let book = &books[step.book as usize];
+        let v = &mut out[at..vec * stride + size];
         prof::count(prof::EV_PARTITIONS, 1);
-        partition(kind, book, br, &mut out[at..vec * stride + size], psize)
+        match step.path {
+            Path::Skip => false,
+            Path::Unusable => true,
+            Path::Dim1 => partition_whole::<1>(book, br, &mut v[..psize]),
+            Path::Dim2 => partition_whole::<2>(book, br, &mut v[..psize]),
+            Path::Dim4 => partition_whole::<4>(book, br, &mut v[..psize]),
+            Path::Dim8 => partition_whole::<8>(book, br, &mut v[..psize]),
+            Path::Spill => partition_spill(book, br, v, psize),
+            Path::Scatter => partition_0(book, br, v, psize),
+        }
     };
     let mut pc = 0;
     while pc < partitions {
@@ -248,8 +322,7 @@ fn decode_passes(
                     cls,
                 };
                 n_live += usize::from(cascade > 1);
-                let b = res.books[cls as usize][0];
-                if b >= 0 && decode(b, at, j, br) {
+                if cascade & 1 != 0 && decode(res.steps[cls as usize][0], at, j, br) {
                     return Ok(());
                 }
             }
@@ -265,7 +338,7 @@ fn decode_passes(
             kept += usize::from(cascade > 1);
             if cascade & 1 != 0
                 && decode(
-                    res.books[p.cls as usize][pass],
+                    res.steps[p.cls as usize][pass],
                     p.at as usize,
                     p.vec as usize,
                     br,
