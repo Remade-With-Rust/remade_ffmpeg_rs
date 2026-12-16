@@ -111,27 +111,62 @@ fn fft(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
             im.swap(i, j);
         }
     }
-    // Butterfly stages, indexing the flattened per-stage twiddle tables.
-    let mut off = 0usize;
-    let mut len = 2usize;
-    while len <= n {
-        let half = len / 2;
-        let mut base = 0;
-        while base < n {
-            for k in 0..half {
-                let (a, b) = (base + k, base + k + half);
-                let (cr, ci) = (tw_c[off + k], tw_s[off + k]);
-                let tr = cr * re[b] - ci * im[b];
-                let ti = cr * im[b] + ci * re[b];
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+    butterflies(re, im, tw_c, tw_s);
+}
+
+/// The butterfly stages of [`fft`], walking the flattened per-stage twiddle tables.
+#[inline]
+fn butterflies(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    if have_avx() {
+        // SAFETY: AVX was detected; the function has no other requirement.
+        return unsafe { butterflies_avx(re, im, tw_c, tw_s) };
+    }
+    butterfly_stages(re, im, tw_c, tw_s);
+}
+
+/// Whether the AVX builds of the transform's loops may run.
+#[cfg(all(target_arch = "x86_64", feature = "simd"))]
+fn have_avx() -> bool {
+    static AVX: OnceLock<bool> = OnceLock::new();
+    *AVX.get_or_init(|| std::arch::is_x86_feature_detected!("avx"))
+}
+
+/// [`butterfly_stages`] compiled for AVX: the same safe loop, four lanes instead of two. Rust never
+/// fuses or reorders floating-point operations, so it rounds as the portable build does.
+///
+/// # Safety
+/// AVX must be available.
+#[cfg(all(target_arch = "x86_64", feature = "simd"))]
+#[target_feature(enable = "avx")]
+unsafe fn butterflies_avx(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
+    butterfly_stages(re, im, tw_c, tw_s);
+}
+
+// The body must inline into the `#[target_feature]` build for that build to mean anything.
+#[inline(always)]
+fn butterfly_stages(re: &mut [f64], im: &mut [f64], tw_c: &[f64], tw_s: &[f64]) {
+    let n = re.len();
+    let (mut tw_c, mut tw_s) = (tw_c, tw_s);
+    let mut half = 1usize;
+    while half < n {
+        let ((wr, rest_c), (wi, rest_s)) = (tw_c.split_at(half), tw_s.split_at(half));
+        let blocks = re.chunks_exact_mut(2 * half);
+        for (re, im) in blocks.zip(im.chunks_exact_mut(2 * half)) {
+            let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+            let a = ra.iter_mut().zip(ia);
+            let b = rb.iter_mut().zip(ib);
+            for (((ra, ia), (rb, ib)), (cr, ci)) in a.zip(b).zip(wr.iter().zip(wi)) {
+                let tr = cr * *rb - ci * *ib;
+                let ti = cr * *ib + ci * *rb;
+                *rb = *ra - tr;
+                *ib = *ia - ti;
+                *ra += tr;
+                *ia += ti;
             }
-            base += len;
         }
-        off += half;
-        len <<= 1;
+        (tw_c, tw_s) = (rest_c, rest_s);
+        half *= 2;
     }
 }
 
