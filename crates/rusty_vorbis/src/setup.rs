@@ -183,8 +183,10 @@ pub struct Codebook {
     /// entry is the per-dimension nearest in `O(dim·levels)` vs `O(entries·dim)`. Quality-neutral
     /// (it's the min-error entry, same as the brute-force search at λ=0; verified).
     pub lattice: Option<(Vec<f32>, u32)>,
-    /// Used-entry VQ vectors in **structure-of-arrays** layout: `used_vq[d·used_count + i]` is
-    /// dimension `d` of the `i`-th used entry, so each dimension's column is contiguous. Sparse
+    /// Used-entry VQ vectors in **structure-of-arrays** layout: `used_vq[d·stride + i]` is
+    /// dimension `d` of the `i`-th used entry, so each dimension's column is contiguous. `stride` is
+    /// the used count rounded up to a whole number of 8-lane vectors ([`used_stride`]); the padding
+    /// has infinite `used_len`, so it costs infinity (or NaN at λ = 0) and is never chosen. Sparse
     /// books (e.g. the dim-8 residue book uses 81 of 6561 entries) iterate only the live entries;
     /// the SoA columns let the branchless distance pass in [`quantize_vector`] auto-vectorize.
     used_vq: Vec<f32>,
@@ -193,6 +195,11 @@ pub struct Codebook {
     /// Codeword length (as `f32`) for each packed used column `i` — a contiguous column so the
     /// rate-distortion term `λ·len` adds into the cost vector without a gather.
     used_len: Vec<f32>,
+}
+
+/// Column length in [`Codebook::used_vq`] for `used` entries: whole 8-lane vectors.
+fn used_stride(used: usize) -> usize {
+    used.next_multiple_of(8)
 }
 
 /// Cached AVX2 availability — the residue-VQ quantizer is called hundreds of thousands of times
@@ -276,13 +283,17 @@ impl Codebook {
     fn brute_cost_scalar(&self, vector: &[f32], lambda: f32, cost: &mut [f32]) {
         let dim = self.dimensions as usize;
         let uc = cost.len();
+        let stride = used_stride(uc);
         let v0 = vector[0];
         for (c, &u) in cost.iter_mut().zip(&self.used_vq[0..uc]) {
             let diff = v0 - u;
             *c = diff * diff;
         }
         for (d, &vd) in vector[..dim].iter().enumerate().skip(1) {
-            for (c, &u) in cost.iter_mut().zip(&self.used_vq[d * uc..(d + 1) * uc]) {
+            for (c, &u) in cost
+                .iter_mut()
+                .zip(&self.used_vq[d * stride..d * stride + uc])
+            {
                 let diff = vd - u;
                 *c += diff * diff;
             }
@@ -301,13 +312,13 @@ impl Codebook {
     ///
     /// # Safety
     /// Requires the `avx2` target feature (checked by the caller), `vector.len() == dimensions`,
-    /// and the packed columns' own invariant: `used_vq` holds `dim * uc` values and `used_len` holds
-    /// `uc`, for `uc = used_entry.len()`. Reads stay below those lengths.
+    /// and the packed columns' own invariant: `used_len` holds `stride` values, a multiple of 8, and
+    /// `used_vq` holds `dim * stride`. Reads stay below those lengths.
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]
     #[target_feature(enable = "avx2")]
     unsafe fn brute_argmin_avx2(&self, vector: &[f32], lambda: f32) -> usize {
         use std::arch::x86_64::*;
-        let uc = self.used_entry.len();
+        let stride = self.used_len.len();
         let lam = _mm256_set1_ps(lambda);
         let vq = self.used_vq.as_ptr();
         let lens = self.used_len.as_ptr();
@@ -315,10 +326,11 @@ impl Codebook {
         let mut best_i = _mm256_setzero_si256();
         let mut index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mut i = 0usize;
-        while i + 8 <= uc {
+        while i < stride {
             let mut acc = _mm256_setzero_ps();
             for (d, &v) in vector.iter().enumerate() {
-                let diff = _mm256_sub_ps(_mm256_set1_ps(v), _mm256_loadu_ps(vq.add(d * uc + i)));
+                let column = _mm256_loadu_ps(vq.add(d * stride + i));
+                let diff = _mm256_sub_ps(_mm256_set1_ps(v), column);
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(diff, diff));
             }
             let rate = _mm256_mul_ps(lam, _mm256_loadu_ps(lens.add(i)));
@@ -337,19 +349,6 @@ impl Codebook {
             if c < best_cost || (c == best_cost && (a as usize) < best_at) {
                 (best_cost, best_at) = (c, a as usize);
             }
-        }
-        // Scalar tail (same order, so same rounding).
-        while i < uc {
-            let mut e = 0.0f32;
-            for (d, &v) in vector.iter().enumerate() {
-                let diff = v - *vq.add(d * uc + i);
-                e += diff * diff;
-            }
-            let c = e + lambda * *lens.add(i);
-            if c < best_cost {
-                (best_cost, best_at) = (c, i);
-            }
-            i += 1;
         }
         best_at
     }
@@ -514,14 +513,15 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
                     len_f.push(len as f32);
                 }
             }
-            let uc = entry.len();
-            let mut uvq = vec![0.0f32; dim * uc];
+            let stride = used_stride(entry.len());
+            let mut uvq = vec![0.0f32; dim * stride];
             for (i, &e) in entry.iter().enumerate() {
                 let src = e as usize * dim;
                 for d in 0..dim {
-                    uvq[d * uc + i] = v[src + d];
+                    uvq[d * stride + i] = v[src + d];
                 }
             }
+            len_f.resize(stride, f32::INFINITY);
             (uvq, entry, len_f)
         }
         _ => (Vec::new(), Vec::new(), Vec::new()),
