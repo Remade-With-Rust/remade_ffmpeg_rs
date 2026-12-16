@@ -16,13 +16,15 @@ and II). No C, no FFI, and no runtime dependencies.
   within 1 LSB.
 - **Complete.** Encoding covers CBR (8–320 kbps) and VBR, mono, joint stereo,
   stereo and dual channel (chosen per encoder with
-  `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block switching, per-band
-  noise shaping, the bit reservoir, and gapless LAME-style Info/Xing tags.
+  `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block
+  switching, per-band noise shaping, the bit reservoir, and gapless LAME-style
+  Info/Xing tags.
 - **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
   encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
   native decoder, and encoding about 2× faster than LAME.
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
-  safe scalar reference that produces identical output. The crate is fuzzed,
+  safe scalar reference that produces identical output, and the output buffers
+  those kernels fill. The crate is fuzzed,
   and its tests pass under Miri and the Address, Thread and Memory sanitizers.
 - **Portable.** It builds for every Rust target. It uses AVX on x86-64 and NEON
   on AArch64, and WebAssembly builds produce bit-identical output to native.
@@ -165,6 +167,13 @@ The encoder in 1.2.3 and later is 1.43× faster than 1.2.2 (19 of 20 rounds),
 with byte-identical output. It is about 2× faster than LAME (20 of 20 rounds),
 though LAME still scores higher on PEAQ: by up to 0.1 ODG at 160 kbps and
 above, and by more at lower bitrates (see the table above).
+
+**1.3.0** is faster again, with byte-identical output: 1.37× at encoding (19 of
+20 rounds) and 1.13× at decoding (15 of 20) against 1.2.5, by the same method
+and on the same kind of input. The machine was shared during that run, so the
+tables above keep their earlier timings and only the round-by-round ratios are
+given here. Instruction counts, which do not depend on load, fall 18–27% for
+the encoder and 14–16% for the decoder.
 
 A two-stage threaded decoder, `decode_pipelined`, is also available for
 spreading one stream over two cores.

@@ -25,8 +25,10 @@ are in [`docs/history.md`](docs/history.md).
 
 ### Performance
 
-Output is byte-identical to 1.2.5, encoder and decoder. Instruction counts are
-from callgrind over real music and speech.
+Output is byte-identical to 1.2.5, encoder and decoder. On the clock, encoding is
+1.37× faster (19 of 20 rounds) and decoding 1.13× (15 of 20), medians of pinned,
+alternating rounds. Instruction counts are from callgrind over real music and
+speech.
 
 - **Encoder: 18–27% fewer instructions.** All of it is in choosing Huffman
   tables, which was a quarter of a CBR encode. The search costs every codebook in
