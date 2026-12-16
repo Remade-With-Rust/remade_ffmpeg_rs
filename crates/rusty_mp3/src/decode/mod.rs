@@ -13,7 +13,7 @@
 
 use crate::{Error, Result};
 
-use crate::frame::{GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES};
+use crate::frame::{GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBAND_LINES};
 use crate::header::FrameHeader;
 
 pub mod antialias;
@@ -350,6 +350,27 @@ pub struct Mp3Decode {
     /// The granule spectrum the entropy stage writes and the transform reads,
     /// reused so a granule does not start by zeroing 4.6 KB (see `entropy`).
     spectrum: GranuleSpectrum,
+    /// Per channel, the line `spectrum` is +0.0 from: what the last granule wrote,
+    /// and what the transform spread from it, lies below (see `touched_lines`).
+    dirty: [usize; 2],
+}
+
+/// The line above which a granule leaves its spectrum all +0.0, given that the
+/// stages up to requantization wrote only lines below `coded`.
+///
+/// Two later stages write the spectrum in place. Joint stereo maps a line of one
+/// channel to the same line of both, and zero to zero, so `coded` is the larger of
+/// the two channels'. Alias reduction combines the eight lines either side of a
+/// subband edge, so it can carry a value past `coded` only across the edge at or
+/// above it, by eight lines. Both turn +0.0 inputs into +0.0: alias reduction
+/// forms `0 * cs - 0 * ca` and `0 * cs + 0 * ca` with `ca < 0 < cs`, which are
+/// `0 - (-0)` and `0 + (-0)`, and the stereo stages add, subtract or scale by a
+/// positive factor. `spectrum_is_zero_above_the_watermark` checks the claim.
+fn touched_lines(coded: usize) -> usize {
+    if coded == 0 {
+        return 0;
+    }
+    (coded.div_ceil(SUBBAND_LINES) * SUBBAND_LINES + 8).min(GRANULE_LINES)
 }
 
 impl Mp3Decode {
@@ -393,11 +414,13 @@ impl Mp3Decode {
             transform,
             last_concealed,
             spectrum,
+            dirty,
         } = self;
         *last_concealed = false;
         *last_concealed = entropy(
             reservoir,
             spectrum,
+            dirty,
             header,
             side_info_bytes,
             frame_main_data,
@@ -438,6 +461,7 @@ impl Mp3Decode {
         self.last_concealed = entropy(
             &mut self.reservoir,
             &mut self.spectrum,
+            &mut self.dirty,
             header,
             side_info_bytes,
             frame_main_data,
@@ -476,6 +500,7 @@ impl Mp3Decode {
 fn entropy(
     reservoir: &mut reservoir::Reservoir,
     spectrum: &mut GranuleSpectrum,
+    dirty: &mut [usize; 2],
     header: &FrameHeader,
     side_info_bytes: &[u8],
     frame_main_data: &[u8],
@@ -525,12 +550,15 @@ fn entropy(
     let mut scalefac: [[scalefactors::ScaleFactors; 2]; 2] = Default::default();
     for gr in 0..granules {
         // `spectrum` is reused across granules and frames, not rebuilt zeroed
-        // per granule: each coded channel's writer defines all 576 of its lines
-        // (`decode_dequant_long` writes the tail zeros, `requantize::apply`
-        // fills first), and `nonzero[ch]` is set alongside. Channel 1 of a mono
-        // stream is never read. Only a concealed granule must start from zero.
+        // per granule: each coded channel's writer defines its lines below
+        // `dirty[ch]`, and the rest are +0.0 already (a long block's tail is
+        // cleared below, `requantize::apply` fills first). `nonzero[ch]`
+        // is set alongside. Channel 1 of a mono stream is neither read nor
+        // written, so it keeps its mark. Only a concealed granule must start
+        // from zero.
         if missing_bits > 0 {
             *spectrum = GranuleSpectrum::default();
+            *dirty = [0; 2];
             // This granule starts in main data that is not there. Reading it
             // from wherever the buffer happens to start decodes garbage (loud:
             // it is Huffman data read out of phase), so it is SILENT instead,
@@ -551,6 +579,7 @@ fn entropy(
             concealed += 1;
             continue;
         }
+        let mut coded = [0usize; 2];
         for ch in 0..channels {
             let gi = &si.granules[gr][ch];
             // Block-type census: which IMDCT path this granule/channel takes.
@@ -579,11 +608,12 @@ fn entropy(
                 prof::time(&prof::REQUANT, || {
                     requantize::apply(header, gi, &sf, &coeffs, nz, &mut spectrum.lines[ch]);
                 });
+                coded[ch] = GRANULE_LINES;
                 nz
             } else {
                 // D16: Huffman and requantize fused (timed as Huffman).
-                prof::time(&prof::HUFFMAN, || {
-                    huffman::decode_dequant_long(
+                coded[ch] = prof::time(&prof::HUFFMAN, || {
+                    huffman::decode_dequant_coded(
                         main,
                         &mut bit_pos,
                         part2_3_end,
@@ -592,11 +622,17 @@ fn entropy(
                         &sf,
                         &mut spectrum.lines[ch],
                     )
-                })
+                });
+                if let Some(stale) = spectrum.lines[ch].get_mut(coded[ch]..dirty[ch]) {
+                    stale.fill(0.0);
+                }
+                coded[ch]
             };
             spectrum.nonzero[ch] = nz;
             scalefac[gr][ch] = sf;
         }
+        // Joint stereo can spread either channel's lines to the other.
+        dirty[..channels].fill(touched_lines(coded[0].max(coded[1])));
 
         // 7. Joint-stereo (MS / intensity) across the two channels.
         prof::time(&prof::STEREO, || {

@@ -441,6 +441,24 @@ pub fn decode_dequant_long(
     sf: &ScaleFactors,
     out: &mut [f32; GRANULE_LINES],
 ) -> usize {
+    let nz = decode_dequant_coded(main, bit_pos, part2_3_end, header, gi, sf, out);
+    out[nz..].fill(0.0);
+    nz
+}
+
+/// [`decode_dequant_long`] without the tail: writes the lines below the returned
+/// rzero count and leaves the rest of `out` as it was. The decoder reuses one
+/// spectrum and knows how much of it the last granule touched, so it clears only
+/// that (`mod.rs`, `touched_lines`).
+pub(crate) fn decode_dequant_coded(
+    main: &[u8],
+    bit_pos: &mut usize,
+    part2_3_end: usize,
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+    out: &mut [f32; GRANULE_LINES],
+) -> usize {
     // No up-front fill: `decode_into` writes every line below the rzero count it
     // returns (empty-book regions included), so only the tail is zeroed, after.
     let pow2q = super::requantize::pow2_quarter_table();
@@ -464,9 +482,7 @@ pub fn decode_dequant_long(
         band: 0,
         band_end: off[1] as usize,
     };
-    let nz = decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink);
-    sink.out[nz..].fill(0.0);
-    nz
+    decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink)
 }
 
 /// Where decoded values go: coefficients ([`IntSink`]) or dequantized lines
