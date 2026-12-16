@@ -281,14 +281,16 @@ impl VorbisEncoder {
         sample_rate: u32,
     ) -> Result<()> {
         self.init_stream(channels, sample_rate)?;
-        let ch = self.channels;
-        let n = interleaved.len() / ch;
-        for i in 0..n {
-            for c in 0..ch {
-                self.chans[c].push(interleaved[i * ch + c]);
-            }
-        }
+        self.append(interleaved, |x| x);
         Ok(())
+    }
+
+    /// Split whole interleaved frames into the per-channel buffers.
+    fn append<T: Copy>(&mut self, interleaved: &[T], to_f32: impl Fn(T) -> f32) {
+        for (c, chan) in self.chans.iter_mut().enumerate() {
+            let frames = interleaved.chunks_exact(self.channels);
+            chan.extend(frames.map(|frame| to_f32(frame[c])));
+        }
     }
 
     /// Feed interleaved `i16` PCM (converted as `sample / 32768.0`, the exact
@@ -300,13 +302,7 @@ impl VorbisEncoder {
         sample_rate: u32,
     ) -> Result<()> {
         self.init_stream(channels, sample_rate)?;
-        let ch = self.channels;
-        let n = interleaved.len() / ch;
-        for i in 0..n {
-            for c in 0..ch {
-                self.chans[c].push(interleaved[i * ch + c] as f32 / 32768.0);
-            }
-        }
+        self.append(interleaved, |x| f32::from(x) / 32768.0);
         Ok(())
     }
 
