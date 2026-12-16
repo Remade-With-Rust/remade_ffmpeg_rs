@@ -585,7 +585,7 @@ impl Decoder {
                 ChFloor::Unused => t.fill(0.0),
                 _ if lines == 0 => t.fill(0.0),
                 fl => {
-                    let lit = &mut spec[..];
+                    let lit = &mut spec[..lines];
                     let floor =
                         &self.setup.floors[mapping.submap_floor[mapping.mux[c] as usize] as usize];
                     match (floor, fl) {
