@@ -131,8 +131,8 @@ pub(crate) struct Scratch {
     live: Vec<Live>,
 }
 
-/// Decode `nvec` vectors of `size` scalars each into `out` (`nvec * size`),
-/// skipping vectors with `skip[j]` set.
+/// Decode `skip.len()` vectors of `size` scalars each into `out`, vector `j` at
+/// `j * stride`, skipping those with `skip[j]` set.
 ///
 /// Pass 0 visits every partition, because the classifications are read along
 /// with it. It lists the partitions whose class has a later book, and the
@@ -146,12 +146,13 @@ pub(crate) fn decode_inner(
     books: &[Codebook],
     br: &mut BitReader,
     size: usize,
+    stride: usize,
     skip: &[bool],
     out: &mut [f32],
     scratch: &mut Scratch,
 ) -> Result<usize, BadPacket> {
     let mut coded = 0;
-    decode_passes(res, books, br, size, skip, out, scratch, &mut coded)?;
+    decode_passes(res, books, br, size, stride, skip, out, scratch, &mut coded)?;
     Ok(coded.min(size))
 }
 
@@ -162,6 +163,7 @@ fn decode_passes(
     books: &[Codebook],
     br: &mut BitReader,
     size: usize,
+    stride: usize,
     skip: &[bool],
     out: &mut [f32],
     scratch: &mut Scratch,
@@ -204,7 +206,7 @@ fn decode_passes(
             return true;
         }
         prof::count(prof::EV_PARTITIONS, 1);
-        partition(kind, book, br, &mut out[at..(vec + 1) * size], psize)
+        partition(kind, book, br, &mut out[at..vec * stride + size], psize)
     };
     let mut pc = 0;
     while pc < partitions {
@@ -235,7 +237,7 @@ fn decode_passes(
                     continue;
                 }
                 let cls = table[rows[j] + k];
-                let at = j * size + offs;
+                let at = j * stride + offs;
                 let cascade = res.cascade[cls as usize];
                 if cascade != 0 {
                     *coded = offs + psize + res.spill;

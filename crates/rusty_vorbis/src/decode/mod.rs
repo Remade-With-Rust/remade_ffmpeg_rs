@@ -50,6 +50,7 @@
 //! is a tolerance plus SNR, not bit-exactness).
 
 mod bits;
+mod channels;
 mod floor;
 mod header;
 mod imdct;
@@ -100,12 +101,12 @@ pub struct Decoder {
     dct_prev: Vec<f32>,
 
     // --- per-packet scratch (sized once) ---
-    /// Spectra, `channels x n/2` with stride `n/2` of the current block. All
-    /// zero between packets: each packet clears what it wrote.
+    /// Spectra, `channels x bs[1]/2`. Channel `c` is +0.0 from line `coded[c]`
+    /// up, between packets too, so a packet clears only what the last one left.
     spectra: Vec<f32>,
     /// Residue-2 interleaved vector (`channels x bs[1]/2`), zero between packets.
     interleave: Vec<f32>,
-    /// Per channel: the lines of the current spectrum that can be nonzero.
+    /// Per channel: the lines of its spectrum that can be nonzero.
     coded: Vec<usize>,
     /// Decoded PCM, planar, channel `c` at `c * max_frames`.
     pcm: Vec<f32>,
@@ -320,38 +321,9 @@ impl Decoder {
         }
         let frames = self.decode(packet)?;
         let t0 = prof::now();
-        self.interleave_into(frames, out);
+        channels::join(&self.pcm, self.max_frames, frames, out);
         prof::add(prof::INTERLEAVE, t0);
         Ok(frames)
-    }
-
-    fn interleave_into(&self, frames: usize, out: &mut [f32]) {
-        let ch = self.channels;
-        let half = self.max_frames;
-        if frames == 0 {
-            return;
-        }
-        let out = &mut out[..frames * ch];
-        match ch {
-            1 => out.copy_from_slice(&self.pcm[..frames]),
-            2 => {
-                let (l, r) = (&self.pcm[..frames], &self.pcm[half..half + frames]);
-                for ((o, &a), &b) in out.chunks_exact_mut(2).zip(l).zip(r) {
-                    o[0] = a;
-                    o[1] = b;
-                }
-            }
-            _ => {
-                // Frame-major: `ch` sequential read streams, one contiguous
-                // write pass.
-                let pcm = &self.pcm;
-                for (f, o) in out.chunks_exact_mut(ch).enumerate() {
-                    for (c, d) in o.iter_mut().enumerate() {
-                        *d = pcm[c * half + f];
-                    }
-                }
-            }
-        }
     }
 
     fn decode_core(&mut self, packet: &[u8]) -> Result<usize> {
@@ -415,11 +387,11 @@ impl Decoder {
 
         tp = prof::add(prof::FLOOR_DECODE, tp);
         // 2. Residues, decoded straight into the spectra.
-        // Both buffers are zero here, so a line nothing was added to needs no
-        // work until the IMDCT: it stays +0.0 through coupling and the floor.
-        let spectra = &mut self.spectra[..ch * n2];
+        // A line past the coded ones needs no work until the IMDCT: it stays
+        // +0.0 through coupling and the floor.
+        let half = self.bs[1] / 2;
+        let spectra = &mut self.spectra[..];
         let coded = &mut self.coded[..];
-        coded.fill(0);
         {
             let setup = &self.setup;
             let mapping = &setup.mappings[mapping_idx];
@@ -431,8 +403,16 @@ impl Decoder {
                 self.skip.clear();
                 self.skip
                     .extend(chans.iter().map(|&c| self.no_residue[c as usize]));
+                let silent = self.skip.iter().all(|&s| s);
+                if silent || res.kind != 2 {
+                    for &c in chans {
+                        let c = c as usize;
+                        spectra[c * half..][..coded[c]].fill(0.0);
+                        coded[c] = 0;
+                    }
+                }
                 let bad = if res.kind == 2 {
-                    if self.skip.iter().all(|&s| s) {
+                    if silent {
                         Ok(())
                     } else {
                         let nv = chans.len();
@@ -442,43 +422,22 @@ impl Decoder {
                             &setup.books,
                             &mut br,
                             nv * n2,
+                            nv * n2,
                             &[false],
                             iv,
                             &mut self.residue,
                         );
                         tp = prof::add(prof::RESIDUE, tp);
                         if let Ok(end) = r {
-                            // De-interleave into the submap's channels.
                             let lines = end.div_ceil(nv);
-                            let iv = &mut iv[..lines * nv];
+                            channels::split(&mut iv[..lines * nv], chans, spectra, half);
                             for &c in chans {
-                                coded[c as usize] = lines;
-                            }
-                            if nv == 1 {
-                                let c = chans[0] as usize;
-                                spectra[c * n2..c * n2 + lines].copy_from_slice(iv);
-                            } else if nv == 2 {
-                                // `chans` is ascending, so c0 < c1: two disjoint
-                                // channel slices, zipped (vectorisable).
-                                let (c0, c1) = (chans[0] as usize, chans[1] as usize);
-                                let (lo, hi) = spectra.split_at_mut(c1 * n2);
-                                let s0 = &mut lo[c0 * n2..c0 * n2 + lines];
-                                for ((a, b), pair) in
-                                    s0.iter_mut().zip(&mut hi[..lines]).zip(iv.chunks_exact(2))
-                                {
-                                    *a = pair[0];
-                                    *b = pair[1];
+                                let c = c as usize;
+                                if lines < coded[c] {
+                                    spectra[c * half..][lines..coded[c]].fill(0.0);
                                 }
-                            } else {
-                                // Frame-major: one contiguous read pass, `nv`
-                                // sequential write streams.
-                                for (k, frame) in iv.chunks_exact(nv).enumerate() {
-                                    for (&c, &v) in chans.iter().zip(frame) {
-                                        spectra[c as usize * n2 + k] = v;
-                                    }
-                                }
+                                coded[c] = lines;
                             }
-                            iv.fill(0.0);
                         }
                         tp = prof::add(prof::DEINTERLEAVE, tp);
                         r.map(|_| ())
@@ -490,6 +449,7 @@ impl Decoder {
                         &setup.books,
                         &mut br,
                         n2,
+                        half,
                         &self.skip,
                         spectra,
                         &mut self.residue,
@@ -506,6 +466,7 @@ impl Decoder {
                         &setup.books,
                         &mut br,
                         n2,
+                        n2,
                         &self.skip,
                         iv,
                         &mut self.residue,
@@ -514,7 +475,7 @@ impl Decoder {
                         for (iv, &c) in iv.chunks_exact_mut(n2).zip(chans) {
                             let c = c as usize;
                             coded[c] = lines;
-                            spectra[c * n2..c * n2 + lines].copy_from_slice(&iv[..lines]);
+                            spectra[c * half..][..lines].copy_from_slice(&iv[..lines]);
                             iv[..lines].fill(0.0);
                         }
                     }
@@ -523,6 +484,7 @@ impl Decoder {
                 tp = prof::add(prof::RESIDUE, tp);
                 if bad.is_err() {
                     spectra.fill(0.0);
+                    coded.fill(0);
                     self.interleave.fill(0.0);
                     return Err(Error::invalid("vorbis: undecodable residue"));
                 }
@@ -535,11 +497,11 @@ impl Decoder {
             let lines = coded[m].max(coded[a]);
             (coded[m], coded[a]) = (lines, lines);
             let (mv, av) = if m < a {
-                let (lo, hi) = spectra.split_at_mut(a * n2);
-                (&mut lo[m * n2..m * n2 + lines], &mut hi[..lines])
+                let (lo, hi) = spectra.split_at_mut(a * half);
+                (&mut lo[m * half..][..lines], &mut hi[..lines])
             } else {
-                let (lo, hi) = spectra.split_at_mut(m * n2);
-                (&mut hi[..lines], &mut lo[a * n2..a * n2 + lines])
+                let (lo, hi) = spectra.split_at_mut(m * half);
+                (&mut hi[..lines], &mut lo[a * half..][..lines])
             };
             for (pm, pa) in mv.iter_mut().zip(av.iter_mut()) {
                 let (m, a) = (*pm, *pa);
@@ -562,12 +524,11 @@ impl Decoder {
         tp = prof::add(prof::COUPLING, tp);
         // 4. Floor curves, IMDCT, overlap-add.
         let blockflag = self.setup.modes[mode].blockflag as usize;
-        let half = self.bs[1] / 2;
         let out_len = rws - lws;
         let plen = self.prev_len;
         let mapping = &self.setup.mappings[mapping_idx];
         for c in 0..ch {
-            let spec = &mut spectra[c * n2..(c + 1) * n2];
+            let spec = &mut spectra[c * half..][..n2];
             let t = &mut self.dct_out[c * half..c * half + n2];
             let lines = coded[c];
             match self.ch_floor[c] {
@@ -597,7 +558,6 @@ impl Decoder {
                     tp = prof::add(prof::IMDCT, tp);
                 }
             }
-            spec[..lines].fill(0.0);
             if self.has_prev {
                 let pcm = &mut self.pcm[c * self.max_frames..][..out_len];
                 let (overlap, rest) = pcm.split_at_mut(plen);
