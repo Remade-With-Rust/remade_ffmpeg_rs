@@ -202,6 +202,8 @@ pub struct Codebook {
     pub(crate) min_len: u8,
     /// The windowed search for a sparse two-dimensional book.
     grid: Option<Grid>,
+    /// The levels of a `lattice` book, if they are evenly spaced.
+    levels: Option<Levels>,
 }
 
 /// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
@@ -230,6 +232,59 @@ fn zero_radius(vq: &[f32], lengths: &[u8], dim: usize) -> f32 {
     smallest * 0.499
 }
 
+/// Evenly spaced levels, sorted, for finding the one nearest to a value by rounding.
+struct Levels {
+    /// `(level, its index in the book's own order)`, ascending, between infinite sentinels.
+    sorted: Vec<(f32, u32)>,
+    first: f32,
+    inv_step: f32,
+}
+
+/// The positions of `values` in ascending order and one over their spacing, if it is even.
+fn even_steps(values: &[f32]) -> Option<(Vec<usize>, f32)> {
+    let n = values.len();
+    if n < 2 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let step = (values[order[n - 1]] - values[order[0]]) / (n - 1) as f32;
+    let even = |w: &[usize]| ((values[w[1]] - values[w[0]]) - step).abs() <= step * 1e-3;
+    (step > 0.0 && order.windows(2).all(even)).then(|| (order, 1.0 / step))
+}
+
+impl Levels {
+    fn new(values: &[f32]) -> Option<Levels> {
+        let (order, inv_step) = even_steps(values)?;
+        let mut sorted = vec![(f32::INFINITY, 0)];
+        sorted.extend(order.iter().map(|&i| (values[i], i as u32)));
+        sorted.push((f32::INFINITY, 0));
+        Some(Levels {
+            first: values[order[0]],
+            sorted,
+            inv_step,
+        })
+    }
+
+    /// What scanning the levels in book order for the least squared distance returns: the nearest
+    /// level, the one first in book order on a tie, and 0 for NaN.
+    #[inline]
+    fn nearest(&self, x: f32) -> u32 {
+        // The level rounded to is at most one off the nearest, so its neighbours settle it.
+        // Saturating: anything off the end lands on the last level.
+        let at = ((x - self.first) * self.inv_step + 0.5) as usize;
+        let at = at.min(self.sorted.len() - 3);
+        let (mut best, mut best_j) = (f32::INFINITY, 0u32);
+        for &(level, j) in &self.sorted[at..at + 3] {
+            let d = (x - level) * (x - level);
+            if d < best || (d == best && j < best_j) {
+                (best, best_j) = (d, j);
+            }
+        }
+        best_j
+    }
+}
+
 /// A two-dimensional book whose components both take the same evenly spaced levels, with some of
 /// the combinations unused: its entries laid out as a grid, so the rate-distortion search can look
 /// only where the answer can be.
@@ -256,16 +311,8 @@ impl Grid {
         if dim != 2 || !(2..=64).contains(&n) || lengths.len() > n * n {
             return None;
         }
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+        let (order, inv_step) = even_steps(values)?;
         let levels: Vec<f32> = order.iter().map(|&i| values[i]).collect();
-        let step = (levels[n - 1] - levels[0]) / (n - 1) as f32;
-        let even = |w: &[f32]| ((w[1] - w[0]) - step).abs() <= step * 1e-3;
-        if step.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-            || !levels.windows(2).all(even)
-        {
-            return None;
-        }
         // Entry `j1 * n + j0` is (values[j0], values[j1]).
         let mut cells = Vec::with_capacity(n * n);
         for &j1 in &order {
@@ -293,7 +340,7 @@ impl Grid {
             })
             .collect();
         Some(Grid {
-            inv_step: 1.0 / step,
+            inv_step,
             levels,
             cells,
             seeds: seeds?,
@@ -385,6 +432,13 @@ impl Codebook {
         if let Some((levels, base)) = &self.lattice {
             let mut entry = 0u32;
             let mut mul = 1u32;
+            if let Some(levels) = &self.levels {
+                for &v in vector {
+                    entry += levels.nearest(v) * mul;
+                    mul *= *base;
+                }
+                return entry;
+            }
             for &v in vector {
                 let mut best_j = 0usize;
                 let mut best_d = f32::INFINITY;
@@ -694,6 +748,9 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
     let min_len = lengths.iter().copied().filter(|&l| l > 0).min();
 
     Ok(Codebook {
+        levels: lattice
+            .as_ref()
+            .and_then(|(l, _): &(Vec<f32>, u32)| Levels::new(l)),
         grid,
         min_len: min_len.unwrap_or(0),
         zero_radius,
@@ -1387,6 +1444,47 @@ mod tests {
         }
         // The residue books: 28-40.
         assert_eq!(covered, 13);
+    }
+
+    /// Rounding to a level gives what the scan over the levels does: everywhere, half-way between
+    /// two levels, off both ends, and for infinities and NaN.
+    #[test]
+    fn nearest_level_matches_the_scan() {
+        let s = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let lattices = s.codebooks.iter().filter_map(|cb| cb.lattice.as_ref());
+        let mut covered = 0;
+        for (values, _) in lattices {
+            covered += 1;
+            let levels = Levels::new(values).expect("residue levels are evenly spaced");
+            let span = values.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let scan = |x: f32| {
+                let (mut best_j, mut best_d) = (0usize, f32::INFINITY);
+                for (j, &lvl) in values.iter().enumerate() {
+                    let d = (x - lvl) * (x - lvl);
+                    if d < best_d {
+                        (best_d, best_j) = (d, j);
+                    }
+                }
+                best_j as u32
+            };
+            let mut xs = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -0.0];
+            xs.extend((-6000..=6000).map(|i| i as f32 / 5000.0 * span));
+            for pair in values
+                .iter()
+                .flat_map(|a| values.iter().map(move |b| (a + b) / 2.0))
+            {
+                let bits = pair.to_bits();
+                xs.extend([
+                    pair,
+                    f32::from_bits(bits + 1),
+                    f32::from_bits(bits.max(1) - 1),
+                ]);
+            }
+            for x in xs {
+                assert_eq!(levels.nearest(x), scan(x), "{x}");
+            }
+        }
+        assert_eq!(covered, 6);
     }
 
     #[test]
