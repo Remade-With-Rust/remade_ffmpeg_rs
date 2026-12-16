@@ -122,7 +122,7 @@ pub struct Decoder {
     ch_floor: Vec<ChFloor>,
     no_residue: Vec<bool>,
     skip: Vec<bool>,
-    classes: Vec<u8>,
+    residue: residue::Scratch,
     dct_out: Vec<f32>,
     fft_scratch: Vec<[f32; 2]>,
     blk: Vec<f32>,
@@ -170,7 +170,7 @@ impl Decoder {
             ch_floor: vec![ChFloor::Unused; channels],
             no_residue: vec![false; channels],
             skip: Vec::with_capacity(channels),
-            classes: Vec::new(),
+            residue: residue::Scratch::default(),
             dct_out: vec![0.0; half],
             fft_scratch: vec![[0.0; 2]; half / 2],
             blk: vec![0.0; bs[1]],
@@ -449,7 +449,7 @@ impl Decoder {
                             nv * n2,
                             &[false],
                             iv,
-                            &mut self.classes,
+                            &mut self.residue,
                         );
                         tp = prof::add(prof::RESIDUE, tp);
                         if r.is_ok() {
@@ -491,7 +491,7 @@ impl Decoder {
                         n2,
                         &self.skip,
                         spectra,
-                        &mut self.classes,
+                        &mut self.residue,
                     )
                 } else {
                     let nv = chans.len();
@@ -504,7 +504,7 @@ impl Decoder {
                         n2,
                         &self.skip,
                         iv,
-                        &mut self.classes,
+                        &mut self.residue,
                     );
                     for (j, &c) in chans.iter().enumerate() {
                         spectra[c as usize * n2..(c as usize + 1) * n2]

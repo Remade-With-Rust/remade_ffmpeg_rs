@@ -103,8 +103,28 @@ fn partition(kind: u8, book: &Codebook, br: &mut BitReader, v: &mut [f32], psize
     }
 }
 
+/// A partition whose class has cascade books beyond the pass at hand.
+#[derive(Clone, Copy, Default)]
+struct Live {
+    /// First scalar of the partition in `out`.
+    at: u32,
+    vec: u8,
+    cls: u8,
+}
+
+/// Reusable scratch of [`decode_inner`].
+#[derive(Default)]
+pub(crate) struct Scratch {
+    classes: Vec<u8>,
+    live: Vec<Live>,
+}
+
 /// Decode `nvec` vectors of `size` scalars each into `out` (`nvec * size`),
-/// skipping vectors with `skip[j]` set. `classes` is reusable scratch.
+/// skipping vectors with `skip[j]` set.
+///
+/// Pass 0 visits every partition, because the classifications are read along
+/// with it. It lists the partitions whose class has a later book, and the
+/// following passes walk that list, shortened as the cascades end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_inner(
     res: &Residue,
@@ -113,8 +133,9 @@ pub(crate) fn decode_inner(
     size: usize,
     skip: &[bool],
     out: &mut [f32],
-    classes: &mut Vec<u8>,
+    scratch: &mut Scratch,
 ) -> Result<(), BadPacket> {
+    let Scratch { classes, live } = scratch;
     let nvec = skip.len();
     let begin = (res.begin as usize).min(size);
     let end = (res.end as usize).min(size);
@@ -134,56 +155,80 @@ pub(crate) fn decode_inner(
     classes.resize(nvec * stride, 0);
     let ncls = res.classifications;
     let kind = res.kind;
-    'done: for pass in 0..8 {
-        let mut pc = 0;
-        while pc < partitions {
-            if pass == 0 {
-                for j in 0..nvec {
-                    if skip[j] {
-                        continue;
-                    }
-                    if !classbook.usable() {
-                        break 'done;
-                    }
-                    let mut temp = classbook.decode(br);
-                    prof::count(prof::EV_CLASSWORDS, 1);
-                    if br.eop() {
-                        break 'done;
-                    }
-                    let row = &mut classes[j * stride + pc..j * stride + pc + cpc];
-                    for c in row.iter_mut().rev() {
-                        *c = (temp % ncls) as u8;
-                        temp /= ncls;
-                    }
-                }
+    if live.len() < nvec * partitions {
+        live.resize(nvec * partitions, Live::default());
+    }
+    let mut n_live = 0;
+    // Decode one partition with book `b`; `true` ends the residue.
+    let mut decode = |b: i16, at: usize, vec: usize, br: &mut BitReader| {
+        let book = &books[b as usize];
+        if !book.usable() {
+            return true;
+        }
+        prof::count(prof::EV_PARTITIONS, 1);
+        partition(kind, book, br, &mut out[at..(vec + 1) * size], psize)
+    };
+    let mut pc = 0;
+    while pc < partitions {
+        for j in 0..nvec {
+            if skip[j] {
+                continue;
             }
-            for _ in 0..cpc {
-                if pc >= partitions {
-                    break;
-                }
-                let offs = begin + pc * psize;
-                for j in 0..nvec {
-                    if skip[j] {
-                        continue;
-                    }
-                    let cls = classes[j * stride + pc] as usize;
-                    let b = res.books[cls][pass];
-                    if b < 0 {
-                        continue;
-                    }
-                    let book = &books[b as usize];
-                    if !book.usable() {
-                        break 'done;
-                    }
-                    let v = &mut out[j * size + offs..(j + 1) * size];
-                    prof::count(prof::EV_PARTITIONS, 1);
-                    if partition(kind, book, br, v, psize) {
-                        break 'done;
-                    }
-                }
-                pc += 1;
+            if !classbook.usable() {
+                return Ok(());
+            }
+            let mut temp = classbook.decode(br);
+            prof::count(prof::EV_CLASSWORDS, 1);
+            if br.eop() {
+                return Ok(());
+            }
+            let row = &mut classes[j * stride + pc..j * stride + pc + cpc];
+            for c in row.iter_mut().rev() {
+                *c = (temp % ncls) as u8;
+                temp /= ncls;
             }
         }
+        for _ in 0..cpc.min(partitions - pc) {
+            let offs = begin + pc * psize;
+            for j in 0..nvec {
+                if skip[j] {
+                    continue;
+                }
+                let cls = classes[j * stride + pc];
+                let at = j * size + offs;
+                live[n_live] = Live {
+                    at: at as u32,
+                    vec: j as u8,
+                    cls,
+                };
+                n_live += usize::from(res.cascade[cls as usize] > 1);
+                let b = res.books[cls as usize][0];
+                if b >= 0 && decode(b, at, j, br) {
+                    return Ok(());
+                }
+            }
+            pc += 1;
+        }
+    }
+    for pass in 1..8 {
+        let mut kept = 0;
+        for i in 0..n_live {
+            let p = live[i];
+            let cascade = res.cascade[p.cls as usize] >> pass;
+            live[kept] = p;
+            kept += usize::from(cascade > 1);
+            if cascade & 1 != 0
+                && decode(
+                    res.books[p.cls as usize][pass],
+                    p.at as usize,
+                    p.vec as usize,
+                    br,
+                )
+            {
+                return Ok(());
+            }
+        }
+        n_live = kept;
     }
     Ok(())
 }

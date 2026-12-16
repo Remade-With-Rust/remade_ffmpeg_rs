@@ -750,6 +750,8 @@ pub(crate) struct Residue {
     pub classbook: u8,
     /// Per classification, per pass: the VQ book, or -1.
     pub books: Vec<[i16; 8]>,
+    /// Per classification: bit `p` set when pass `p` has a book.
+    pub cascade: Vec<u8>,
 }
 
 fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
@@ -801,6 +803,7 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         classifications,
         classbook,
         books: rbooks,
+        cascade: cascade[..classifications as usize].to_vec(),
     })
 }
 
