@@ -204,6 +204,41 @@ fn pair_costs() -> &'static [[u16; 16]; 256] {
 /// a real region cost is at most 288 pairs of 19 + 2 bits, 6,048.
 const UNCOVERED: u16 = u16::MAX;
 
+/// The [`pair_costs`] row of each pair in 16 lines: `min(|x|, 15) * 16 +
+/// min(|y|, 15)`. SSE2 is part of x86-64, so there is nothing to detect.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn pair_cells(lines: &[i32; 16]) -> [u16; 8] {
+    use std::arch::x86_64::*;
+    let mut cells = [0u16; 8];
+    // SAFETY: SSE2 is baseline on x86_64. The loads read `lines[4v..4v + 4]` for
+    // `v < 4`, its 16 elements; the store writes the 16 bytes of `cells`.
+    unsafe {
+        let p = lines.as_ptr().cast::<__m128i>();
+        // Saturating to i16 keeps every magnitude of 15 and up at 15 and up.
+        let half = |v: usize| {
+            let x = _mm_packs_epi32(_mm_loadu_si128(p.add(v)), _mm_loadu_si128(p.add(v + 1)));
+            let mag = _mm_max_epi16(x, _mm_subs_epi16(_mm_setzero_si128(), x));
+            let clamped = _mm_min_epi16(mag, _mm_set1_epi16(15));
+            // [x, y] -> x * 16 + y * 1
+            _mm_madd_epi16(clamped, _mm_set1_epi32(0x0001_0010))
+        };
+        _mm_storeu_si128(cells.as_mut_ptr().cast(), _mm_packs_epi32(half(0), half(2)));
+    }
+    cells
+}
+
+/// Scalar twin of the SSE2 `pair_cells`, and the oracle it is tested against.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline]
+fn pair_cells_scalar(lines: &[i32; 16]) -> [u16; 8] {
+    let mag = |c: i32| c.unsigned_abs().min(15) as u16;
+    std::array::from_fn(|i| mag(lines[2 * i]) * 16 + mag(lines[2 * i + 1]))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+use pair_cells_scalar as pair_cells;
+
 /// Cheapest pair table covering `coeffs[lo..hi]` (whole pairs), and its bit cost;
 /// `(0, usize::MAX)` if the region holds a value beyond every escape.
 ///
@@ -224,15 +259,27 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
 
     let costs = pair_costs();
     let mut sums = [0u16; 16];
-    let mut any = 0usize;
-    for pair in slice.chunks_exact(2) {
-        let ax = pair[0].unsigned_abs().min(15) as usize;
-        let ay = pair[1].unsigned_abs().min(15) as usize;
-        let cell = ax * 16 + ay;
+    let mut any = 0u16;
+    let mut add = |cell: u16| {
         any |= cell;
-        for (sum, &cost) in sums.iter_mut().zip(&costs[cell]) {
+        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell & 255)]) {
             *sum = sum.saturating_add(cost);
         }
+    };
+    let mut blocks = slice.chunks_exact(16);
+    for block in &mut blocks {
+        if let Some(lines) = block.first_chunk() {
+            pair_cells(lines).into_iter().for_each(&mut add);
+        }
+    }
+    let tail = blocks.remainder();
+    if !tail.is_empty() {
+        let mut lines = [0i32; 16];
+        lines[..tail.len()].copy_from_slice(tail);
+        pair_cells(&lines)
+            .into_iter()
+            .take(tail.len() / 2)
+            .for_each(&mut add);
     }
     if any == 0 {
         return (0, 0); // the empty book codes an all-zero region at no cost
@@ -759,6 +806,27 @@ mod tests {
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
+        }
+    }
+
+    /// The SSE2 cell former equals its scalar twin, extremes included.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn pair_cells_matches_scalar() {
+        let mut st = 0x9E37_79B9u32;
+        for trial in 0..2000usize {
+            let lines: [i32; 16] = std::array::from_fn(|_| {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let m = (st >> 8) as i32 % [2, 14, 16, 18, 8207, 1 << 20][trial % 6];
+                match st & 63 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => -32768,
+                    s if s & 4 == 0 => -m,
+                    _ => m,
+                }
+            });
+            assert_eq!(pair_cells(&lines), pair_cells_scalar(&lines), "{lines:?}");
         }
     }
 
