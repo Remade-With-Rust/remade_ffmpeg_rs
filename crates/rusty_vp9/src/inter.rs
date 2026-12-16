@@ -2166,7 +2166,36 @@ pub fn predict_block(
             && bx + w as i32 + nr <= refp.w
             && by - nt >= 0
             && by + h as i32 + nb <= refp.h;
+        // 8-bit samples filter in byte lanes. `false` (an odd shape) falls
+        // through to the general kernels.
+        let byte_mc = |src: *const u16, ss: usize, dst: &mut [u16]| {
+            assert!(dst_stride >= w && dst.len() >= (h - 1) * dst_stride + w);
+            // SAFETY (with the callers' checks): AVX2; `src` is the origin of
+            // a block whose whole tap reach is readable at `ss`; `dst` was just
+            // checked; 8-bit planes hold only samples up to 255.
+            unsafe {
+                crate::mc8::predict(
+                    src,
+                    ss,
+                    subx.then_some(fx),
+                    suby.then_some(fy),
+                    dst.as_mut_ptr(),
+                    dst_stride,
+                    w,
+                    h,
+                    avg,
+                )
+            }
+        };
         if in_bounds && has_avx2() {
+            let origin = by as usize * refp.stride + bx as usize;
+            if max == 255
+                && w > 0
+                && h > 0
+                && byte_mc(refp.buf[origin..].as_ptr(), refp.stride, dst)
+            {
+                return;
+            }
             // SAFETY: bounds checked above; AVX2 confirmed present.
             unsafe {
                 predict_block_avx2(
@@ -2203,6 +2232,9 @@ pub fn predict_block(
                 let cols = if subx { 0..tw } else { 3..3 + w };
                 let rows = if suby { 0..th } else { 3..3 + h };
                 gather_tile(refp, bx - 3, by - 3, &mut tile[..], TS, cols, rows);
+                if max == 255 && w > 0 && h > 0 && byte_mc(tile[3 * TS + 3..].as_ptr(), TS, dst) {
+                    return;
+                }
                 let tref = RefPlane {
                     buf: &tile[..],
                     stride: TS,

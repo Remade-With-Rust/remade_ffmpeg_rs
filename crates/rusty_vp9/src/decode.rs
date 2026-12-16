@@ -1240,10 +1240,8 @@ pub struct RefFrame {
     /// Per-plane visible width/height in pixels.
     pub w: [usize; 3],
     pub h: [usize; 3],
-    // Used by inter motion compensation (chroma MV scaling).
-    #[allow(dead_code)]
+    /// Chroma subsampling shifts.
     pub ss_x: usize,
-    #[allow(dead_code)]
     pub ss_y: usize,
     /// Bit depth (8/10/12) — drives the output sample width.
     pub bit_depth: u32,
@@ -1321,7 +1319,17 @@ pub fn decode_frame(
         DS::Header,
         parse_compressed_header(&data[start..end], h, pre_fc)
     )?;
-    let _ = refs;
+    // A reference in another sample format cannot be predicted from (libvpx:
+    // "Referenced frame has incompatible color format").
+    if refs.iter().flatten().any(|r| {
+        r.bit_depth != h.bit_depth.max(8)
+            || r.ss_x != h.subsampling_x as usize
+            || r.ss_y != h.subsampling_y as usize
+    }) {
+        return Err(crate::Error::invalid(
+            "vp9: reference frame has an incompatible colour format",
+        ));
+    }
 
     let seg = Seg::from_header(h);
     // Per-segment dequantizers (the segment's quantizer index drives dc/ac).
