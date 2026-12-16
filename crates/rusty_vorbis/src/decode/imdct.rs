@@ -30,6 +30,10 @@ pub(crate) struct Radix2Fft {
     swaps: Vec<(u16, u16)>,
     /// Per-stage twiddles, stage with half-length `h` at offset `h - 2`.
     stw: Vec<[f32; 2]>,
+    /// Where the reordering sends input `r`, `r + n/2`, `r + n/4`, `r + 3n/4`
+    /// (as a block of four), for `r` in `0..n/4`.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    blocks: Vec<u16>,
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     avx: bool,
 }
@@ -65,6 +69,8 @@ impl Radix2Fft {
             swaps,
             stw,
             #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            blocks: rev[..n / 4].to_vec(),
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
             avx: std::is_x86_feature_detected!("avx"),
         }
     }
@@ -72,16 +78,9 @@ impl Radix2Fft {
     #[inline]
     pub(crate) fn run(&self, buf: &mut [[f32; 2]]) {
         let buf = &mut buf[..self.n];
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if self.avx {
-            // SAFETY: AVX detected at construction; `buf` is exactly `n` long and
-            // `stw` holds every stage's twiddles (see `run_avx`).
-            unsafe { self.run_avx(buf) };
-            return;
-        }
         #[cfg(all(feature = "simd", target_arch = "aarch64"))]
         {
-            // SAFETY: NEON is baseline on aarch64; same bounds as `run_avx`.
+            // SAFETY: NEON is baseline on aarch64; see `run_neon`.
             unsafe { self.run_neon(buf) };
             return;
         }
@@ -121,8 +120,8 @@ impl Radix2Fft {
         }
     }
 
-    /// AVX twin: four butterflies per 256-bit op for `half >= 4`; the complex
-    /// multiply is `b·Re(w) -/+ swap(b)·Im(w)` via `addsub` — the same two
+    /// AVX twin of the stages from `half = 4` up (the first two are folded into
+    /// [`Dct4::first_pass_avx`]), four butterflies per 256-bit op. The same two
     /// products and one sum per lane as the scalar path (bit-identical).
     ///
     /// # Safety
@@ -131,64 +130,27 @@ impl Radix2Fft {
     /// half`, and twiddles `stw[half-2+j..+4]` with `2·half - 2 <= n - 2`.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     #[target_feature(enable = "avx")]
-    unsafe fn run_avx(&self, buf: &mut [[f32; 2]]) {
+    unsafe fn late_stages_avx(&self, buf: &mut [[f32; 2]]) {
         use std::arch::x86_64::*;
         let n = self.n;
-        if n < 4 {
-            self.run_scalar(buf);
-            return;
-        }
-        for &(i, j) in &self.swaps {
-            buf.swap(i as usize, j as usize);
-        }
+        debug_assert!(buf.len() == n);
         let p = buf.as_mut_ptr().cast::<f32>();
-        // First stage, four points per op (a0 + a1 even slot, a0 - a1 odd slot).
-        let mut s = 0;
-        while s < n {
-            let x = _mm256_loadu_ps(p.add(2 * s));
-            let y = _mm256_castpd_ps(_mm256_permute_pd::<0b0101>(_mm256_castps_pd(x)));
-            let r = _mm256_blend_ps::<0b1100_1100>(_mm256_add_ps(x, y), _mm256_sub_ps(y, x));
-            _mm256_storeu_ps(p.add(2 * s), r);
-            s += 4;
-        }
-        let mut half = 2;
+        let mut half = 4;
         while half < n {
-            if half == 2 {
-                let w = _mm_loadu_ps(self.stw.as_ptr().cast::<f32>());
-                let (wr, wi) = (_mm_moveldup_ps(w), _mm_movehdup_ps(w));
-                let mut s = 0;
-                while s < n {
-                    let pa = p.add(2 * s);
-                    let pb = p.add(2 * s + 4);
-                    let a = _mm_loadu_ps(pa);
-                    let b = _mm_loadu_ps(pb);
-                    let bs = _mm_permute_ps::<0b10_11_00_01>(b);
-                    let t = _mm_addsub_ps(_mm_mul_ps(b, wr), _mm_mul_ps(bs, wi));
-                    _mm_storeu_ps(pa, _mm_add_ps(a, t));
-                    _mm_storeu_ps(pb, _mm_sub_ps(a, t));
-                    s += 4;
+            let wbase = self.stw.as_ptr().add(half - 2).cast::<f32>();
+            let mut s = 0;
+            while s < n {
+                let mut j = 0;
+                while j < half {
+                    let pa = p.add(2 * (s + j));
+                    let pb = p.add(2 * (s + j + half));
+                    let a = _mm256_loadu_ps(pa);
+                    let t = complex_mul(_mm256_loadu_ps(pb), _mm256_loadu_ps(wbase.add(2 * j)));
+                    _mm256_storeu_ps(pa, _mm256_add_ps(a, t));
+                    _mm256_storeu_ps(pb, _mm256_sub_ps(a, t));
+                    j += 4;
                 }
-            } else {
-                let wbase = self.stw.as_ptr().add(half - 2).cast::<f32>();
-                let mut s = 0;
-                while s < n {
-                    let mut j = 0;
-                    while j < half {
-                        let pa = p.add(2 * (s + j));
-                        let pb = p.add(2 * (s + j + half));
-                        let a = _mm256_loadu_ps(pa);
-                        let b = _mm256_loadu_ps(pb);
-                        let w = _mm256_loadu_ps(wbase.add(2 * j));
-                        let wr = _mm256_moveldup_ps(w);
-                        let wi = _mm256_movehdup_ps(w);
-                        let bs = _mm256_permute_ps::<0b10_11_00_01>(b);
-                        let t = _mm256_addsub_ps(_mm256_mul_ps(b, wr), _mm256_mul_ps(bs, wi));
-                        _mm256_storeu_ps(pa, _mm256_add_ps(a, t));
-                        _mm256_storeu_ps(pb, _mm256_sub_ps(a, t));
-                        j += 4;
-                    }
-                    s += 2 * half;
-                }
+                s += 2 * half;
             }
             half *= 2;
         }
@@ -198,7 +160,7 @@ impl Radix2Fft {
     /// complex multiply is a sign-bit flip (exact), so sums match the scalar.
     ///
     /// # Safety
-    /// `buf.len() == self.n`; bounds as for `run_avx` with two-wide vectors.
+    /// `buf.len() == self.n`; bounds as in `late_stages_avx` with two-wide vectors.
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     #[target_feature(enable = "neon")]
     unsafe fn run_neon(&self, buf: &mut [[f32; 2]]) {
@@ -291,8 +253,8 @@ impl Dct4 {
             // SAFETY: AVX detected at construction; the three slices are exactly
             // `L`, `L` and `L/2` long and `L >= 32` is a power of two.
             unsafe {
-                self.pre_rotate_avx(x, v);
-                self.fft.run(v);
+                self.first_pass_avx(x, v);
+                self.fft.late_stages_avx(v);
                 self.post_rotate_avx(v, out);
             }
             return;
@@ -351,20 +313,51 @@ impl Dct4 {
         complex_mul(z, w)
     }
 
-    /// AVX twin of [`Self::pre_rotate`].
+    /// The pre-rotation, the bit-reversal and the FFT's first two stages in one
+    /// walk: input `r` and its three quarter-turns make up one block of four
+    /// outputs, so four consecutive `r` are four butterflies side by side and a
+    /// transpose puts each in its block. Same products and sums as the scalar
+    /// code (the trivial-looking twiddles are multiplied too: `cos(-π/2)` is not
+    /// exactly zero).
     ///
     /// # Safety
-    /// AVX must be available; `x.len() == L`, `v.len() == L/2`, a multiple of 4.
+    /// AVX must be available; `x.len() == L`, `v.len() == L/2`, a multiple of 16.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     #[target_feature(enable = "avx")]
-    unsafe fn pre_rotate_avx(&self, x: &[f32], v: &mut [[f32; 2]]) {
+    unsafe fn first_pass_avx(&self, x: &[f32], v: &mut [[f32; 2]]) {
         use std::arch::x86_64::*;
-        debug_assert!(v.len() == self.l / 2 && v.len() % 4 == 0);
-        let mut p = 0;
-        while p < v.len() {
-            let z = self.pre_rotated(x, p);
-            _mm256_storeu_ps(v.as_mut_ptr().add(p).cast::<f32>(), z);
-            p += 4;
+        let n = v.len();
+        debug_assert!(n == self.l / 2 && n % 16 == 0 && self.fft.blocks.len() == n / 4);
+        let twiddle = |k: usize| {
+            _mm256_castpd_ps(_mm256_broadcast_sd(
+                &*self.fft.stw.as_ptr().add(k).cast::<f64>(),
+            ))
+        };
+        let (w0, w1) = (twiddle(0), twiddle(1));
+        let pv = v.as_mut_ptr();
+        for (i, at) in self.fft.blocks.chunks_exact(4).enumerate() {
+            let r = 4 * i;
+            let a = self.pre_rotated(x, r);
+            let b = self.pre_rotated(x, r + n / 2);
+            let c = self.pre_rotated(x, r + n / 4);
+            let d = self.pre_rotated(x, r + 3 * n / 4);
+            let (s0, d0) = (_mm256_add_ps(a, b), _mm256_sub_ps(a, b));
+            let (s1, d1) = (_mm256_add_ps(c, d), _mm256_sub_ps(c, d));
+            let (t0, t1) = (complex_mul(s1, w0), complex_mul(d1, w1));
+            let y0 = _mm256_castps_pd(_mm256_add_ps(s0, t0));
+            let y1 = _mm256_castps_pd(_mm256_add_ps(d0, t1));
+            let y2 = _mm256_castps_pd(_mm256_sub_ps(s0, t0));
+            let y3 = _mm256_castps_pd(_mm256_sub_ps(d0, t1));
+            let (lo01, hi01) = (_mm256_unpacklo_pd(y0, y1), _mm256_unpackhi_pd(y0, y1));
+            let (lo23, hi23) = (_mm256_unpacklo_pd(y2, y3), _mm256_unpackhi_pd(y2, y3));
+            // `blocks` is the reordering of `0..n/4` times 4: `at + 4 <= n`.
+            let store = |k: usize, y: __m256d| {
+                _mm256_storeu_pd(pv.add(at[k] as usize).cast::<f64>(), y);
+            };
+            store(0, _mm256_permute2f128_pd::<0x20>(lo01, lo23));
+            store(1, _mm256_permute2f128_pd::<0x20>(hi01, hi23));
+            store(2, _mm256_permute2f128_pd::<0x31>(lo01, lo23));
+            store(3, _mm256_permute2f128_pd::<0x31>(hi01, hi23));
         }
     }
 
@@ -505,6 +498,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn fft_simd_matches_scalar() {
         for &n in &[16usize, 64, 256, 2048] {
