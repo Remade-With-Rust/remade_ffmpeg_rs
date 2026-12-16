@@ -243,19 +243,15 @@ impl Codebook {
             return entry;
         }
         // Brute force over only the *used* entries. `cost` is a fresh single-provenance scratch
-        // slice (stack for the common small case) so the SoA distance passes carry clean `noalias`;
-        // a heap buffer covers the rare oversized book.
-        let uc = self.used_entry.len();
-        if uc == 0 {
-            return 0;
-        }
-        const CAP: usize = 512;
-        if uc <= CAP {
-            let mut cost = [0.0f32; CAP];
-            self.brute_quantize(vector, lambda, &mut cost[..uc])
-        } else {
-            let mut cost = vec![0.0f32; uc];
-            self.brute_quantize(vector, lambda, &mut cost)
+        // slice so the SoA distance passes carry clean `noalias`, sized to the book: books of up to
+        // 256 used entries (every residue book but one) take the small buffer, so a search does not
+        // start by zeroing 2 KB it never reads.
+        match self.used_entry.len() {
+            0 => 0,
+            uc @ 1..=32 => self.brute_quantize(vector, lambda, &mut [0.0f32; 32][..uc]),
+            uc @ 33..=96 => self.brute_quantize(vector, lambda, &mut [0.0f32; 96][..uc]),
+            uc @ 97..=256 => self.brute_quantize(vector, lambda, &mut [0.0f32; 256][..uc]),
+            uc => self.brute_quantize(vector, lambda, &mut vec![0.0f32; uc]),
         }
     }
 
