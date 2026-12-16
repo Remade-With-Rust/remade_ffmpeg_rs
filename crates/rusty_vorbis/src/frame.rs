@@ -7,7 +7,7 @@
 
 use crate::{Error, Result};
 
-use super::mdct::{apply_window, mdct_forward, vorbis_window_bs, window_bounds};
+use super::mdct::{apply_window, mdct_forward, window_bounds, window_for};
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
 
@@ -355,7 +355,7 @@ pub fn encode_block(
     let mapping: &Mapping = &setup.mappings[mode.mapping as usize];
     let n = ch_blocks[0].len();
     let m = n / 2;
-    let window = vorbis_window_bs(n, prev_long, next_long);
+    let window = window_for(n, prev_long, next_long);
     let channels = ch_blocks.len();
 
     // Window + forward MDCT per channel.

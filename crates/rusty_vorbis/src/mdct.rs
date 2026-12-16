@@ -6,6 +6,7 @@
 //! reconstructs the input. lewton's IMDCT is an *unnormalized* DCT-IV + unfold, so the
 //! forward transform carries the `2/M` normalization (verified by the round-trip test).
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::f64::consts::PI as PI64;
 use std::sync::OnceLock;
@@ -66,6 +67,19 @@ pub fn vorbis_window_bs(n: usize, prev_long: bool, next_long: bool) -> Vec<f32> 
         w[i] = rslope[rwe - 1 - i];
     }
     w
+}
+
+/// [`vorbis_window_bs`], computed once per shape for the block sizes the encoder uses.
+pub(crate) fn window_for(n: usize, prev_long: bool, next_long: bool) -> Cow<'static, [f32]> {
+    static LONG: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
+    static SHORT: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
+    let kept = match n {
+        2048 => &LONG,
+        BS0 => &SHORT,
+        _ => return Cow::Owned(vorbis_window_bs(n, prev_long, next_long)),
+    };
+    let shape = usize::from(prev_long) * 2 + usize::from(next_long);
+    Cow::Borrowed(kept[shape].get_or_init(|| vorbis_window_bs(n, prev_long, next_long)))
 }
 
 /// Lewton's per-block window regions `(left_win_start, right_win_start)` for size `n`. The decoder
