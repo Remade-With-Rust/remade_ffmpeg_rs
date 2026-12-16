@@ -125,9 +125,10 @@ impl Radix2Fft {
     /// products and one sum per lane as the scalar path (bit-identical).
     ///
     /// # Safety
-    /// AVX must be available and `buf.len() == self.n`. Each vector touches
-    /// `buf[s+j..s+j+4]` and `buf[s+j+half..+4]` with `s + 2·half <= n`, `j + 4 <=
-    /// half`, and twiddles `stw[half-2+j..+4]` with `2·half - 2 <= n - 2`.
+    /// AVX must be available and `buf.len() == self.n`. A stage pair touches
+    /// `buf[s+j+k·half..+4]`, `k < 4`, with `s + 4·half <= n` and `j + 4 <= half`,
+    /// and twiddles below `4·half - 2 <= n - 2`; a last single stage has
+    /// `2·half == n`.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     #[target_feature(enable = "avx")]
     unsafe fn late_stages_avx(&self, buf: &mut [[f32; 2]]) {
@@ -135,24 +136,47 @@ impl Radix2Fft {
         let n = self.n;
         debug_assert!(buf.len() == n);
         let p = buf.as_mut_ptr().cast::<f32>();
+        let twiddle = |at: usize| _mm256_loadu_ps(self.stw.as_ptr().add(at).cast::<f32>());
         let mut half = 4;
-        while half < n {
-            let wbase = self.stw.as_ptr().add(half - 2).cast::<f32>();
+        // Two stages per walk: `a..d` are the quarters of a `4·half` block, and
+        // the first stage's results feed the second in registers.
+        while 2 * half < n {
+            let q = 2 * half;
             let mut s = 0;
             while s < n {
                 let mut j = 0;
                 while j < half {
                     let pa = p.add(2 * (s + j));
-                    let pb = p.add(2 * (s + j + half));
-                    let a = _mm256_loadu_ps(pa);
-                    let t = complex_mul(_mm256_loadu_ps(pb), _mm256_loadu_ps(wbase.add(2 * j)));
+                    let (pb, pc, pd) = (pa.add(q), pa.add(2 * q), pa.add(3 * q));
+                    let w = twiddle(half - 2 + j);
+                    let (a, c) = (_mm256_loadu_ps(pa), _mm256_loadu_ps(pc));
+                    let t = complex_mul(_mm256_loadu_ps(pb), w);
+                    let u = complex_mul(_mm256_loadu_ps(pd), w);
+                    let (a, b) = (_mm256_add_ps(a, t), _mm256_sub_ps(a, t));
+                    let (c, d) = (_mm256_add_ps(c, u), _mm256_sub_ps(c, u));
+                    let t = complex_mul(c, twiddle(q - 2 + j));
+                    let u = complex_mul(d, twiddle(q - 2 + half + j));
                     _mm256_storeu_ps(pa, _mm256_add_ps(a, t));
-                    _mm256_storeu_ps(pb, _mm256_sub_ps(a, t));
+                    _mm256_storeu_ps(pb, _mm256_add_ps(b, u));
+                    _mm256_storeu_ps(pc, _mm256_sub_ps(a, t));
+                    _mm256_storeu_ps(pd, _mm256_sub_ps(b, u));
                     j += 4;
                 }
-                s += 2 * half;
+                s += 4 * half;
             }
-            half *= 2;
+            half *= 4;
+        }
+        if half < n {
+            let mut j = 0;
+            while j < half {
+                let pa = p.add(2 * j);
+                let pb = pa.add(2 * half);
+                let a = _mm256_loadu_ps(pa);
+                let t = complex_mul(_mm256_loadu_ps(pb), twiddle(half - 2 + j));
+                _mm256_storeu_ps(pa, _mm256_add_ps(a, t));
+                _mm256_storeu_ps(pb, _mm256_sub_ps(a, t));
+                j += 4;
+            }
         }
     }
 
