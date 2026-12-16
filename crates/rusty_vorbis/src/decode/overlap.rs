@@ -13,6 +13,8 @@ pub(super) struct Slope {
     rise: Vec<f32>,
     /// `-rise` reversed: the falling slope, negated.
     neg_fall: Vec<f32>,
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    avx: bool,
 }
 
 impl Slope {
@@ -25,7 +27,12 @@ impl Slope {
             })
             .collect();
         let neg_fall = rise.iter().rev().map(|&w| -w).collect();
-        Slope { rise, neg_fall }
+        Slope {
+            rise,
+            neg_fall,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            avx: std::is_x86_feature_detected!("avx"),
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -43,7 +50,14 @@ impl Slope {
             let (lo, hi) = out.split_at_mut(half);
             let t = &t[t.len() - half..];
             let (rise, neg_fall) = (&self.rise[..half], &self.neg_fall[..half]);
-            butterflies(lo, hi, t, &old[..half], rise, neg_fall);
+            let old = &old[..half];
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            if self.avx {
+                // SAFETY: AVX was detected when the slope was built.
+                unsafe { butterflies_avx(lo, hi, t, old, rise, neg_fall) };
+                return;
+            }
+            butterflies(lo, hi, t, old, rise, neg_fall);
             return;
         }
         // A block that claims a long neighbour where the previous one was short
@@ -78,6 +92,23 @@ fn butterflies(lo: &mut [f32], hi: &mut [f32], t: &[f32], old: &[f32], rise: &[f
         let h: [f32; 8] = std::array::from_fn(|k| h[7 - k]);
         hi.copy_from_slice(&h);
     }
+}
+
+/// [`butterflies`] compiled for AVX: the same operations, eight at a time.
+///
+/// # Safety
+/// AVX must be available.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn butterflies_avx(
+    lo: &mut [f32],
+    hi: &mut [f32],
+    t: &[f32],
+    old: &[f32],
+    rise: &[f32],
+    nf: &[f32],
+) {
+    butterflies(lo, hi, t, old, rise, nf);
 }
 
 #[inline(always)]
