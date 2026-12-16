@@ -87,6 +87,20 @@ pub fn apply(
         coeffs[nz.min(GRANULE_LINES)..].iter().all(|&c| c == 0),
         "rzero invariant broken: non-zero coefficient at or above nz={nz}"
     );
+    apply_coded(header, gi, sf, coeffs, nz, out);
+}
+
+/// [`apply`] onto an `out` that is already all +0.0, reading only `coeffs[..nz]`
+/// (whatever lies above is ignored). Returns the line `out` is still zero from.
+pub(crate) fn apply_coded(
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+    coeffs: &[i32; GRANULE_LINES],
+    nz: usize,
+    out: &mut [f32; GRANULE_LINES],
+) -> usize {
+    let mut top = nz;
     let pow = pow43_table(); // hoisted once per granule, not per line
     let gain = i32::from(gi.global_gain) - 210;
     let pow2q = pow2_quarter_table(); // D11: the band scales, hoisted likewise
@@ -146,6 +160,9 @@ pub fn apply(
             if start * 3 >= nz {
                 break; // rzero, in bitstream order
             }
+            // The reorder interleaves the windows, so a band that is only partly
+            // coded still reaches its own end.
+            top = top.max((start + width) * 3);
             for window in 0..3 {
                 let gain_w = gain - 8 * i32::from(gi.subblock_gain[window]);
                 let scale = band_scale(
@@ -187,6 +204,7 @@ pub fn apply(
             }
         }
     }
+    top.min(GRANULE_LINES)
 }
 
 #[cfg(test)]

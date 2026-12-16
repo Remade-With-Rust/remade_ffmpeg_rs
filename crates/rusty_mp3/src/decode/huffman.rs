@@ -412,15 +412,21 @@ pub fn decode(
     gi: &GranuleSideInfo,
 ) -> ([i32; GRANULE_LINES], usize) {
     let mut out = [0i32; GRANULE_LINES];
-    let nz = decode_into(
-        main,
-        bit_pos,
-        part2_3_end,
-        header,
-        gi,
-        &mut IntSink(&mut out),
-    );
+    let nz = decode_coded(main, bit_pos, part2_3_end, header, gi, &mut out);
     (out, nz)
+}
+
+/// [`decode`] into a reused buffer: writes the coefficients below the returned
+/// rzero count and leaves the rest of `out` as it was.
+pub(crate) fn decode_coded(
+    main: &[u8],
+    bit_pos: &mut usize,
+    part2_3_end: usize,
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    out: &mut [i32; GRANULE_LINES],
+) -> usize {
+    decode_into(main, bit_pos, part2_3_end, header, gi, &mut IntSink(out))
 }
 
 /// **D16** — [`decode`] fused with the long-block requantizer: each decoded
