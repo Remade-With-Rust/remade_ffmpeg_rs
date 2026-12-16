@@ -152,6 +152,25 @@ pub(crate) struct Step {
     pub path: Path,
 }
 
+/// One classification.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Class {
+    /// Bit `p` is set when pass `p` has a book.
+    pub cascade: u8,
+    pub steps: [Step; 8],
+}
+
+impl Class {
+    /// No book in any pass.
+    pub const SILENT: Class = Class {
+        cascade: 0,
+        steps: [Step {
+            book: 0,
+            path: Path::Skip,
+        }; 8],
+    };
+}
+
 impl Step {
     /// `book`: index into `books`, or negative for none.
     pub fn new(kind: u32, book: i16, psize: usize, books: &[Codebook]) -> Self {
@@ -185,11 +204,22 @@ pub(crate) fn split_classes(mut word: u32, classifications: u32, row: &mut [u8])
 
 /// A partition whose class has cascade books beyond the pass at hand.
 #[derive(Clone, Copy, Default)]
+#[repr(align(8))]
 struct Live {
     /// First scalar of the partition in `out`.
     at: u32,
-    vec: u8,
-    cls: u8,
+    vec: u16,
+    cls: u16,
+}
+
+/// A vector that is coded in this packet.
+#[derive(Clone, Copy)]
+struct Active {
+    vec: u16,
+    /// First scalar of the vector's next partition.
+    at: usize,
+    /// Where the classes of its current class word start.
+    row: usize,
 }
 
 /// Reusable scratch of [`decode_inner`].
@@ -197,8 +227,7 @@ struct Live {
 pub(crate) struct Scratch {
     /// Classes of the current class word per vector, when they are computed.
     classes: Vec<u8>,
-    /// Per vector: where its classes start.
-    rows: Vec<usize>,
+    active: Vec<Active>,
     live: Vec<Live>,
 }
 
@@ -242,7 +271,7 @@ fn decode_passes(
 ) -> Result<(), BadPacket> {
     let Scratch {
         classes,
-        rows,
+        active,
         live,
     } = scratch;
     let nvec = skip.len();
@@ -259,8 +288,12 @@ fn decode_passes(
     }
     let psize = res.partition_size as usize;
     let partitions = n_to_read / psize;
-    rows.clear();
-    rows.resize(nvec, 0);
+    active.clear();
+    active.extend((0..nvec).filter(|&j| !skip[j]).map(|j| Active {
+        vec: j as u16,
+        at: j * stride + begin,
+        row: 0,
+    }));
     let tabled = !res.class_rows.is_empty();
     if !tabled {
         classes.resize(nvec * cpc, 0);
@@ -270,84 +303,76 @@ fn decode_passes(
     }
     let mut n_live = 0;
     // Decode one partition as `step` says; `true` ends the residue.
-    let mut decode = |step: Step, at: usize, vec: usize, br: &mut BitReader| {
+    let mut decode = |step: Step, at: usize, vec: u16, br: &mut BitReader| {
         let book = &books[step.book as usize];
-        let v = &mut out[at..vec * stride + size];
         prof::count(prof::EV_PARTITIONS, 1);
         match step.path {
             Path::Skip => false,
             Path::Unusable => true,
-            Path::Dim1 => partition_whole::<1>(book, br, &mut v[..psize]),
-            Path::Dim2 => partition_whole::<2>(book, br, &mut v[..psize]),
-            Path::Dim4 => partition_whole::<4>(book, br, &mut v[..psize]),
-            Path::Dim5 => partition_whole::<5>(book, br, &mut v[..psize]),
-            Path::Dim8 => partition_whole::<8>(book, br, &mut v[..psize]),
-            Path::Spill => partition_spill(book, br, v, psize),
-            Path::Scatter => partition_0(book, br, v, psize),
+            Path::Dim1 => partition_whole::<1>(book, br, &mut out[at..at + psize]),
+            Path::Dim2 => partition_whole::<2>(book, br, &mut out[at..at + psize]),
+            Path::Dim4 => partition_whole::<4>(book, br, &mut out[at..at + psize]),
+            Path::Dim5 => partition_whole::<5>(book, br, &mut out[at..at + psize]),
+            Path::Dim8 => partition_whole::<8>(book, br, &mut out[at..at + psize]),
+            Path::Spill => {
+                let end = vec as usize * stride + size;
+                partition_spill(book, br, &mut out[at..end], psize)
+            }
+            Path::Scatter => partition_0(book, br, &mut out[at..at + psize], psize),
         }
     };
+    if !active.is_empty() && !classbook.usable() {
+        return Ok(());
+    }
     let mut pc = 0;
     while pc < partitions {
-        for j in 0..nvec {
-            if skip[j] {
-                continue;
-            }
-            if !classbook.usable() {
-                return Ok(());
-            }
+        for (j, v) in active.iter_mut().enumerate() {
             let word = classbook.decode(br);
             prof::count(prof::EV_CLASSWORDS, 1);
             if br.eop() {
                 return Ok(());
             }
             if tabled {
-                rows[j] = word as usize * cpc;
+                v.row = word as usize * cpc;
             } else {
-                rows[j] = j * cpc;
-                split_classes(word, res.classifications, &mut classes[j * cpc..][..cpc]);
+                v.row = j * cpc;
+                split_classes(word, res.classifications, &mut classes[v.row..][..cpc]);
             }
         }
         let table = if tabled { &res.class_rows } else { &*classes };
         for k in 0..cpc.min(partitions - pc) {
-            let offs = begin + pc * psize;
-            for j in 0..nvec {
-                if skip[j] {
+            pc += 1;
+            for v in active.iter_mut() {
+                let at = v.at;
+                v.at += psize;
+                let cls = table[v.row + k] & 63;
+                let class = &res.classes[cls as usize];
+                if class.cascade == 0 {
                     continue;
                 }
-                let cls = table[rows[j] + k];
-                let at = j * stride + offs;
-                let cascade = res.cascade[cls as usize];
-                if cascade != 0 {
-                    *coded = offs + psize + res.spill;
-                }
+                *coded = begin + pc * psize + res.spill;
                 live[n_live] = Live {
                     at: at as u32,
-                    vec: j as u8,
-                    cls,
+                    vec: v.vec,
+                    cls: cls.into(),
                 };
-                n_live += usize::from(cascade > 1);
-                if cascade & 1 != 0 && decode(res.steps[cls as usize][0], at, j, br) {
+                n_live += usize::from(class.cascade > 1);
+                if class.cascade & 1 != 0 && decode(class.steps[0], at, v.vec, br) {
                     return Ok(());
                 }
             }
-            pc += 1;
         }
     }
+    let live = &mut live[..n_live];
     for pass in 1..8 {
         let mut kept = 0;
         for i in 0..n_live {
             let p = live[i];
-            let cascade = res.cascade[p.cls as usize] >> pass;
+            let class = &res.classes[(p.cls & 63) as usize];
+            let cascade = class.cascade >> pass;
             live[kept] = p;
             kept += usize::from(cascade > 1);
-            if cascade & 1 != 0
-                && decode(
-                    res.steps[p.cls as usize][pass],
-                    p.at as usize,
-                    p.vec as usize,
-                    br,
-                )
-            {
+            if cascade & 1 != 0 && decode(class.steps[pass], p.at as usize, p.vec, br) {
                 return Ok(());
             }
         }

@@ -20,7 +20,7 @@
 //! out of range).
 
 use super::bits::BitReader;
-use super::residue::{split_classes, Step};
+use super::residue::{split_classes, Class, Step};
 use crate::{Error, Result};
 
 /// Header-parse allocation caps. Real libvorbis streams use a few thousand
@@ -768,10 +768,9 @@ pub(crate) struct Residue {
     pub partition_size: u32,
     pub classifications: u32,
     pub classbook: u8,
-    /// Per classification, per pass: the VQ book and how to read it.
-    pub steps: Vec<[Step; 8]>,
-    /// Per classification: bit `p` set when pass `p` has a book.
-    pub cascade: Vec<u8>,
+    /// The classifications; a class number is below 64, so it needs no bounds
+    /// check here. Those past `classifications` have no books.
+    pub classes: Box<[Class; 64]>,
     /// How far past its partition a book's last vector can reach (0 when every
     /// book's dimension divides the partition size, as in real streams).
     pub spill: usize,
@@ -821,10 +820,11 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
             "vorbis setup: residue classbook out of range",
         ));
     }
-    let steps = rbooks
-        .iter()
-        .map(|row| row.map(|b| Step::new(kind, b, partition_size as usize, books)))
-        .collect();
+    let mut classes = Box::new([Class::SILENT; 64]);
+    for ((class, row), &cascade) in classes.iter_mut().zip(&rbooks).zip(&cascade) {
+        class.cascade = cascade;
+        class.steps = row.map(|b| Step::new(kind, b, partition_size as usize, books));
+    }
     let spill = rbooks
         .iter()
         .flatten()
@@ -849,8 +849,7 @@ fn read_residue(br: &mut BitReader, books: &[Codebook]) -> Result<Residue> {
         partition_size,
         classifications,
         classbook,
-        steps,
-        cascade: cascade[..classifications as usize].to_vec(),
+        classes,
         class_rows,
         spill,
     })
