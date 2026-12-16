@@ -7,6 +7,38 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.5...rusty_mp3-v1.3.0) - 2026-12-16
+
+### Added
+
+- The stereo mode can be chosen per encoder: joint stereo (the default, and
+  unchanged), stereo, or dual channel, with `Mp3Encoder::with_stereo_mode` and
+  the new `StereoMode`. Every frame and the Info tag carry the chosen mode.
+  Contributed by [@sramki](https://github.com/sramki)
+  ([#312](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/312), closes [#311](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/311)).
+  `StereoMode` is `#[non_exhaustive]`.
+
+### Changed
+
+- `encode::lametag::tag_frame` records the stereo mode of the header it is
+  given. It used to write "joint" for any two-channel header.
+
+### Performance
+
+Output is byte-identical to 1.2.5, encoder and decoder. Instruction counts are
+from callgrind over real music and speech.
+
+- **Encoder: 18–27% fewer instructions.** All of it is in choosing Huffman
+  tables, which was a quarter of a CBR encode. The search costs every codebook in
+  one pass over the spectrum, a row of costs per pair of lines, where it built a
+  histogram per region and walked it once per candidate table. Escape tables that
+  share a codebook are costed once, and pair indices are formed eight at a time.
+- **Decoder: 14–16% fewer instructions.** Synthesis writes PCM straight into
+  the output buffer, which is no longer zeroed first. The reused spectrum is
+  cleared only where the last granule wrote. The synthesis buffer is a ring that
+  stays a ring between granules, instead of being rotated back 1,024 samples per
+  channel each time. Lines coded as -1, 0 or +1 skip the power table.
+
 ## [1.2.5](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.4...rusty_mp3-v1.2.5) - 2026-12-05
 
 ### Other
