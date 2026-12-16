@@ -166,15 +166,24 @@ fn encode_residue2(
     let window = class_window();
     let mut classes = vec![0u8; partitions];
     let mut work = Vec::with_capacity(psize);
-    // Per class, the peak below which every book of its cascade returns the all-zero vector: the
-    // class then leaves the partition as it is and pays bits for it, so class 0 cannot lose.
-    let radius: Vec<f32> = resid
+    // Per class, two bounds that rule a trial out before it is run.
+    // - The peak below which every book of its cascade returns the all-zero vector: the class then
+    //   leaves the partition as it is and pays bits for it, so class 0 cannot lose.
+    // - The least rate its cascade can cost, with every codeword the shortest of its book. The cost
+    //   of a trial is that rate or more plus a distortion that is never negative, and rounding
+    //   keeps the order of both, so it cannot come out below.
+    let bounds: Vec<(f32, f32)> = resid
         .books
         .iter()
         .map(|books| {
-            let used = books.iter().filter(|&&b| b >= 0);
-            used.map(|&b| codebooks[b as usize].zero_radius)
-                .fold(f32::INFINITY, f32::min)
+            let (mut radius, mut bits) = (f32::INFINITY, 0u32);
+            for &b in books.iter().filter(|&&b| b >= 0) {
+                let book = &codebooks[b as usize];
+                radius = radius.min(book.zero_radius);
+                let vectors = psize / usize::from(book.dimensions).max(1);
+                bits += vectors as u32 * u32::from(book.min_len);
+            }
+            (radius, lambda * bits as f32)
         })
         .collect();
     for (p, cl) in classes.iter_mut().enumerate() {
@@ -198,7 +207,8 @@ fn encode_residue2(
             )
         };
         for c in lo..=hi {
-            if peak < radius[c] {
+            let (radius, least_rate) = bounds[c];
+            if peak < radius || best_cost <= least_rate {
                 continue;
             }
             let (dist, bits) = cascade_cost(seg, resid, codebooks, c, lambda, &mut work)?;

@@ -198,6 +198,8 @@ pub struct Codebook {
     /// Every vector whose components are all smaller than this in magnitude quantizes to the
     /// all-zero entry, at any λ >= 0 (0 if the book gives no such guarantee). See [`zero_radius`].
     pub(crate) zero_radius: f32,
+    /// Length of the shortest codeword in use.
+    pub(crate) min_len: u8,
 }
 
 /// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
@@ -560,7 +562,10 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         .as_ref()
         .map_or(0.0, |v| zero_radius(v, &lengths, usize::from(dimensions)));
 
+    let min_len = lengths.iter().copied().filter(|&l| l > 0).min();
+
     Ok(Codebook {
+        min_len: min_len.unwrap_or(0),
         zero_radius,
         dimensions,
         entries,
