@@ -162,34 +162,33 @@ fn pair_table_max(t: &PairTable) -> i32 {
     }
 }
 
+/// The 15 distinct pair codebooks, by the first table that uses each, in table
+/// order. The other tables are the empty ones (0, 4, 14) and the rest of the two
+/// escape families (17-23 and 25-31 reuse the books of 16 and 24).
+const BOOKS: [u8; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24];
+
 /// Codeword length of every clamped-magnitude cell `ax * 16 + ay` (`ax`, `ay` in
-/// `0..16`) under every pair table: `len(code(min(ax, maxc) * dim + min(ay, maxc)))`.
+/// `0..16`) under every codebook: entry `[cell][k]` is
+/// `len(code(min(ax, maxc) * dim + min(ay, maxc)))` in table `BOOKS[k]`.
 ///
-/// The table search costs each populated cell under each covering table, and
-/// looked the length up through `HuffBook::code_len` every time: an emptiness
-/// test, two bounds-checked fetches and an `Option` per cell per table, about 14%
-/// of a CBR encode. The answer depends only on the table and the cell, so it is
-/// computed once. The empty table (dim 0) is never costed through this and stays
-/// zero.
-fn pair_lens() -> &'static [[u8; 256]; 32] {
-    static LENS: std::sync::OnceLock<[[u8; 256]; 32]> = std::sync::OnceLock::new();
+/// A row holds one cell under ALL the books, so the table search adds whole rows
+/// and has every table's cost after one pass over the region. Indexed the other
+/// way round (a row per table) it re-walked the populated cells once per covering
+/// table, which was most of the search. Lane 15 is unused and zero.
+fn pair_lens() -> &'static [[u16; 16]; 256] {
+    static LENS: std::sync::OnceLock<[[u16; 16]; 256]> = std::sync::OnceLock::new();
     LENS.get_or_init(|| {
-        let mut lens = [[0u8; 256]; 32];
-        for (t, row) in PAIR_TABLES.iter().zip(lens.iter_mut()) {
-            if t.dim == 0 {
-                continue;
-            }
-            let dim = t.dim as usize;
-            let maxc = dim - 1;
-            for (cell, len) in row.iter_mut().enumerate() {
+        let mut lens = [[0u16; 16]; 256];
+        for (cell, row) in lens.iter_mut().enumerate() {
+            for (&table, len) in BOOKS.iter().zip(row.iter_mut()) {
+                let t = PAIR_TABLES[usize::from(table)];
+                let dim = t.dim as usize;
+                let maxc = dim - 1;
                 let (cx, cy) = ((cell >> 4).min(maxc), (cell & 15).min(maxc));
                 // Every in-range index of an ISO pair table has a codeword; a
                 // missing one would be a table transcription error.
-                *len = t
-                    .book
-                    .code_len(cx * dim + cy)
-                    .expect("pair table is complete")
-                    .1;
+                let code = t.book.code_len(cx * dim + cy);
+                *len = u16::from(code.expect("pair table is complete").1);
             }
         }
         lens
@@ -255,46 +254,46 @@ fn best_pair_table(coeffs: &[i32; GRANULE_LINES], lo: usize, hi: usize) -> (u8, 
         cum[m] = cum[m + 1] + cmag[m];
     }
 
-    let all_lens = pair_lens();
+    if peak == 0 {
+        return (0, 0); // the empty book codes an all-zero region at no cost
+    }
+    // Every book's codeword bits at once. A region is at most 288 pairs of at most
+    // 19 bits, so a lane cannot pass 5,472.
+    let lens = pair_lens();
+    let mut codeword = [0u16; 16];
+    for &cell in &cells[..ncells] {
+        let n = hist[cell as usize] as u16;
+        for (sum, len) in codeword.iter_mut().zip(&lens[cell as usize]) {
+            *sum = sum.wrapping_add(n.wrapping_mul(*len));
+        }
+    }
     let mut best = (usize::MAX, 0u8);
     // The escape tables are two codebooks, not sixteen: 16-23 share one and 24-31
     // another, differing only in `linbits`, which never falls as the table number
     // rises. The codeword and sign bits are equal across a family, so its first
     // covering table costs no more than the rest, and a tie keeps the lower number
     // anyway. `escape_families_share_a_codebook` pins the two facts this rests on.
-    let mut family_costed = [false; 2];
-    for table in 0u8..PAIR_TABLES.len() as u8 {
-        let t = PAIR_TABLES[table as usize];
-        if pair_table_max(t) < peak {
-            continue; // can't code this region's peak — would cost "infinity"
-        }
-        if t.dim == 0 {
-            // The empty book codes only all-zero regions (peak == 0), at zero cost.
-            if best.0 > 0 {
-                best = (0, table);
+    for (k, &first) in BOOKS.iter().enumerate() {
+        // Tables that can't code this region's peak would cost "infinity".
+        let mut table = first;
+        if first >= 16 {
+            while pair_table_max(PAIR_TABLES[usize::from(table)]) < peak {
+                if table & 7 == 7 {
+                    break; // beyond every escape (`MAX_UNCLIPPED` rules it out)
+                }
+                table += 1;
             }
+        }
+        let t = PAIR_TABLES[usize::from(table)];
+        if pair_table_max(t) < peak {
             continue;
         }
-        if t.linbits > 0 && std::mem::replace(&mut family_costed[usize::from(table >= 24)], true) {
-            continue;
-        }
-        let maxc = t.dim as usize - 1;
-        let lens = &all_lens[table as usize];
-        let mut codeword = 0usize;
-        for &cell in &cells[..ncells] {
-            codeword += hist[cell as usize] as usize * lens[cell as usize] as usize;
-        }
-        let escape = if t.linbits > 0 {
-            t.linbits as usize * cum[maxc] as usize
-        } else {
-            0
-        };
-        let cost = codeword.saturating_add(escape).saturating_add(total_signs);
+        let cost = usize::from(codeword[k]) + t.linbits as usize * cum[15] as usize;
         if cost < best.0 {
             best = (cost, table);
         }
     }
-    (best.1, best.0)
+    (best.1, best.0.saturating_add(total_signs))
 }
 
 /// Codeword lengths of the 16 quad symbols under count1 tables A and B.
@@ -610,6 +609,9 @@ mod tests {
             }
         }
         assert!(PAIR_TABLES[..16].iter().all(|t| t.linbits == 0));
+        // And `BOOKS` names every non-empty table below 16, plus the two heads.
+        let coded = (0..16u8).filter(|&t| PAIR_TABLES[usize::from(t)].dim > 0);
+        assert!(coded.chain([16, 24]).eq(BOOKS));
     }
 
     /// Select tables, encode, decode back — coefficients must survive exactly.
