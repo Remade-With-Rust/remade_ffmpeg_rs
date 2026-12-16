@@ -843,15 +843,6 @@ pub fn inverse_transform_add(
     inverse_transform_add_rows(coeffs, n, tx_type, dest, stride, max, n)
 }
 
-/// Whether the `VP9_GATEPROBE` measurement tap is enabled. Read once per
-/// process: the tap sits on the 16x16 inverse-transform path, and looking the
-/// variable up there meant an environment scan on every such block.
-#[cfg(target_arch = "x86_64")]
-fn gateprobe() -> bool {
-    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| crate::tune::var_os("VP9_GATEPROBE").is_some())
-}
-
 /// Like [`inverse_transform_add`] but only the first `nz_rows` coefficient rows
 /// are known to be non-zero (the sparse-EOB fast path) — the remaining rows are
 /// all-zero, so their 1-D transform is zero and the row pass skips them. Output
@@ -866,22 +857,34 @@ pub fn inverse_transform_add_rows(
     max: i32,
     nz_rows: usize,
 ) {
-    // tx_type names the (column, row) transforms: ADST_DCT = ADST down columns,
-    // DCT across rows. Verified bit-exact against FFmpeg in stage H.
-    let (_row_adst, _col_adst) = match tx_type {
-        TxType::DctDct => (false, false),
-        TxType::AdstDct => (false, true), // rows=DCT, cols=ADST
-        TxType::DctAdst => (true, false), // rows=ADST, cols=DCT
-        TxType::AdstAdst => (true, true),
-    };
-    let _shift = match n {
-        4 => 4,
-        8 => 5,
-        _ => 6, // 16 and 32
-    };
-    // Reusable per-thread scratch — the row pass fully overwrites `tmp[..n²]`
-    // before the column pass reads it, so no re-zeroing is needed.
     let nz_rows = nz_rows.clamp(1, n);
+    // Nearly every block of a real stream fits 16-bit lanes; see `itx16`.
+    #[cfg(target_arch = "x86_64")]
+    if matches!(n, 4 | 8 | 16 | 32)
+        && (n != 32 || tx_type == TxType::DctDct)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2, the size and the type were just checked; the lengths
+        // are checked inside.
+        if unsafe { crate::itx16::inverse_add(coeffs, n, tx_type, dest, stride, max, nz_rows) } {
+            return;
+        }
+    }
+    inverse_transform_add_rows_wide(coeffs, n, tx_type, dest, stride, max, nz_rows)
+}
+
+/// [`inverse_transform_add_rows`] in 32-bit lanes: for coefficients too large
+/// for 16, and for targets without the 16-bit kernels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inverse_transform_add_rows_wide(
+    coeffs: &[i32],
+    n: usize,
+    tx_type: TxType,
+    dest: &mut [u16],
+    stride: usize,
+    max: i32,
+    nz_rows: usize,
+) {
     // tx_type names the (column, row) transforms: ADST_DCT = ADST down columns,
     // DCT across rows. Verified bit-exact against FFmpeg in stage H.
     let (row_adst, col_adst) = match tx_type {
@@ -898,48 +901,6 @@ pub fn inverse_transform_add_rows(
     // Reusable per-thread scratch — the row pass fully overwrites `tmp[..n²]`
     // before the column pass reads it, so no re-zeroing is needed.
     let nz_rows = nz_rows.clamp(1, n);
-    // TEMP measurement: how often would each candidate 16x16 gate reject?
-    #[cfg(target_arch = "x86_64")]
-    if n == 16 && !col_adst && gateprobe() {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        pub static G: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let cmax = coeffs[..16 * nz_rows]
-            .iter()
-            .map(|v| v.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        G[0].fetch_add(1, Relaxed);
-        if cmax > 1024 {
-            G[1].fetch_add(1, Relaxed);
-        }
-        if cmax > 4096 {
-            G[2].fetch_add(1, Relaxed);
-        }
-        // row-pass-output gate needs the row pass first; approximate with the
-        // real thing by running it into a scratch.
-        let mut t = [0i32; 256];
-        for r in 0..nz_rows {
-            idct_1d(&coeffs[r * 16..r * 16 + 16], &mut t[r * 16..r * 16 + 16]);
-        }
-        let tmax = t[..16 * nz_rows]
-            .iter()
-            .map(|v| v.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        if tmax > 12288 {
-            G[3].fetch_add(1, Relaxed);
-        }
-        let tot = G[0].load(Relaxed);
-        if tot % 200 == 0 {
-            eprintln!(
-                "GATEPROBE n=16 blocks={} coef>1024={:.1}% coef>4096={:.1}% rowout>12288={:.1}%",
-                tot,
-                100.0 * G[1].load(Relaxed) as f64 / tot as f64,
-                100.0 * G[2].load(Relaxed) as f64 / tot as f64,
-                100.0 * G[3].load(Relaxed) as f64 / tot as f64
-            );
-        }
-    }
     // AVX2 fast path for the dominant 8×8 DCT_DCT, gated on the proven
     // no-overflow coefficient bound; anything larger (only possible on hostile
     // streams — conformant/encoder data sits far below) uses the scalar path.

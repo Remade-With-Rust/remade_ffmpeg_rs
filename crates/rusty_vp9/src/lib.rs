@@ -25,6 +25,8 @@ mod decode;
 mod encode;
 mod geom_tables;
 mod inter;
+#[cfg(target_arch = "x86_64")]
+mod itx16;
 mod loopfilter;
 mod mv;
 mod predict;
