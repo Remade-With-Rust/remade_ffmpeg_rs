@@ -977,6 +977,22 @@ unsafe fn narrow_plane_avx2(src: *const u16, stride: usize, w: usize, h: usize, 
     }
 }
 
+/// Append samples as little-endian `u16` bytes: a row copy where that is
+/// already how they lie in memory.
+fn extend_le_u16(out: &mut Vec<u8>, row: &[u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: any initialised `u16` slice is `2 * len` initialised bytes,
+        // and `u8` has no alignment requirement.
+        let bytes = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len() * 2) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &px in row {
+        out.extend_from_slice(&px.to_le_bytes());
+    }
+}
+
 /// Crop a decoded reference frame to its visible planes and wrap it as a
 /// [`DecodedFrame`]. 8-bit planes are emitted as bytes; 10/12-bit planes as
 /// little-endian `u16`.
@@ -990,9 +1006,7 @@ fn crop_frame(rf: &decode::RefFrame, ss_x: u32, ss_y: u32, pts: Option<i64>) -> 
         if hbd {
             for y in 0..hh {
                 let row = &rf.planes[p][y * stride..y * stride + w];
-                for &px in row {
-                    v.extend_from_slice(&px.to_le_bytes());
-                }
+                extend_le_u16(&mut v, row);
             }
         } else {
             narrow_plane(&rf.planes[p], stride, w, hh, &mut v);
