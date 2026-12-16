@@ -2,6 +2,7 @@
 //!
 //! Planar buffers hold channel `c` at `c * stride`.
 
+use crate::kernels;
 use crate::simd::with_avx;
 
 /// De-interleave `iv` (frames of `chans.len()` values) into the channels
@@ -53,24 +54,6 @@ fn split_pair_body(iv: &mut [f32], a: &mut [f32], b: &mut [f32]) {
     for ((iv, a), b) in rest.zip(pa.into_remainder()).zip(pb.into_remainder()) {
         (*a, *b) = (iv[0], iv[1]);
         iv.fill(0.0);
-    }
-}
-
-with_avx!(fn join_pair = join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]));
-
-#[inline(always)]
-fn join_pair_body(a: &[f32], b: &[f32], out: &mut [f32]) {
-    let mut blocks = out.chunks_exact_mut(16);
-    let (mut pa, mut pb) = (a.chunks_exact(8), b.chunks_exact(8));
-    for ((out, a), b) in (&mut blocks).zip(&mut pa).zip(&mut pb) {
-        let a: [f32; 8] = a.try_into().expect("chunks of eight");
-        let b: [f32; 8] = b.try_into().expect("chunks of eight");
-        let v: [f32; 16] = std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
-        out.copy_from_slice(&v);
-    }
-    let rest = blocks.into_remainder().chunks_exact_mut(2);
-    for ((o, &a), &b) in rest.zip(pa.remainder()).zip(pb.remainder()) {
-        (o[0], o[1]) = (a, b);
     }
 }
 
@@ -132,7 +115,7 @@ pub(super) fn join(planar: &[f32], stride: usize, frames: usize, out: &mut [f32]
         return;
     }
     if ch == 2 {
-        join_pair(plane(0), plane(1), out);
+        kernels::interleave(plane(0), plane(1), out);
         return;
     }
     let mut at = 0;

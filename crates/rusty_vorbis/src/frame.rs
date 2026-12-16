@@ -5,6 +5,8 @@
 //! residue-2 partition/classify/cascade-VQ (brick 4) → the packet bitstream. Brick 5 adds the
 //! perceptual (masking-driven) bit allocation on top of the `LAMBDA` / floor-scale knobs.
 
+use crate::kernels;
+use crate::simd::with_avx;
 use crate::{Error, Result};
 
 use super::mdct::{mdct_forward, window_bounds, window_for};
@@ -48,6 +50,7 @@ fn predict_class(energy: f32, nclasses: usize) -> usize {
 /// Forward channel coupling: given the two per-channel residues `(m_out, a_out)` that
 /// the decoder must reconstruct, return the encoded `(m, a)`. Exact inverse of lewton's
 /// `inverse_couple` (verified in tests).
+#[inline(always)]
 fn forward_couple(m_out: f32, a_out: f32) -> (f32, f32) {
     if m_out > 0.0 {
         if a_out < m_out {
@@ -59,6 +62,18 @@ fn forward_couple(m_out: f32, a_out: f32) -> (f32, f32) {
         (m_out, a_out - m_out)
     } else {
         (a_out, a_out - m_out)
+    }
+}
+
+with_avx!(
+    /// [`forward_couple`] over two channels, in place.
+    fn couple = couple_body(m_row: &mut [f32], a_row: &mut [f32])
+);
+
+#[inline(always)]
+fn couple_body(m_row: &mut [f32], a_row: &mut [f32]) {
+    for (m, a) in m_row.iter_mut().zip(a_row) {
+        (*m, *a) = forward_couple(*m, *a);
     }
 }
 
@@ -150,9 +165,8 @@ fn encode_residue2(
     let lines = end.div_ceil(ch);
     let mut v = Vec::with_capacity(lines * ch);
     if let [left, right] = channels {
-        for (&l, &r) in left[..lines].iter().zip(&right[..lines]) {
-            v.extend_from_slice(&[l, r]);
-        }
+        v.resize(lines * ch, 0.0);
+        kernels::interleave(&left[..lines], &right[..lines], &mut v);
     } else {
         v.extend((0..lines).flat_map(|i| channels.iter().map(move |chan| chan[i])));
     }
@@ -403,9 +417,10 @@ fn encode_block_from(
     #[cfg(test)]
     let _tm = std::time::Instant::now();
     let mut spectra = Vec::with_capacity(channels);
+    let mut windowed = vec![0.0f32; n];
     for block in ch_blocks {
-        let w: Vec<f32> = block.iter().zip(&*window).map(|(s, w)| s * w).collect();
-        spectra.push(mdct_forward(&w));
+        kernels::multiply(block, &window, &mut windowed);
+        spectra.push(mdct_forward(&windowed));
     }
     #[cfg(test)]
     prof::MDCT_NS.fetch_add(
@@ -436,9 +451,7 @@ fn encode_block_from(
         let target = psy::masking_curve(spectrum, sample_rate, quality);
         let curve = floor::fit_and_encode_floor(&mut bw, &target, fl, &setup.codebooks, m)?;
         // The curve is made of table gains, all positive, so every line has a quotient.
-        for (x, gain) in spectrum.iter_mut().zip(&curve) {
-            *x /= gain;
-        }
+        kernels::divide(spectrum, &curve);
     }
     let mut residue = spectra;
     #[cfg(test)]
@@ -457,11 +470,7 @@ fn encode_block_from(
         } else {
             (&mut right[0], &mut left[angle])
         };
-        for (mv, av) in m_row.iter_mut().zip(a_row.iter_mut()) {
-            let (nm, na) = forward_couple(*mv, *av);
-            *mv = nm;
-            *av = na;
-        }
+        couple(m_row, a_row);
     }
 
     // Point stereo: collapse the coupling angle above the perceptual cutoff (high-frequency

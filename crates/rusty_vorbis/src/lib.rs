@@ -43,6 +43,7 @@ pub mod decode;
 mod error;
 pub mod floor;
 pub mod frame;
+mod kernels;
 pub mod mdct;
 pub mod psy;
 pub mod setup;
@@ -283,7 +284,14 @@ impl VorbisEncoder {
         sample_rate: u32,
     ) -> Result<()> {
         self.init_stream(channels, sample_rate)?;
-        self.append(interleaved, |x| x);
+        if let [left, right] = &mut self.chans[..] {
+            let (from, frames) = (left.len(), interleaved.len() / 2);
+            left.resize(from + frames, 0.0);
+            right.resize(from + frames, 0.0);
+            kernels::deinterleave(interleaved, &mut left[from..], &mut right[from..]);
+        } else {
+            self.append(interleaved, |x| x);
+        }
         Ok(())
     }
 

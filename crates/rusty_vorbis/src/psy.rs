@@ -184,7 +184,7 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a
     // crude ATH; the upper bound keeps the floor below the frame peak so the loudest content
     // is always coded — dense signals whose summed masking exceeds every bin don't black out.
-    let peak = spectrum.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    let peak = crate::kernels::peak(spectrum);
     let noise_floor = peak * t.nfloor;
     let ceiling = peak * t.ceil;
     let mut out = vec![noise_floor; m];
