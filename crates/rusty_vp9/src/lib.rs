@@ -32,6 +32,8 @@ mod loopfilter;
 mod mc8;
 mod mv;
 mod predict;
+#[cfg(test)]
+mod predict_ref;
 mod prob;
 mod prob_tables;
 /// Function-level decode profiler (`VP9_DPROF`). Public so the `video-tests`

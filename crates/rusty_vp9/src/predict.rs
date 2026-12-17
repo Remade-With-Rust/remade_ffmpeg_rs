@@ -22,17 +22,6 @@ fn avg2(a: u16, b: u16) -> u16 {
 fn avg3(a: u16, b: u16, c: u16) -> u16 {
     ((a as u32 + 2 * b as u32 + c as u32 + 2) >> 2) as u16
 }
-#[inline]
-fn clip(v: i32, max: i32) -> u16 {
-    v.clamp(0, max) as u16
-}
-
-// Edge accessors: `a(k)` = C `above[k]` (k >= -1), `l(k)` = C `left[k]`.
-#[inline]
-fn a(above: &[u16], k: i32) -> u16 {
-    above[(k + 1) as usize]
-}
-
 // Prediction modes.
 pub const DC_PRED: u8 = 0;
 pub const V_PRED: u8 = 1;
@@ -63,256 +52,208 @@ pub const EXTEND_MODES: [u8; 10] = [
     NEED_LEFT | NEED_ABOVE, // TM
 ];
 
-#[inline]
-fn d(dst: &mut [u16], stride: usize, r: usize, c: usize) -> &mut u16 {
-    &mut dst[r * stride + c]
-}
-#[inline]
-fn g(dst: &[u16], stride: usize, r: usize, c: usize) -> u16 {
-    dst[r * stride + c]
+/// One output row as a fixed-size array, so each copy into it is inline moves
+/// behind a single bounds check.
+#[inline(always)]
+fn row<const N: usize>(dst: &mut [u16], stride: usize, r: usize) -> &mut [u16; N] {
+    (&mut dst[r * stride..][..N]).try_into().unwrap()
 }
 
-fn v_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16]) {
-    // Every row is the `bs` samples above the block (`above[0]` is the corner).
-    let row = &above[1..1 + bs];
-    for r in 0..bs {
-        dst[r * stride..][..bs].copy_from_slice(row);
+/// `N` consecutive samples of `src` from `at`.
+#[inline(always)]
+fn win<const N: usize>(src: &[u16], at: usize) -> &[u16; N] {
+    src[at..][..N].try_into().unwrap()
+}
+
+fn v_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16]) {
+    // Every row is the samples above the block (`above[0]` is the corner).
+    let src = *win::<N>(above, 1);
+    for r in 0..N {
+        *row(dst, stride, r) = src;
     }
 }
 
-fn h_pred(dst: &mut [u16], stride: usize, bs: usize, left: &[u16]) {
-    // A row is one value: fill it, rather than index `dst` once per sample.
-    for r in 0..bs {
-        dst[r * stride..][..bs].fill(left[r]);
+fn h_pred<const N: usize>(dst: &mut [u16], stride: usize, left: &[u16]) {
+    for (r, &v) in win::<N>(left, 0).iter().enumerate() {
+        *row(dst, stride, r) = [v; N];
     }
 }
 
-fn tm_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16], left: &[u16], max: i32) {
-    let tl = a(above, -1) as i32;
-    let ab = &above[1..1 + bs];
-    for r in 0..bs {
-        // Per row `left[r] - tl` is a constant; the row is that plus `above`,
-        // clamped. On slices the loop has no per-sample index arithmetic or
-        // bounds check and vectorises.
-        let base = left[r] as i32 - tl;
-        for (o, &av) in dst[r * stride..][..bs].iter_mut().zip(ab) {
-            *o = clip(base + av as i32, max);
+fn tm_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16], left: &[u16], max: i32) {
+    // Samples are at most 4095, so `left + above - corner` fits `i16`.
+    let tl = above[0] as i16;
+    let ab = *win::<N>(above, 1);
+    let max = max as i16;
+    for (r, &l) in win::<N>(left, 0).iter().enumerate() {
+        let base = l as i16 - tl;
+        for (o, &av) in row::<N>(dst, stride, r).iter_mut().zip(&ab) {
+            *o = base.wrapping_add(av as i16).max(0).min(max) as u16;
         }
     }
 }
 
-fn dc_pred(
+fn dc_pred<const N: usize>(
     dst: &mut [u16],
     stride: usize,
-    bs: usize,
     above: &[u16],
     left: &[u16],
     left_avail: bool,
     up_avail: bool,
     max: i32,
 ) {
-    let dc: u16 = if left_avail && up_avail {
-        let s: u32 = (0..bs)
-            .map(|i| a(above, i as i32) as u32 + left[i] as u32)
-            .sum();
-        ((s + bs as u32) / (2 * bs as u32)) as u16
-    } else if up_avail {
-        let s: u32 = (0..bs).map(|i| a(above, i as i32) as u32).sum();
-        ((s + (bs as u32 >> 1)) / bs as u32) as u16
-    } else if left_avail {
-        let s: u32 = (0..bs).map(|i| left[i] as u32).sum();
-        ((s + (bs as u32 >> 1)) / bs as u32) as u16
-    } else {
-        ((max + 1) >> 1) as u16
-    };
-    for r in 0..bs {
-        dst[r * stride..][..bs].fill(dc);
+    let sum = |s: &[u16; N]| s.iter().map(|&v| v as u32).sum::<u32>();
+    let n = N as u32;
+    let dc = match (up_avail, left_avail) {
+        (true, true) => (sum(win(above, 1)) + sum(win(left, 0)) + n) / (2 * n),
+        (true, false) => (sum(win(above, 1)) + n / 2) / n,
+        (false, true) => (sum(win(left, 0)) + n / 2) / n,
+        (false, false) => (max as u32 + 1) >> 1,
+    } as u16;
+    for r in 0..N {
+        *row(dst, stride, r) = [dc; N];
     }
 }
 
-fn d45_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16]) {
+// The directional predictors. Along the prediction direction every sample
+// repeats, so each block is one or two borders of filtered edge samples and a
+// row is a window into one of them, moved by a fixed step per row.
+
+/// Longest border: `3 * 32` samples.
+type Border = [u16; 96];
+
+fn d45_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16]) {
+    let mut e: Border = [0; 96];
+    let src = &above[1..][..2 * N];
     // libvpx ships a *distinct* 4×4 predictor (`vpx_d45_predictor_4x4_c`) that
     // uses the full above-right diagonal, whereas the 8×8/16×16/32×32
     // `d45_predictor` plateaus the lower-right triangle at `above[bs-1]`. The
     // encoder mirrors this split, so we must too.
-    if bs == 4 {
-        for r in 0..4 {
-            for c in 0..4 {
-                let v = if r + c + 2 < 8 {
-                    avg3(
-                        a(above, (r + c) as i32),
-                        a(above, (r + c + 1) as i32),
-                        a(above, (r + c + 2) as i32),
-                    )
-                } else {
-                    a(above, 7)
-                };
-                *d(dst, stride, r, c) = v;
-            }
-        }
-        return;
+    let (filtered, last) = if N == 4 {
+        (6, src[7])
+    } else {
+        (N - 1, src[N - 1])
+    };
+    for (o, w) in e[..filtered].iter_mut().zip(src.windows(3)) {
+        *o = avg3(w[0], w[1], w[2]);
     }
-    let ar = a(above, bs as i32 - 1);
-    for x in 0..bs - 1 {
-        *d(dst, stride, 0, x) = avg3(
-            a(above, x as i32),
-            a(above, x as i32 + 1),
-            a(above, x as i32 + 2),
-        );
-    }
-    *d(dst, stride, 0, bs - 1) = ar;
-    for x in 1..bs {
-        let size = bs - 1 - x;
-        for k in 0..size {
-            *d(dst, stride, x, k) = g(dst, stride, 0, x + k);
-        }
-        for k in size..bs {
-            *d(dst, stride, x, k) = ar;
-        }
+    e[filtered..2 * N].fill(last);
+    for r in 0..N {
+        *row(dst, stride, r) = *win::<N>(&e, r);
     }
 }
 
-fn d63_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16]) {
+fn d63_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16]) {
+    let (mut even, mut odd): (Border, Border) = ([0; 96], [0; 96]);
+    let src = &above[1..][..2 * N];
     // Like d45, the 4×4 predictor (`vpx_d63_predictor_4x4_c`) uses the full
-    // above-right diagonal; the 8×8+ `d63_predictor` plateaus at `above[bs-1]`.
-    if bs == 4 {
-        for r in 0..4 {
-            for c in 0..4 {
-                let i = (r >> 1) + c;
-                let v = if r & 1 == 0 {
-                    avg2(a(above, i as i32), a(above, i as i32 + 1))
-                } else {
-                    avg3(
-                        a(above, i as i32),
-                        a(above, i as i32 + 1),
-                        a(above, i as i32 + 2),
-                    )
-                };
-                *d(dst, stride, r, c) = v;
-            }
-        }
-        return;
+    // above-right diagonal; the 8×8+ `d63_predictor` plateaus at `above[bs-1]`,
+    // but not in its first two rows.
+    let filtered = if N == 4 { N + 1 } else { N };
+    for ((e, o), w) in even[..filtered]
+        .iter_mut()
+        .zip(&mut odd[..filtered])
+        .zip(src.windows(3))
+    {
+        *e = avg2(w[0], w[1]);
+        *o = avg3(w[0], w[1], w[2]);
     }
-    let last = a(above, bs as i32 - 1);
-    for c in 0..bs {
-        *d(dst, stride, 0, c) = avg2(a(above, c as i32), a(above, c as i32 + 1));
-        *d(dst, stride, 1, c) = avg3(
-            a(above, c as i32),
-            a(above, c as i32 + 1),
-            a(above, c as i32 + 2),
-        );
+    *row(dst, stride, 0) = *win::<N>(&even, 0);
+    *row(dst, stride, 1) = *win::<N>(&odd, 0);
+    if N != 4 {
+        even[N - 1..2 * N].fill(src[N - 1]);
+        odd[N - 1..2 * N].fill(src[N - 1]);
     }
-    let (mut r, mut size) = (2usize, bs - 2);
-    while r < bs {
-        for k in 0..size {
-            *d(dst, stride, r, k) = g(dst, stride, 0, (r >> 1) + k);
-        }
-        for k in size..bs {
-            *d(dst, stride, r, k) = last;
-        }
-        for k in 0..size {
-            *d(dst, stride, r + 1, k) = g(dst, stride, 1, (r >> 1) + k);
-        }
-        for k in size..bs {
-            *d(dst, stride, r + 1, k) = last;
-        }
-        r += 2;
-        size -= 1;
+    for h in 1..N / 2 {
+        *row(dst, stride, 2 * h) = *win::<N>(&even, h);
+        *row(dst, stride, 2 * h + 1) = *win::<N>(&odd, h);
     }
 }
 
-fn d207_pred(dst: &mut [u16], stride: usize, bs: usize, left: &[u16]) {
-    for r in 0..bs - 1 {
-        *d(dst, stride, r, 0) = avg2(left[r], left[r + 1]);
+fn d207_pred<const N: usize>(dst: &mut [u16], stride: usize, left: &[u16]) {
+    let left = win::<N>(left, 0);
+    let last = left[N - 1];
+    // Both columns of a row side by side, then the bottom sample for ever.
+    let mut e: Border = [last; 96];
+    for (o, w) in e.chunks_exact_mut(2).zip(left.windows(3)) {
+        o[0] = avg2(w[0], w[1]);
+        o[1] = avg3(w[0], w[1], w[2]);
     }
-    *d(dst, stride, bs - 1, 0) = left[bs - 1];
-    for r in 0..bs - 2 {
-        *d(dst, stride, r, 1) = avg3(left[r], left[r + 1], left[r + 2]);
-    }
-    *d(dst, stride, bs - 2, 1) = avg3(left[bs - 2], left[bs - 1], left[bs - 1]);
-    *d(dst, stride, bs - 1, 1) = left[bs - 1];
-    for c in 0..bs - 2 {
-        *d(dst, stride, bs - 1, 2 + c) = left[bs - 1];
-    }
-    for r in (0..bs - 1).rev() {
-        for c in 0..bs - 2 {
-            *d(dst, stride, r, 2 + c) = g(dst, stride, r + 1, c);
-        }
+    e[2 * (N - 2)] = avg2(left[N - 2], last);
+    e[2 * (N - 2) + 1] = avg3(left[N - 2], last, last);
+    for r in 0..N {
+        *row(dst, stride, r) = *win::<N>(&e, 2 * r);
     }
 }
 
-fn d117_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16], left: &[u16]) {
-    for c in 0..bs {
-        *d(dst, stride, 0, c) = avg2(a(above, c as i32 - 1), a(above, c as i32));
+/// The edge as one run: `left` upwards, the corner, then `above`. The corner is
+/// at index `N`.
+#[inline(always)]
+fn around<const N: usize>(above: &[u16], left: &[u16]) -> Border {
+    let mut e: Border = [0; 96];
+    for (o, &v) in e[..N].iter_mut().zip(win::<N>(left, 0).iter().rev()) {
+        *o = v;
     }
-    *d(dst, stride, 1, 0) = avg3(left[0], a(above, -1), a(above, 0));
-    for c in 1..bs {
-        *d(dst, stride, 1, c) = avg3(
-            a(above, c as i32 - 2),
-            a(above, c as i32 - 1),
-            a(above, c as i32),
-        );
+    e[N] = above[0];
+    *<&mut [u16; N]>::try_from(&mut e[N + 1..][..N]).unwrap() = *win::<N>(above, 1);
+    e
+}
+
+fn d117_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16], left: &[u16]) {
+    let a = around::<N>(above, left);
+    let (mut even, mut odd): (Border, Border) = ([0; 96], [0; 96]);
+    // Rows 0 and 1, at `N / 2` in their borders.
+    let h = N / 2;
+    for c in 0..N {
+        even[h + c] = avg2(a[N + c], a[N + c + 1]);
+        odd[h + c] = avg3(a[N + c - 1], a[N + c], a[N + c + 1]);
     }
-    *d(dst, stride, 2, 0) = avg3(a(above, -1), left[0], left[1]);
-    for r in 3..bs {
-        *d(dst, stride, r, 0) = avg3(left[r - 3], left[r - 2], left[r - 1]);
-    }
-    for r in 2..bs {
-        for c in 1..bs {
-            *d(dst, stride, r, c) = g(dst, stride, r - 2, c - 1);
+    // Each later row pair brings one filtered left sample in at the front.
+    for r in 2..N {
+        let v = avg3(a[N + 2 - r], a[N + 1 - r], a[N - r]);
+        if r % 2 == 0 {
+            even[h - r / 2] = v;
+        } else {
+            odd[h - r / 2] = v;
         }
+    }
+    for k in 0..h {
+        *row(dst, stride, 2 * k) = *win::<N>(&even, h - k);
+        *row(dst, stride, 2 * k + 1) = *win::<N>(&odd, h - k);
     }
 }
 
-fn d135_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16], left: &[u16]) {
-    let mut border = [0u16; 2 * 32];
-    for i in 0..bs - 2 {
-        border[i] = avg3(left[bs - 3 - i], left[bs - 2 - i], left[bs - 1 - i]);
+fn d135_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16], left: &[u16]) {
+    let a = around::<N>(above, left);
+    let mut e: Border = [0; 96];
+    for (o, w) in e[..2 * N - 1].iter_mut().zip(a[..2 * N + 1].windows(3)) {
+        *o = avg3(w[0], w[1], w[2]);
     }
-    border[bs - 2] = avg3(a(above, -1), left[0], left[1]);
-    border[bs - 1] = avg3(left[0], a(above, -1), a(above, 0));
-    border[bs] = avg3(a(above, -1), a(above, 0), a(above, 1));
-    for i in 0..bs - 2 {
-        border[bs + 1 + i] = avg3(
-            a(above, i as i32),
-            a(above, i as i32 + 1),
-            a(above, i as i32 + 2),
-        );
-    }
-    for i in 0..bs {
-        for c in 0..bs {
-            *d(dst, stride, i, c) = border[bs - 1 - i + c];
-        }
+    for r in 0..N {
+        *row(dst, stride, r) = *win::<N>(&e, N - 1 - r);
     }
 }
 
-fn d153_pred(dst: &mut [u16], stride: usize, bs: usize, above: &[u16], left: &[u16]) {
-    *d(dst, stride, 0, 0) = avg2(a(above, -1), left[0]);
-    for r in 1..bs {
-        *d(dst, stride, r, 0) = avg2(left[r - 1], left[r]);
+fn d153_pred<const N: usize>(dst: &mut [u16], stride: usize, above: &[u16], left: &[u16]) {
+    let a = around::<N>(above, left);
+    let mut e: Border = [0; 96];
+    // Two samples per row from the left edge, bottom row first, then the
+    // filtered above edge behind row 0's pair.
+    for (r, o) in e[..2 * N].chunks_exact_mut(2).enumerate() {
+        o[0] = avg2(a[r], a[r + 1]);
+        o[1] = avg3(a[r], a[r + 1], a[r + 2]);
     }
-    *d(dst, stride, 0, 1) = avg3(left[0], a(above, -1), a(above, 0));
-    *d(dst, stride, 1, 1) = avg3(a(above, -1), left[0], left[1]);
-    for r in 2..bs {
-        *d(dst, stride, r, 1) = avg3(left[r - 2], left[r - 1], left[r]);
+    for (o, w) in e[2 * N..3 * N - 2].iter_mut().zip(a[N..].windows(3)) {
+        *o = avg3(w[0], w[1], w[2]);
     }
-    for c in 0..bs - 2 {
-        *d(dst, stride, 0, 2 + c) = avg3(
-            a(above, c as i32 - 1),
-            a(above, c as i32),
-            a(above, c as i32 + 1),
-        );
-    }
-    for r in 1..bs {
-        for c in 0..bs - 2 {
-            *d(dst, stride, r, 2 + c) = g(dst, stride, r - 1, c);
-        }
+    for r in 0..N {
+        *row(dst, stride, r) = *win::<N>(&e, 2 * (N - 1 - r));
     }
 }
 
 /// Run intra prediction for `mode` into `dst`. `above` holds the above-left
 /// corner at index 0 then the above row (length ≥ `1 + 2*bs`); `left` holds the
 /// left column (length ≥ `bs`).
+#[allow(clippy::too_many_arguments)]
 pub fn predict(
     dst: &mut [u16],
     stride: usize,
@@ -324,18 +265,57 @@ pub fn predict(
     up_avail: bool,
     max: i32,
 ) {
+    let f = match bs {
+        4 => predict_n::<4>,
+        8 => predict_n::<8>,
+        16 => predict_n::<16>,
+        _ => predict_n::<32>,
+    };
+    f(dst, stride, mode, above, left, left_avail, up_avail, max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_n<const N: usize>(
+    dst: &mut [u16],
+    stride: usize,
+    mode: u8,
+    above: &[u16],
+    left: &[u16],
+    left_avail: bool,
+    up_avail: bool,
+    max: i32,
+) {
     match mode {
-        DC_PRED => dc_pred(dst, stride, bs, above, left, left_avail, up_avail, max),
-        V_PRED => v_pred(dst, stride, bs, above),
-        H_PRED => h_pred(dst, stride, bs, left),
-        D45_PRED => d45_pred(dst, stride, bs, above),
-        D135_PRED => d135_pred(dst, stride, bs, above, left),
-        D117_PRED => d117_pred(dst, stride, bs, above, left),
-        D153_PRED => d153_pred(dst, stride, bs, above, left),
-        D207_PRED => d207_pred(dst, stride, bs, left),
-        D63_PRED => d63_pred(dst, stride, bs, above),
-        TM_PRED => tm_pred(dst, stride, bs, above, left, max),
+        DC_PRED => dc_pred::<N>(dst, stride, above, left, left_avail, up_avail, max),
+        V_PRED => v_pred::<N>(dst, stride, above),
+        H_PRED => h_pred::<N>(dst, stride, left),
+        D45_PRED => d45_pred::<N>(dst, stride, above),
+        D135_PRED => d135_pred::<N>(dst, stride, above, left),
+        D117_PRED => d117_pred::<N>(dst, stride, above, left),
+        D153_PRED => d153_pred::<N>(dst, stride, above, left),
+        D207_PRED => d207_pred::<N>(dst, stride, left),
+        D63_PRED => d63_pred::<N>(dst, stride, above),
+        TM_PRED => tm_pred::<N>(dst, stride, above, left, max),
         _ => unreachable!(),
+    }
+}
+
+/// Copy a run of 4, 8, 16 or 32 samples as fixed-size moves, any other length
+/// as a slice.
+#[inline(always)]
+fn copy_run(dst: &mut [u16], src: &[u16], n: usize) {
+    let (dst, src) = (&mut dst[..n], &src[..n]);
+    macro_rules! fixed {
+        ($n:literal) => {
+            *<&mut [u16; $n]>::try_from(dst).unwrap() = *<&[u16; $n]>::try_from(src).unwrap()
+        };
+    }
+    match n {
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        _ => dst.copy_from_slice(src),
     }
 }
 
@@ -393,8 +373,11 @@ pub fn build_intra_edges(
                     }
                 }
             } else {
-                for i in 0..bs {
-                    left[i] = frame[base + i * stride - 1];
+                let col = &frame[base - 1..base + (bs - 1) * stride];
+                for (i, l) in left[..bs].iter_mut().enumerate() {
+                    // SAFETY: `i < bs`, and `col` was cut to end at the sample
+                    // of row `bs - 1`.
+                    *l = unsafe { *col.get_unchecked(i * stride) };
                 }
             }
         } else {
@@ -402,100 +385,33 @@ pub fn build_intra_edges(
         }
     }
 
-    if em & NEED_ABOVE != 0 {
+    if em & (NEED_ABOVE | NEED_ABOVERIGHT) != 0 {
+        // The samples to fill, and how many of them come from the frame: only a
+        // 4x4 block with its right neighbour decoded reads past its own width.
+        let (want, have) = if em & NEED_ABOVERIGHT == 0 {
+            (bs, bs)
+        } else if bs == 4 && right_avail {
+            (2 * bs, 2 * bs)
+        } else {
+            (2 * bs, bs)
+        };
         if up_avail {
-            if mb_to_right_edge < 0 {
-                if x0 + bs as i32 <= frame_w {
-                    for i in 0..bs {
-                        above[1 + i] = frame[ar + i];
-                    }
-                } else if x0 <= frame_w {
-                    let r = (frame_w - x0) as usize;
-                    for i in 0..r {
-                        above[1 + i] = frame[ar + i];
-                    }
-                    for i in r..bs {
-                        above[1 + i] = above[r]; // = above_row[r-1]
-                    }
-                }
+            let in_frame = if mb_to_right_edge < 0 {
+                (frame_w - x0).min(have as i32)
             } else {
-                for i in 0..bs {
-                    above[1 + i] = frame[ar + i];
-                }
+                have as i32
+            };
+            // (Negative: the block starts past the frame edge, and keeps the
+            // zeroes the caller passed.)
+            if in_frame >= 0 {
+                let n = in_frame as usize;
+                copy_run(&mut above[1..], &frame[ar..], n);
+                let last = above[n];
+                above[1 + n..1 + want].fill(last);
             }
             above[0] = if left_avail { frame[ar - 1] } else { def_left };
         } else {
-            above[1..1 + bs].fill(def_above);
-            above[0] = def_above;
-        }
-    }
-
-    if em & NEED_ABOVERIGHT != 0 {
-        if up_avail {
-            if mb_to_right_edge < 0 {
-                if x0 + 2 * bs as i32 <= frame_w {
-                    if right_avail && bs == 4 {
-                        for i in 0..2 * bs {
-                            above[1 + i] = frame[ar + i];
-                        }
-                    } else {
-                        for i in 0..bs {
-                            above[1 + i] = frame[ar + i];
-                        }
-                        for i in bs..2 * bs {
-                            above[1 + i] = above[bs];
-                        }
-                    }
-                } else if x0 + bs as i32 <= frame_w {
-                    let r = (frame_w - x0) as usize;
-                    if right_avail && bs == 4 {
-                        for i in 0..r {
-                            above[1 + i] = frame[ar + i];
-                        }
-                        for i in r..2 * bs {
-                            above[1 + i] = above[r];
-                        }
-                    } else {
-                        for i in 0..bs {
-                            above[1 + i] = frame[ar + i];
-                        }
-                        for i in bs..2 * bs {
-                            above[1 + i] = above[bs];
-                        }
-                    }
-                } else if x0 <= frame_w {
-                    let r = (frame_w - x0) as usize;
-                    for i in 0..r {
-                        above[1 + i] = frame[ar + i];
-                    }
-                    for i in r..2 * bs {
-                        above[1 + i] = above[r];
-                    }
-                }
-                above[0] = if left_avail { frame[ar - 1] } else { def_left };
-            } else if bs == 4 && right_avail && left_avail {
-                for i in 0..2 * bs {
-                    above[1 + i] = frame[ar + i];
-                }
-                above[0] = frame[ar - 1];
-            } else {
-                for i in 0..bs {
-                    above[1 + i] = frame[ar + i];
-                }
-                if bs == 4 && right_avail {
-                    for i in bs..2 * bs {
-                        above[1 + i] = frame[ar + i];
-                    }
-                } else {
-                    for i in bs..2 * bs {
-                        above[1 + i] = above[bs];
-                    }
-                }
-                above[0] = if left_avail { frame[ar - 1] } else { def_left };
-            }
-        } else {
-            above[1..1 + 2 * bs].fill(def_above);
-            above[0] = def_above;
+            above[..1 + want].fill(def_above);
         }
     }
 }
@@ -503,6 +419,93 @@ pub fn build_intra_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::predict_ref as reference;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    /// Every mode, size, availability and bit depth against the per-sample
+    /// transcription.
+    #[test]
+    fn predict_matches_reference() {
+        let mut rng = Rng(0x1357_9bdf_2468_ace1);
+        for it in 0..40_000 {
+            let mode = (it % 10) as u8;
+            let bs = [4, 8, 16, 32][it / 10 % 4];
+            let max = [255, 1023, 4095][it / 40 % 3];
+            let mut px = |n: usize| -> Vec<u16> {
+                let flat = rng.next(4) == 0;
+                (0..n)
+                    .map(|_| match flat {
+                        true => [0, max][rng.next(2)] as u16,
+                        false => rng.next(max + 1) as u16,
+                    })
+                    .collect()
+            };
+            let (above, left) = (px(65), px(32));
+            let (up, lf) = (it / 120 % 2 == 0, it / 240 % 2 == 0);
+            let stride = bs + it % 3;
+            let mut got = vec![7u16; stride * bs];
+            let mut want = got.clone();
+            let max = max as i32;
+            predict(&mut got, stride, mode, bs, &above, &left, lf, up, max);
+            reference::predict(&mut want, stride, mode, bs, &above, &left, lf, up, max);
+            assert_eq!(got, want, "mode {mode} bs {bs} up {up} left {lf}");
+        }
+    }
+
+    /// The edges, over blocks inside, across and past the frame border.
+    #[test]
+    fn edges_match_reference() {
+        let mut rng = Rng(0xfeed_5eed_0bad_cafe);
+        let (stride, rows) = (160, 128);
+        let frame: Vec<u16> = (0..stride * rows).map(|_| rng.next(256) as u16).collect();
+        for it in 0..200_000 {
+            let mode = (it % 10) as u8;
+            let bs = [4, 8, 16, 32][it / 10 % 4];
+            let (x0, y0) = (4 + 4 * rng.next(22), 4 + 4 * rng.next(22));
+            let (fw, fh) = (40 + rng.next(56) as i32, 40 + rng.next(56) as i32);
+            let (up, lf, right) = (rng.next(4) > 0, rng.next(4) > 0, rng.next(2) > 0);
+            let (to_right, to_bottom) = (rng.next(3) as i32 - 1, rng.next(3) as i32 - 1);
+            let run = |f: fn(
+                u8,
+                usize,
+                bool,
+                bool,
+                bool,
+                &[u16],
+                usize,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                &mut [u16],
+                &mut [u16],
+                i32,
+            )| {
+                let (mut above, mut left) = ([0u16; 65], [0u16; 32]);
+                f(
+                    mode, bs, up, lf, right, &frame, stride, fw, fh, x0 as i32, y0 as i32,
+                    to_right, to_bottom, &mut above, &mut left, 255,
+                );
+                (above, left)
+            };
+            assert_eq!(
+                run(build_intra_edges),
+                run(reference::build_intra_edges),
+                "mode {mode} bs {bs} at {x0},{y0} in {fw}x{fh} up {up} left {lf} right {right}"
+            );
+        }
+    }
 
     // above-left = 100; above row (incl. above-right) = 110..180; left = 90,80,70,60.
     fn edges() -> (Vec<u16>, Vec<u16>) {
