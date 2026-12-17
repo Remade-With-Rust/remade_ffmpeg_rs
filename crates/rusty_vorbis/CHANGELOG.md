@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.2...rusty_vorbis-v0.5.0) - 2026-12-17
+
+### Added
+
+- **A target bitrate.** With `VorbisEncoderConfig::bitrate_bps`, or `set_bitrate_bps`, the
+  encoder finds the quality that gives that average. Audio comes within 1.5% where the scale
+  reaches that far.
+
+### Changed
+
+- `VorbisEncoderConfig::bitrate_bps` is an `Option<u32>`, and `set_bitrate_bps` takes a `u32`. They
+  were only a hint before, and did nothing.
+
+Output at a set quality is the same as before.
+
 ## [0.4.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.1...rusty_vorbis-v0.4.2) - 2026-12-17
 
 ### Performance

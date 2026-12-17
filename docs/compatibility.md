@@ -138,7 +138,7 @@ stage as `-r`).
 
 Editing options with engine support: `-ss` / `-t` / `-to` (frame-accurate on
 transcode, keyframe-cut on `-c copy`, sample-accurate for audio), `-r`, `-s`,
-`-ar`, `-ac` (mono↔stereo), `-frames:v`, `-metadata` (Matroska `Title`).
+`-ar`, `-ac` (mono↔stereo), `-frames:v`, `-metadata` and `-map_metadata -1` (tags of Matroska, MP4, Ogg Vorbis and Opus; FLAC tags are read).
 
 ## Streaming I/O
 

@@ -6,7 +6,7 @@
 bitrate at its `-q 3`, and files in Ogg, MKV and WebM decode to exactly the samples that went in,
 in our decoder and in FFmpeg. Phase 2 is done, in 0.4.0: for libvorbis's score at `-q 3` we need
 0.96× its bitrate at 48 kHz in mono and 1.07× in stereo, and 0.85–1.11× at 8 to 32 kHz. The tables
-below are as they stood before both.
+below are as they stood before both. Phase 3 is done too, in 0.5.0 and the family release after it.
 
 **Goal:** anyone can give our Vorbis encoder any ordinary audio and get a complete, correctly
 tagged file, within about 10% of libvorbis's bitrate at the same quality.
@@ -81,10 +81,10 @@ Dates are targets, one phase a week. Each phase is released on its own.
 |---|---|---|---|
 | 1. Complete files, and mono | 21 Dec | 0.3.0 | A1, B1, B2, B3 |
 | 2. Every sample rate | 28 Dec | 0.4.0 | B4, C1, C2, C3 |
-| 3. Settings people expect | 4 Jan | 0.4.x, CLI | A3, D1–D5 |
-| 4. Surround | 11 Jan | 0.5.0 | A2 |
-| 5. Hard content | 18 Jan | 0.6.0 | C4, C5, C6 |
-| 6. Long and live audio | 25 Jan | 0.7.0 | C7, C8, D6 |
+| 3. Settings people expect | 4 Jan | 0.5.0, CLI | A3, D1–D5 |
+| 4. Surround | 11 Jan | 0.6.0 | A2 |
+| 5. Hard content | 18 Jan | 0.7.0 | C4, C5, C6 |
+| 6. Long and live audio | 25 Jan | 0.8.0 | C7, C8, D6 |
 
 ### Phase 1: complete files, and mono (done)
 
@@ -123,7 +123,12 @@ resampled.
 PEAQ works at 48 kHz, so clips at low rates have to be resampled to score them. It was not made
 for phone speech; listen to those as well.
 
-### Phase 3: settings people expect
+### Phase 3: settings people expect (done)
+
+`-b:a` files come 1 to 5% over the target: the audio is within 1.5%, the rest is Ogg's framing.
+Two faults turned up on the way and are fixed: Vorbis copied into an Ogg file could not be read, and
+packets copied out of one had no times. Left over: Opus packets copied out of an Ogg file still have
+none, and tags are not written to FLAC, MP3 or WAV files.
 
 1. `-b:a`: aim for an average bitrate by searching for the `-q` that gives it. Until that works,
    print a warning instead of ignoring the option.
