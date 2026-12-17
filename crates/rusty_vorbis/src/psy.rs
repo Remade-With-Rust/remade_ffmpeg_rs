@@ -206,11 +206,23 @@ pub fn lambda_for_quality(q01: f32) -> f32 {
     0.15 * 2f32.powf((0.5 - q01) * 4.0)
 }
 
+/// How far over the floor both channels of a line can be and still be coded as one value: under the
+/// floor at the bottom of the spectrum, where the ear places sounds by their phase, up to three
+/// times it from 6 kHz on, and less of both at high quality.
+pub(crate) fn stereo_limit(hz: f32, quality: f32) -> f32 {
+    const LOW: (f32, f32) = (1000.0, 0.9);
+    const HIGH: (f32, f32) = (6000.0, 3.0);
+    let octaves = (hz.max(LOW.0) / LOW.0).log2() / (HIGH.0 / LOW.0).log2();
+    let limit = LOW.1 + (HIGH.1 - LOW.1) * octaves.min(1.0);
+    limit * (1.0 - 1.5 * (quality - 0.7)).max(0.0)
+}
+
 /// Point-stereo cutoff bin: above this frequency the coupling angle is collapsed to a point
 /// (mono). Collapsing *audible* high-frequency stereo is what actually saves bits (dropping
 /// already-masked content saves nothing), so it is a genuine quality/rate trade reserved for
 /// **low bitrate**: active only below q 0.5 with an aggressive ~6–9 kHz cutoff, and off (full
 /// stereo preserved) at normal/high quality. A no-op for correlated stereo (angle already ~0).
+#[deprecated(note = "the encoder merges the channels line by line, by level")]
 pub fn point_stereo_bin(quality: f32, m: usize, sample_rate: u32) -> usize {
     let t = tune();
     if quality >= t.ps_gate {

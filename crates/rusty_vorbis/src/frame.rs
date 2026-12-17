@@ -18,6 +18,9 @@ const LONG: usize = 2048;
 const HOP: usize = LONG / 2; // 1024 — one "long period" of PCM output
 const SHORT: usize = 256;
 
+/// Lines that share a limit for merging the channels.
+const STEREO_STEP: usize = 16;
+
 /// vorbis `ilog`.
 fn ilog(v: u32) -> u32 {
     32 - v.leading_zeros()
@@ -74,6 +77,21 @@ with_avx!(
 fn couple_body(m_row: &mut [f32], a_row: &mut [f32]) {
     for (m, a) in m_row.iter_mut().zip(a_row) {
         (*m, *a) = forward_couple(*m, *a);
+    }
+}
+
+with_avx!(
+    /// Give the lines of two channels that are both under `limit` one value in both: the mean of
+    /// their magnitudes, with the sign of their sum. Their angle is then zero, and free to code.
+    fn merge_faint = merge_faint_body(left: &mut [f32], right: &mut [f32], limit: f32)
+);
+
+#[inline(always)]
+fn merge_faint_body(left: &mut [f32], right: &mut [f32], limit: f32) {
+    for (l, r) in left.iter_mut().zip(right) {
+        let faint = l.abs().max(r.abs()) < limit;
+        let same = ((l.abs() + r.abs()) * 0.5).copysign(*l + *r);
+        (*l, *r) = if faint { (same, same) } else { (*l, *r) };
     }
 }
 
@@ -470,19 +488,14 @@ fn encode_block_from(
         } else {
             (&mut right[0], &mut left[angle])
         };
-        couple(m_row, a_row);
-    }
-
-    // Point stereo: collapse the coupling angle above the perceptual cutoff (high-frequency
-    // stereo is poorly localized). Saves bits on wide stereo at lower `-q`; a no-op for
-    // correlated stereo (the angle is already ~0) and for high `-q` (cutoff ≥ Nyquist).
-    let point_bin = psy::point_stereo_bin(quality, m, sample_rate);
-    if point_bin < m {
-        for &(_, angle) in &mapping.coupling {
-            for a in residue[angle as usize][point_bin..].iter_mut() {
-                *a = 0.0;
-            }
+        // Faint lines carry little of the stereo image, but their angles cost as much to code as
+        // the lines themselves.
+        let rows = m_row.chunks_mut(STEREO_STEP);
+        for (i, (l, r)) in rows.zip(a_row.chunks_mut(STEREO_STEP)).enumerate() {
+            let hz = (i * STEREO_STEP) as f32 * sample_rate as f32 / n as f32;
+            merge_faint(l, r, psy::stereo_limit(hz, quality));
         }
+        couple(m_row, a_row);
     }
 
     // Residue per submap (q4 has a single submap covering all channels).
@@ -837,7 +850,7 @@ mod tests {
     }
 
     /// Coupling must compress correlated stereo well below decorrelated stereo (the angle
-    /// channel vanishes for L=R); point stereo must be gated to low bitrate.
+    /// channel vanishes for L=R).
     #[test]
     fn coupling_compresses_correlated_stereo() {
         let setup = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
@@ -858,15 +871,22 @@ mod tests {
         };
         let l = broadband(1.3);
         let r = broadband(2.7);
-        let cor = avg_packet_bytes(&setup, &[l.clone(), l.clone()], 0.5);
-        let dec = avg_packet_bytes(&setup, &[l, r], 0.5);
+        // High quality: below it the channels of faint lines are merged, whatever they hold.
+        let cor = avg_packet_bytes(&setup, &[l.clone(), l.clone()], 0.8);
+        let dec = avg_packet_bytes(&setup, &[l, r], 0.8);
         assert!(
             dec as f32 > cor as f32 * 1.2,
             "coupling should compress correlated stereo: correlated={cor} decorrelated={dec}"
         );
-        // Point stereo is a low-bitrate lever: on below q0.55, off (full stereo) above.
-        assert!(psy::point_stereo_bin(0.5, 1024, 44_100) < 1024);
-        assert_eq!(psy::point_stereo_bin(0.7, 1024, 44_100), 1024);
+    }
+
+    #[test]
+    fn only_faint_lines_lose_their_angle() {
+        let mut left = [0.5, -0.5, 0.2, -2.5, 3.0, 0.0];
+        let mut right = [0.3, -0.1, -0.6, 2.0, 0.1, 0.0];
+        merge_faint(&mut left, &mut right, 2.6);
+        assert_eq!(left, [0.4, -0.3, -0.4, -2.25, 3.0, 0.0]);
+        assert_eq!(right, [0.4, -0.3, -0.4, -2.25, 0.1, 0.0]);
     }
 
     /// Minimal WAV reader (PCM s16) → (sample_rate, channels, interleaved f32).
