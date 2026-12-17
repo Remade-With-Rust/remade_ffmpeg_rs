@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vp9-v0.3.0...rusty_vp9-v0.4.0) - 2026-12-16
+
+### Fixed
+
+- The encoder's chroma reference drifted from what decoders show at widths of an odd number of 8-sample blocks (360, 1080, 1366), more with every frame. The bitstream changes at those widths only.
+- The encoder no longer panics on frames 33 to 40 rows tall with lookahead on.
+- `Vp9Decoder::next_frame` returned `Error::Again` after a hidden frame while more frames were queued, so a caller that stopped there fell behind and lost the last ones. `Again` now always means that more input is needed.
+
+### Changed
+
+- A frame whose reference has another bit depth or chroma subsampling is refused, as libvpx refuses it. Only damaged streams have one.
+
+### Performance
+
+Decoding takes 37–48% fewer instructions than 0.3 and encoding 21–30% fewer, with the same output (apart from the widths above). On the clock, decoding is 1.14–1.40× as fast and encoding 1.11–1.27×.
+
+- Decoder: coefficient tokens decode with the bool decoder in registers and one table load per coefficient; motion compensation filters 8-bit video in byte lanes; inverse transforms and deblocking run in 16-bit lanes; intra prediction writes whole rows; block setup happens once per block; 10- and 12-bit frames are handed out by row.
+- Encoder: coefficient costs, the quantizer, the 4x4, 16x16 and 32x32 forward transforms, the 4x4 motion search and the variance tree are vectorised or table-driven; tile threads share the source and reference planes.
+
 ## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vp9-v0.2.1...rusty_vp9-v0.3.0) - 2026-11-18
 
 ### Added
