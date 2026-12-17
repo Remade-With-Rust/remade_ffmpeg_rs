@@ -1369,7 +1369,7 @@ pub fn forward_transform_scratch(
 #[cfg(target_arch = "x86_64")]
 fn fdct_avx2_square(residual: &[i32], n: usize, out: &mut [i32], tmp: &mut [i64]) -> bool {
     let wanted = match n {
-        4 => cfg!(test), // wired up next
+        4 => true,
         16 => use_fdct16(),
         32 => use_fdct32(),
         _ => false,
