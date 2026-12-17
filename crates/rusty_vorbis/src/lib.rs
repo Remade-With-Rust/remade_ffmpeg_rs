@@ -187,14 +187,14 @@ pub struct EncodedPacket {
     pub duration: i64,
 }
 
-/// Encoder configuration. `Default` gives the ~q4-ish operating point.
+/// Encoder configuration. `Default` is `-q 3`, the default of `oggenc` and FFmpeg.
 #[derive(Debug, Clone, Copy)]
 pub struct VorbisEncoderConfig {
     /// Nominal-bitrate hint (bps). Informational for now — the identification
     /// header carries the embedded profile's nominal rate ([`BITRATE_NOMINAL`]).
     pub bitrate_bps: i32,
-    /// Normalized quality in [0, 1] driving the psy threshold + residue λ
-    /// (brick 5). Map a Vorbis-style `-q` with [`quality01_from_vorbis_q`].
+    /// How fine the coding noise is kept, on the encoder's own scale: 0.59 is `-q -1` and 1.36 is
+    /// `-q 10`. Take it from a Vorbis-style `-q` with [`quality01_from_vorbis_q`].
     pub quality: f32,
 }
 
@@ -202,22 +202,34 @@ impl Default for VorbisEncoderConfig {
     fn default() -> Self {
         VorbisEncoderConfig {
             bitrate_bps: BITRATE_NOMINAL,
-            quality: 0.6, // ~q4-ish default; override via `quality` / set_quality
+            quality: quality01_from_vorbis_q(3.0),
         }
     }
 }
 
-/// Map a Vorbis-style `-q` (−1..=10) to the internal normalized quality in [0.05, 0.98],
-/// staying clear of the total-masking extreme at q=0.
+/// A sample beyond this (120 dB over full scale), or not a number, is taken as silence.
+const LOUDEST: f32 = 1e6;
+
+/// Map a Vorbis-style `-q` (−1 to 10, fractions included) to [`VorbisEncoderConfig::quality`].
+///
+/// A value sounds about as good as the same one does with libvorbis, and takes about the same
+/// bitrate. Values outside the range count as its ends.
 pub fn quality01_from_vorbis_q(q: f64) -> f32 {
-    (((q + 1.0) / 11.0) as f32).clamp(0.05, 0.98)
+    let q = q.clamp(-1.0, 10.0);
+    // Set by PEAQ over 14 clips against libvorbis at `-q 0` to `-q 6`.
+    let step = if q <= 6.0 {
+        6.0 + q / 2.0
+    } else {
+        9.0 + (q - 6.0) * 1.25
+    };
+    ((step + 1.0) / 11.0) as f32
 }
 
 pub struct VorbisEncoder {
     sample_rate: u32,
     channels: usize,
     bitrate: i32,
-    /// Normalized quality in [0, 1] driving the psy threshold + residue λ (brick 5).
+    /// See [`VorbisEncoderConfig::quality`].
     quality: f32,
     chans: Vec<Vec<f32>>,
     setup: Option<SetupTables>,
@@ -243,7 +255,7 @@ impl VorbisEncoder {
         }
     }
 
-    /// Set the normalized quality in [0, 1] (takes effect for packets not yet
+    /// Set the [`VorbisEncoderConfig::quality`] (takes effect for packets not yet
     /// produced — production happens at [`VorbisEncoder::finish`]).
     pub fn set_quality(&mut self, quality: f32) {
         self.quality = quality;
@@ -274,6 +286,8 @@ impl VorbisEncoder {
     /// Feed interleaved `f32` PCM in [-1, 1]. The first push fixes the stream's
     /// channel count + sample rate and queues the three header packets — the
     /// first packets out of [`VorbisEncoder::next_packet`].
+    ///
+    /// A sample that is not finite is taken as silence.
     ///
     /// Input is buffered only; all blocks are encoded in parallel at
     /// [`VorbisEncoder::finish`] (each is an independent pure function of its
@@ -372,6 +386,11 @@ impl VorbisEncoder {
     /// flush. The granule / packet pts advances to the middle of each block: the sample of the
     /// input up to which the decoder can put it out.
     fn produce_all(&mut self) -> Result<()> {
+        for x in self.chans.iter_mut().flatten() {
+            // False for NaN too.
+            let sound = x.abs() <= LOUDEST;
+            *x = if sound { *x } else { 0.0 };
+        }
         let blocks = plan::plan(&self.chans);
         if blocks.is_empty() {
             return Ok(());
@@ -386,6 +405,7 @@ impl VorbisEncoder {
             };
             let chans = &self.chans;
             let (sr, q) = (self.sample_rate, self.quality);
+            let q = if q.is_nan() { 0.0 } else { q.clamp(0.0, 2.0) };
             let chunk = blocks.len().div_ceil(threads);
             std::thread::scope(|s| {
                 for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
@@ -500,6 +520,61 @@ mod tests {
         for (k, p) in packets[3..].iter().enumerate() {
             assert_eq!(p.pts, 1024 * (k as i64 + 1));
             assert_eq!(p.duration, 1024);
+        }
+    }
+
+    /// `-q` rises all the way, has its ends where they belong, and is 3 unless asked otherwise.
+    #[test]
+    fn q_scale() {
+        let scale: Vec<f32> = (-10..=100)
+            .map(|q| quality01_from_vorbis_q(f64::from(q) / 10.0))
+            .collect();
+        assert!(scale.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(quality01_from_vorbis_q(-9.0), scale[0]);
+        assert_eq!(quality01_from_vorbis_q(99.0), scale[110]);
+        let default = VorbisEncoderConfig::default().quality;
+        assert_eq!(default, quality01_from_vorbis_q(3.0));
+    }
+
+    /// More `-q` is more bits; samples that are no numbers, or far too loud, end in packets or in an
+    /// error, never in a panic.
+    #[test]
+    fn every_quality_and_any_sample() {
+        let encode = |pcm: &[f32], quality: f32| {
+            let mut enc = VorbisEncoder::new(VorbisEncoderConfig {
+                quality,
+                ..VorbisEncoderConfig::default()
+            });
+            enc.push_pcm_f32(pcm, 2, 44_100).unwrap();
+            enc.finish();
+            let mut bytes = 0;
+            loop {
+                match enc.next_packet() {
+                    Ok(p) => bytes += p.data.len(),
+                    Err(Error::Eof) => return Ok(bytes),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let mut seed = 5u32;
+        let noise: Vec<f32> = (0..24_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as i32 >> 8) as f32 / (1 << 25) as f32
+            })
+            .collect();
+        let sizes: Vec<usize> = (-1..=10)
+            .map(|q| encode(&noise, quality01_from_vorbis_q(f64::from(q))).unwrap())
+            .collect();
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
+        for odd in [f32::NAN, f32::INFINITY, f32::MAX, -1e20, 1e-40] {
+            let mut pcm = noise.clone();
+            pcm[9_000..9_100].fill(odd);
+            encode(&pcm, 0.8).unwrap();
+            encode(&vec![odd; 9_000], 0.8).unwrap();
+        }
+        for quality in [f32::NAN, f32::NEG_INFINITY, -5.0, 9.0, f32::INFINITY] {
+            encode(&noise[..9_000], quality).unwrap();
         }
     }
 

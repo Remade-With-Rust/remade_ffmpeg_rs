@@ -15,7 +15,7 @@ mod count;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use rusty_vorbis::{frame, quality01_from_vorbis_q, setup};
+use rusty_vorbis::{frame, setup};
 
 #[global_allocator]
 static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
@@ -168,7 +168,7 @@ fn main() {
                 .enumerate()
                 .for_each(|(i, x)| channels[i % 2].push(x));
             for q in qualities.split(',') {
-                let quality = quality01_from_vorbis_q(q.parse().unwrap());
+                let quality = (q.parse::<f32>().unwrap() + 1.0) / 11.0;
                 let packets = frame::encode_stream_bs(&tables, &channels, 44_100, quality).unwrap();
                 let bytes: usize = packets.iter().map(Vec::len).sum();
                 total += bytes;
