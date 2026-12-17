@@ -150,7 +150,32 @@ to hear, and a small change in score is a large one in bitrate.
 For the score libvorbis has, mono needs 0.93× its bitrate at `-q 2` (0.76–1.15 over the clips),
 0.95× at `-q 3` (0.78–1.07) and 0.96× at `-q 4` (0.76–1.04).
 
-Speed on one core with stereo, both at `-q 3`. libvorbis ran through FFmpeg, with FFmpeg's input and
+**Other sample rates**, version 0.4: bitrate for the score libvorbis has at its `-q 3`, as a
+multiple of its own. The music clips are the same ones, resampled. At 8 and 16 kHz there are
+eight speech clips more, of 16 speakers from LibriSpeech (CC BY 4.0). The figures in brackets
+are the clips on which our range of settings reaches the score; version 0.3 reached it on fewer.
+
+| Rate | Channels | Version 0.4 | Range over clips | Version 0.3 | `-q 3` ours, kbps / ODG | libvorbis |
+|---|---|---:|---:|---:|---:|---:|
+| 8 kHz | mono | **0.98×** (22/22) | 0.91–1.03 | 1.17× (17) | 22 / −1.84 | 22 / −2.01 |
+| 8 kHz | stereo | **0.97×** (22/22) | 0.81–1.20 | 0.99× (20) | 33 / −2.07 | 28 / −2.42 |
+| 16 kHz | mono | **1.03×** (22/22) | 0.86–1.16 | 1.31× (18) | 36 / −1.10 | 34 / −1.27 |
+| 16 kHz | stereo | **1.05×** (22/22) | 0.80–1.46 | 1.48× (19) | 49 / −1.35 | 47 / −1.53 |
+| 24 kHz | mono | **0.85×** (13/14) | 0.57–1.10 | 0.85× (11) | 50 / −1.73 | 44 / −2.52 |
+| 24 kHz | stereo | **1.03×** (13/14) | 0.61–1.27 | 0.91× (8) | 73 / −2.51 | 63 / −2.84 |
+| 32 kHz | mono | **1.00×** (14/14) | 0.82–1.23 | 1.13× (14) | 63 / −0.61 | 62 / −0.62 |
+| 32 kHz | stereo | **1.11×** (14/14) | 0.91–1.34 | 1.27× (14) | 92 / −1.06 | 96 / −0.79 |
+| 48 kHz | mono | **0.96×** (14/14) | 0.86–1.18 | 0.97× (14) | 78 / −0.26 | 66 / −0.64 |
+| 48 kHz | stereo | **1.07×** (14/14) | 0.82–1.54 | 1.08× (14) | 116 / −0.55 | 101 / −0.83 |
+| 96 kHz | mono | **0.98×** (6/6) | 0.94–1.07 | 1.29× (6) | 93 / −0.22 | 80 / −0.46 |
+| 96 kHz | stereo | **1.17×** (6/6) | 0.95–1.77 | 1.71× (6) | 135 / −0.64 | 129 / −0.60 |
+
+To score low rates, both signals are brought to 48 kHz, so these ODGs do not compare with
+those at 44.1 kHz. PEAQ was not made for phone speech: take 8 kHz as a guide. At 24 kHz and low
+quality, version 0.3 did better on stereo music because it cut everything over 10.3 kHz; from
+about `-q 4` up that costs more than it saves.
+
+Speed on one core with stereo, both at `-q 3` and 44.1 kHz. libvorbis ran through FFmpeg, with FFmpeg's input and
 output subtracted; the fastest of 15 interleaved rounds each. Ours was faster in
 all 15 on every clip.
 

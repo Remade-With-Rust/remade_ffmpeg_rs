@@ -34,8 +34,8 @@ One core, on four 60-second stereo files made by libvorbis:
 
 ### Encode
 
-Mono and stereo, at any sample rate. `-q` means about what it does in libvorbis. Averages
-over 14 clips of music, speech and applause, ours / libvorbis:
+Mono and stereo, from phone speech at 8 kHz to 192 kHz. `-q` means about what it does in libvorbis. Averages
+over 14 clips of music, speech and applause at 44.1 kHz, ours / libvorbis:
 
 | `-q` | Stereo, kbps | Stereo, PEAQ score | Mono, kbps | Mono, PEAQ score |
 |---:|---:|---:|---:|---:|
@@ -49,9 +49,16 @@ On one core at `-q 3`, stereo encoding is **1.9–3.5× as fast as libvorbis**, 
 With more cores the encoder works on many blocks at once; libvorbis uses one core per
 stream.
 
+Bitrate for the score libvorbis has at `-q 3`, as a multiple of its own:
+
+| | 8 kHz | 16 kHz | 32 kHz | 44.1 kHz | 48 kHz | 96 kHz |
+|---|---:|---:|---:|---:|---:|---:|
+| Mono | 0.98× | 1.03× | 1.00× | 0.95× | 0.96× | 0.98× |
+| Stereo | 0.97× | 1.05× | 1.11× | 1.08× | 1.07× | 1.17× |
+
 **When to choose libvorbis instead:** for surround, which we do not encode yet, and for stereo
-when every bit counts. For the same stereo score we need about 4% more than libvorbis at
-`-q 2`, 8% more at `-q 3` and 22% more at `-q 4`, where both are close to transparent. In
+when every bit counts. At 44.1 kHz we need about 4% more than libvorbis for its stereo score
+at `-q 2`, 8% more at `-q 3` and 22% more at `-q 4`, where both are close to transparent. In
 mono we need 4–7% less. At `-q 3`, speech and singing take fewer bits than
 libvorbis, applause and solo piano more.
 
@@ -106,7 +113,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-The encoder takes mono and stereo at any sample rate; it is tuned at 44.1 kHz. Feed samples with
+The encoder takes mono and stereo, with tables and block sizes to suit the sample rate. Feed samples with
 `push_pcm_f32` or `push_pcm_s16`, then pull packets.
 `Err(Error::Again)` asks for more input, and `Err(Error::Eof)` means everything has
 been delivered. A file decodes to exactly the samples that went in: the last packet's `pts` is
