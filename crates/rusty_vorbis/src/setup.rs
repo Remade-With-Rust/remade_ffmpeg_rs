@@ -1,6 +1,7 @@
 //! Vorbis setup-header parsing → **encode-side** codebook tables.
 //!
-//! We embed a libvorbis setup verbatim (emitted as our setup header) and parse it
+//! We embed a libvorbis setup (emitted as our setup header), its codeword lengths refitted to what
+//! this encoder uses the books for (`examples/fit_setup.rs`), and parse it
 //! here into the structures the encoder needs: Huffman codeword tables (entry →
 //! codeword bits) and VQ dictionaries (vector → nearest entry). The parse mirrors
 //! lewton's decoder field-for-field; the **whole-setup parse landing exactly on the
@@ -12,7 +13,8 @@ use std::sync::OnceLock;
 
 use crate::{Error, Result};
 
-/// The embedded q4 / stereo / 44.1 kHz setup (packet 3), emitted verbatim + parsed.
+/// The embedded stereo / 44.1 kHz setup (packet 3), emitted verbatim + parsed: libvorbis's for q4,
+/// with codeword lengths of our own. (It kept its name when those changed, in 0.2.0.)
 pub const SETUP_Q4_STEREO: &[u8] = include_bytes!("setup_q4_stereo.bin");
 
 // ---------------------------------------------------------------------------
