@@ -220,6 +220,15 @@ fn misheard(heard: &[f32], seg: &[f32], left: &[f32]) -> f32 {
     0.5 * errors.sum::<f32>()
 }
 
+/// The least distortion a cascade that reaches up to `reach` leaves in a partition with a line of
+/// magnitude `peak`. Over a magnitude line the error goes whole into one of the channels, or at
+/// least that of the two that was as loud; over an angle line it is shared by the two at best, and
+/// half the square of each makes a quarter. The last percent is for rounding.
+fn unreached(peak: f32, reach: f32) -> f32 {
+    let over = (peak - reach).max(0.0);
+    0.25 * 0.99 * over * over
+}
+
 /// Encode a residue-2 submap, `v` being the channels' lines interleaved: partition, classify each
 /// partition by rate-distortion, then emit classifications + cascade VQ in lewton's exact order.
 /// `heard` holds the lines of the two channels before they were coupled, as pairs (nothing if they
@@ -256,29 +265,31 @@ fn encode_residue2(
     let mut chosen: Vec<u32> = Vec::with_capacity(v.len());
     let mut next = vec![0u32; partitions];
     let (mut trial, mut winner) = (Vec::with_capacity(3 * psize), Vec::with_capacity(3 * psize));
-    // Per class, two bounds that rule a trial out before it is run.
+    // Per class, three bounds that rule a trial out before it is run.
     // - The peak below which every book of its cascade returns the all-zero vector: the class then
     //   leaves the partition as it is and pays bits for it, so class 0 cannot lose.
     // - The least rate its cascade can cost, with every codeword the shortest of its book. The cost
     //   of a trial is that rate or more plus a distortion that is never negative, and rounding
     //   keeps the order of both, so it cannot come out below.
-    let bounds: Vec<(f32, u32)> = resid
+    // - How far its books reach together. No line it codes is larger than that, and neither is either
+    //   channel of a pair it codes, so a peak beyond it leaves an error: see `unreached`.
+    let bounds: Vec<(f32, u32, f32)> = resid
         .books
         .iter()
         .map(|books| {
-            let (mut radius, mut bits) = (f32::INFINITY, 0u32);
+            let (mut radius, mut bits, mut reach) = (f32::INFINITY, 0u32, 0.0);
             for &b in books.iter().filter(|&&b| b >= 0) {
                 let book = &codebooks[b as usize];
                 radius = radius.min(book.zero_radius);
+                reach += book.reach;
                 let vectors = psize / usize::from(book.dimensions).max(1);
                 bits += vectors as u32 * u32::from(book.min_len);
             }
-            (radius, bits)
+            (radius, bits, reach)
         })
         .collect();
-    // Above this energy some line is outside every radius, so the peak need not be looked for.
-    let widest = bounds.iter().skip(1).fold(0.0f32, |a, b| a.max(b.0));
-    let peak_matters = psize as f32 * widest * widest * 1.01;
+    let mut peaks = vec![0.0; partitions];
+    kernels::peaks_of(&v[begin..], psize, &mut peaks);
     let digit_bits = classbook.digit_bits(nclasses_us);
     for p in 0..partitions {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
@@ -289,13 +300,7 @@ fn encode_residue2(
             Some(heard) => 0.5 * heard.iter().map(|x| x * x).sum::<f32>(),
             None => energy,
         };
-        // Magnitudes order as their bit patterns do, and an integer maximum vectorizes.
-        let peak = if energy < peak_matters {
-            let bits = seg.iter().map(|x| x.abs().to_bits() as i32).max();
-            f32::from_bits(bits.unwrap_or(0) as u32)
-        } else {
-            f32::INFINITY
-        };
+        let peak = peaks[p];
         // What the class itself costs: for the last partition of a classword that of the word, for
         // the ones before it that of their digit.
         let place = p % cpw;
@@ -321,10 +326,12 @@ fn encode_residue2(
             _ => center.checked_sub(i / 2 + 1),
         });
         for c in nearest.filter(|c| (1..nclasses_us).contains(c)) {
-            let (radius, least_bits) = bounds[c];
+            let (radius, least_bits, reach) = bounds[c];
             let class_cost = lambda * class_bits(c);
             let best = best_cost - class_cost;
-            if peak < radius || best <= lambda * least_bits as f32 {
+            let least = lambda * least_bits as f32;
+            let hopeless = peak > reach && best <= unreached(peak, reach) + least;
+            if peak < radius || best <= least || hopeless {
                 continue;
             }
             let limits = (least_bits, best);
@@ -892,6 +899,40 @@ mod tests {
                 assert_eq!((heard[2 * i], heard[2 * i + 1]), want);
                 let (m, a) = forward_couple(want.0, want.1);
                 assert_eq!((coded[2 * i], coded[2 * i + 1]), (m, a));
+            }
+        }
+    }
+
+    /// No trial of a class costs less than the bound that rules it out, whatever the partition.
+    #[test]
+    fn cascades_cannot_beat_their_bound() {
+        let setup = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let resid = &setup.residues[1];
+        let mut seed = 11u32;
+        let mut noise = |size: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as i32 >> 8) as f32 / (1 << 23) as f32 * size
+        };
+        let (mut work, mut entries) = (Vec::new(), Vec::new());
+        for round in 0..300 {
+            let mut heard = [0.0; 32];
+            heard.fill_with(|| noise([0.7, 1.5, 4.0, 12.0, 40.0][round % 5]));
+            heard[round % 32] *= 3.0;
+            let mut seg = heard;
+            for pair in seg.chunks_exact_mut(2) {
+                (pair[0], pair[1]) = forward_couple(pair[0], pair[1]);
+            }
+            let peak = seg.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            for books in &resid.books[1..] {
+                let used = books.iter().filter(|&&b| b >= 0);
+                let reach = used.map(|&b| setup.codebooks[b as usize].reach).sum();
+                for heard in [Some(&heard[..]), None] {
+                    let buffers = (&mut work, &mut entries);
+                    let limits = (0, f32::INFINITY);
+                    let cost =
+                        cascade_cost(&seg, heard, books, &setup.codebooks, 0.0, limits, buffers);
+                    assert!(cost.unwrap() >= unreached(peak, reach));
+                }
             }
         }
     }

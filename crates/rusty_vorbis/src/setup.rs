@@ -202,6 +202,8 @@ pub struct Codebook {
     /// Every vector whose components are all smaller than this in magnitude quantizes to the
     /// all-zero entry, at any λ >= 0 (0 if the book gives no such guarantee). See [`zero_radius`].
     pub(crate) zero_radius: f32,
+    /// The largest magnitude of any component the book has in use (0 without a dictionary).
+    pub(crate) reach: f32,
     /// Length of the shortest codeword in use.
     pub(crate) min_len: u8,
     /// The windowed search for a sparse two-dimensional book.
@@ -767,6 +769,11 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         .map_or(0.0, |v| zero_radius(v, &lengths, usize::from(dimensions)));
 
     let min_len = lengths.iter().copied().filter(|&l| l > 0).min();
+    // The entries in use are either packed, or all there are and made of the levels.
+    let reach = lattice.iter().fold(
+        crate::kernels::peak(&used_vq),
+        |reach, (levels, _): &(Vec<f32>, u32)| reach.max(crate::kernels::peak(levels)),
+    );
 
     Ok(Codebook {
         levels: lattice
@@ -783,6 +790,7 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         lattice,
         used_vq,
         used_entry,
+        reach,
         used_len,
         digit_bits: OnceLock::new(),
     })

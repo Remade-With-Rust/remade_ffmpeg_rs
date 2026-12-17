@@ -166,6 +166,20 @@ fn power_sums(x: &[f32]) -> (f32, f32) {
     (power, log as f32)
 }
 
+with_avx!(
+    /// The largest magnitude of every `size` (a multiple of 8) values of `x`.
+    pub(crate) fn peaks_of = peaks_of_body(x: &[f32], size: usize, out: &mut [f32])
+);
+
+#[inline(always)]
+fn peaks_of_body(x: &[f32], size: usize, out: &mut [f32]) {
+    for (x, out) in x.chunks_exact(size).zip(out) {
+        let mut lanes = [0.0; 8];
+        peaks_body(x, &mut lanes);
+        *out = lanes.iter().fold(0.0, |a, &b| a.max(b));
+    }
+}
+
 /// The largest magnitude in `x`, 0 when there is none; NaNs are passed over.
 pub(crate) fn peak(x: &[f32]) -> f32 {
     let mut lanes = [0.0; 8];
@@ -232,6 +246,17 @@ mod tests {
             let (want, want_log) = p.fold((0.0, 0.0), |(s, l), p| (s + p, l + p.ln()));
             assert!((f64::from(power) - want).abs() <= want * 1e-6);
             assert!((f64::from(log) - want_log).abs() <= want_log.abs() * 1e-6 + 1e-5);
+        }
+    }
+
+    #[test]
+    fn peaks_of_matches_peak() {
+        let x: Vec<f32> = (0..96).map(|i| (i * 37 % 101) as f32 - 50.0).collect();
+        for size in [8, 16, 32] {
+            let mut out = vec![0.0; 96 / size];
+            peaks_of(&x, size, &mut out);
+            let want: Vec<f32> = x.chunks(size).map(peak).collect();
+            assert_eq!(out, want);
         }
     }
 
