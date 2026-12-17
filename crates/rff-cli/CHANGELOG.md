@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.41](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.40...rff-cli-v0.4.41) - 2026-12-17
+
+### Changed
+
+- **Vorbis `-q:a` now means about what it does in libvorbis, and 3 is the default.** Files
+  from the same setting are larger and sound much better: `-q:a 3` gives about 110 kbps
+  where it gave about 30. `-q:a -1` is the smallest.
+
+### Improved
+
+- Ogg files are smaller, 12% for Vorbis at `-q:a 3` and 14% for Opus on the clip tested,
+  with the same decoded samples.
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.4.40](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.39...rff-cli-v0.4.40) - 2026-12-17
 
 ### Other

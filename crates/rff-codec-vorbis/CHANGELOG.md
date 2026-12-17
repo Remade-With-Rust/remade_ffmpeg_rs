@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-vorbis-v0.9.10...rff-codec-vorbis-v0.9.11) - 2026-12-17
+
+### Changed
+
+- **Vorbis `-q:a` now means about what it does in libvorbis, and 3 is the default.** Files
+  from the same setting are larger and sound much better: `-q:a 3` gives about 110 kbps
+  where it gave about 30. `-q:a -1` is the smallest.
+
+### Other
+
+- *(rusty_vorbis)* 0.2.0, with the new results against libvorbis
+
 ## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-vorbis-v0.9.9...rff-codec-vorbis-v0.9.10) - 2026-12-17
 
 ### Other
