@@ -226,7 +226,7 @@ fn post_classes(fl: &Floor1) -> Vec<usize> {
 
 /// What follows from a floor's configuration and its books.
 struct Layout {
-    key: (Vec<u32>, Vec<u8>, Vec<u8>, Vec<u8>),
+    key: (Vec<u32>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>),
     /// [`post_classes`].
     classes: Vec<usize>,
     /// Each post's [`low_neighbor`] and [`high_neighbor`].
@@ -237,11 +237,14 @@ struct Layout {
     codes: Vec<Vec<(f32, u8)>>,
 }
 
-/// The codeword lengths of the books that code the values of a floor's posts.
-fn value_lengths<'a>(fl: &'a Floor1, codebooks: &'a [Codebook]) -> impl Iterator<Item = u8> + 'a {
+/// The codeword lengths of the books that code the values of a floor's posts, book by book.
+fn value_lengths<'a>(
+    fl: &'a Floor1,
+    codebooks: &'a [Codebook],
+) -> impl Iterator<Item = &'a [u8]> + 'a {
     let books = fl.subclass_books.iter().flatten();
     let books = books.filter_map(|&b| usize::try_from(b).ok());
-    books.flat_map(|b| codebooks[b].lengths.iter().copied())
+    books.map(|b| &codebooks[b].lengths[..])
 }
 
 impl Layout {
@@ -254,7 +257,7 @@ impl Layout {
                 x.to_vec(),
                 fl.partition_class.clone(),
                 fl.class_dimensions.clone(),
-                value_lengths(fl, codebooks).collect(),
+                value_lengths(fl, codebooks).map(<[u8]>::to_vec).collect(),
             ),
             classes: post_classes(fl),
             neighbors: (0..x.len())
@@ -278,7 +281,7 @@ impl Layout {
             *x == fl.x_list
                 && *partitions == fl.partition_class
                 && *dims == fl.class_dimensions
-                && value_lengths(fl, codebooks).eq(lengths.iter().copied())
+                && value_lengths(fl, codebooks).eq(lengths.iter().map(Vec::as_slice))
         };
         if let Some(layout) = recent.iter().find(same) {
             return Arc::clone(layout);
