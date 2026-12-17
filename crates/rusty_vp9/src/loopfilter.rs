@@ -383,6 +383,7 @@ fn no_mask_share() -> bool {
 /// reused across planes that share a subsampling — for 4:2:0/4:2:2/4:4:4 the U
 /// and V planes always do, so this removes one of the three walks over the
 /// `ModeInfo` grid that the loop filter used to make per superblock.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct SbMasks {
     pub(crate) v16: [u32; MI_BLOCK_SIZE],
     pub(crate) v8: [u32; MI_BLOCK_SIZE],
@@ -394,6 +395,12 @@ pub(crate) struct SbMasks {
     pub(crate) lfl: [u8; MI_BLOCK_SIZE * MI_BLOCK_SIZE],
 }
 
+/// Build a superblock's masks block by block.
+///
+/// Blocks are aligned to their own size, so the first cell of the grid that
+/// belongs to one is its corner: its bits are worked out there for all of its
+/// rows, and later cells of it are stepped over.
+#[allow(clippy::too_many_arguments)]
 fn build_sb_masks(
     ss_x: usize,
     ss_y: usize,
@@ -404,120 +411,96 @@ fn build_sb_masks(
     mi_row: usize,
     mi_col: usize,
 ) -> SbMasks {
-    let row_step = 1 << ss_y;
-    let col_step = 1 << ss_x;
-    // Masks per mi-row (within the SB), indexed [r].
-    let mut m16x16 = [0u32; MI_BLOCK_SIZE];
-    let mut m8x8 = [0u32; MI_BLOCK_SIZE];
-    let mut m4x4 = [0u32; MI_BLOCK_SIZE];
-    let mut m4x4_int = [0u32; MI_BLOCK_SIZE];
-    let mut lfl = [0u8; MI_BLOCK_SIZE * MI_BLOCK_SIZE];
-    // Vertical-edge column masks, kept per mi-row so the whole mask build can
-    // complete before any filtering starts — which is what lets the result be
-    // shared between the U and V planes.
-    let mut v16 = [0u32; MI_BLOCK_SIZE];
-    let mut v8 = [0u32; MI_BLOCK_SIZE];
-    let mut v4 = [0u32; MI_BLOCK_SIZE];
-
-    // The cells of this superblock row that lie inside the frame.
+    let mut m = SbMasks {
+        v16: [0; MI_BLOCK_SIZE],
+        v8: [0; MI_BLOCK_SIZE],
+        v4: [0; MI_BLOCK_SIZE],
+        m16x16: [0; MI_BLOCK_SIZE],
+        m8x8: [0; MI_BLOCK_SIZE],
+        m4x4: [0; MI_BLOCK_SIZE],
+        m4x4_int: [0; MI_BLOCK_SIZE],
+        lfl: [0; MI_BLOCK_SIZE * MI_BLOCK_SIZE],
+    };
+    let (row_step, col_step) = (1 << ss_y, 1 << ss_x);
+    // The cells of this superblock that lie inside the frame.
+    let n_rows = MI_BLOCK_SIZE.min(mi_rows - mi_row);
     let n_cols = MI_BLOCK_SIZE.min(mi_cols - mi_col);
+    // In a subsampled plane the frame's last mode-info column, when it is the
+    // left half of a sample column, has no 16-wide filter and no inner edge.
+    let border = if ss_x == 1 && mi_col + n_cols == mi_cols && n_cols % 2 == 1 {
+        1u32 << (n_cols >> 1)
+    } else {
+        0
+    };
+
     let mut r = 0;
-    while r < MI_BLOCK_SIZE && mi_row + r < mi_rows {
-        // One slice (one bounds proof) per superblock row; the per-cell form
-        // recomputed the 2-D index and re-checked it for every cell.
-        let mi_row_cells = &mi_grid[(mi_row + r) * mi_cols + mi_col..][..n_cols];
+    while r < n_rows {
+        let cells = &mi_grid[(mi_row + r) * mi_cols + mi_col..][..n_cols];
         let mut c = 0;
         while c < n_cols {
-            let mi = &mi_row_cells[c];
+            let mi = &cells[c];
             let sb_type = mi.sb_type as usize;
-            let skip_this = mi.skip && mi.is_inter;
-            let block_edge_left = if NUM_4X4_W[sb_type] > 1 {
-                (c & (NUM_8X8_W[sb_type] - 1)) == 0
-            } else {
-                true
-            };
-            let skip_this_c = skip_this && !block_edge_left;
-            let block_edge_above = if NUM_4X4_H[sb_type] > 1 {
-                (r & (NUM_8X8_H[sb_type] - 1)) == 0
-            } else {
-                true
-            };
-            let skip_this_r = skip_this && !block_edge_above;
-            let tx_size = plane_tx_size(mi, ss_x, ss_y);
-            let skip_border_4x4_c = ss_x == 1 && mi_col + c == mi_cols - 1;
-            let skip_border_4x4_r = ss_y == 1 && mi_row + r == mi_rows - 1;
-            let cc = c >> ss_x;
-
+            let (w8, h8) = (NUM_8X8_W[sb_type], NUM_8X8_H[sb_type]);
+            let at = c;
+            c += w8.max(col_step);
+            if r & (h8 - 1) != 0 {
+                continue; // done from the block's first row
+            }
+            // The block's cells in this plane, and the rows they span.
+            let cc = at >> ss_x;
+            let end = (c.min(n_cols) - 1) >> ss_x;
+            let cols = (2u32 << end) - (1 << cc);
+            let r_end = (r + h8).min(n_rows);
             let level = get_filter_level(lf, mi);
-            lfl[(r << 3) + cc] = level;
-            if level == 0 {
-                c += col_step;
-                continue;
-            }
-
-            if tx_size == 3 {
-                if !skip_this_c && (cc & 3) == 0 {
-                    if !skip_border_4x4_c {
-                        v16[r] |= 1 << cc
-                    } else {
-                        v8[r] |= 1 << cc
+            // Without a residual only the block's own edges are filtered.
+            let bare = mi.skip && mi.is_inter;
+            let tx_size = plane_tx_size(mi, ss_x, ss_y);
+            let v = if bare { 1 << cc } else { cols };
+            // Vertical edges by class; and which sample rows of 8 start a
+            // transform row, with the class of the horizontal edge there.
+            let (v16, v8, v4, int, tx_rows) = match tx_size {
+                3 => (v & 0x11 & !border, v & 0x11 & border, 0, 0, 3),
+                2 => (v & 0x55 & !border, v & 0x55 & border, 0, 0, 1),
+                1 => (0, v, 0, 0, 0),
+                _ => {
+                    let int = if bare { 0 } else { cols & !border };
+                    (0, v & 0x11, v & !0x11, int, 0)
+                }
+            };
+            let mut rr = r & 7;
+            loop {
+                let row = &mut m.lfl[rr << 3..][..8];
+                if cc == end {
+                    row[cc] = level;
+                } else {
+                    row[cc..=end].fill(level);
+                }
+                if level != 0 {
+                    m.v16[rr] |= v16;
+                    m.v8[rr] |= v8;
+                    m.v4[rr] |= v4;
+                    m.m4x4_int[rr] |= int;
+                    let line = rr >> ss_y;
+                    if (!bare || rr == r) && line & tx_rows == 0 {
+                        let last = ss_y == 1 && mi_row + rr == mi_rows - 1;
+                        if tx_size >= 2 && !last {
+                            m.m16x16[rr] |= cols;
+                        } else if tx_size == 0 && line & 3 != 0 {
+                            m.m4x4[rr] |= cols;
+                        } else {
+                            m.m8x8[rr] |= cols;
+                        }
                     }
                 }
-                if !skip_this_r && ((r >> ss_y) & 3) == 0 {
-                    if !skip_border_4x4_r {
-                        m16x16[r] |= 1 << cc
-                    } else {
-                        m8x8[r] |= 1 << cc
-                    }
-                }
-            } else if tx_size == 2 {
-                if !skip_this_c && (cc & 1) == 0 {
-                    if !skip_border_4x4_c {
-                        v16[r] |= 1 << cc
-                    } else {
-                        v8[r] |= 1 << cc
-                    }
-                }
-                if !skip_this_r && ((r >> ss_y) & 1) == 0 {
-                    if !skip_border_4x4_r {
-                        m16x16[r] |= 1 << cc
-                    } else {
-                        m8x8[r] |= 1 << cc
-                    }
-                }
-            } else {
-                if !skip_this_c {
-                    if tx_size == 1 || (cc & 3) == 0 {
-                        v8[r] |= 1 << cc
-                    } else {
-                        v4[r] |= 1 << cc
-                    }
-                }
-                if !skip_this_r {
-                    if tx_size == 1 || ((r >> ss_y) & 3) == 0 {
-                        m8x8[r] |= 1 << cc
-                    } else {
-                        m4x4[r] |= 1 << cc
-                    }
-                }
-                if !skip_this && tx_size == 0 && !skip_border_4x4_c {
-                    m4x4_int[r] |= 1 << cc;
+                rr += row_step;
+                if rr >= r_end {
+                    break;
                 }
             }
-            c += col_step;
         }
         r += row_step;
     }
-    SbMasks {
-        v16,
-        v8,
-        v4,
-        m16x16,
-        m8x8,
-        m4x4,
-        m4x4_int,
-        lfl,
-    }
+    m
 }
 
 /// Apply already-built masks to one plane.
@@ -1115,6 +1098,225 @@ fn simd_levels(lf: &LfInfo) -> Option<Simd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cell-by-cell mask build (libvpx `vp9_filter_block_plane_non420`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_sb_masks_by_cell(
+        ss_x: usize,
+        ss_y: usize,
+        lf: &LfInfo,
+        mi_grid: &[ModeInfo],
+        mi_rows: usize,
+        mi_cols: usize,
+        mi_row: usize,
+        mi_col: usize,
+    ) -> SbMasks {
+        let row_step = 1 << ss_y;
+        let col_step = 1 << ss_x;
+        // Masks per mi-row (within the SB), indexed [r].
+        let mut m16x16 = [0u32; MI_BLOCK_SIZE];
+        let mut m8x8 = [0u32; MI_BLOCK_SIZE];
+        let mut m4x4 = [0u32; MI_BLOCK_SIZE];
+        let mut m4x4_int = [0u32; MI_BLOCK_SIZE];
+        let mut lfl = [0u8; MI_BLOCK_SIZE * MI_BLOCK_SIZE];
+        // Vertical-edge column masks, kept per mi-row so the whole mask build can
+        // complete before any filtering starts — which is what lets the result be
+        // shared between the U and V planes.
+        let mut v16 = [0u32; MI_BLOCK_SIZE];
+        let mut v8 = [0u32; MI_BLOCK_SIZE];
+        let mut v4 = [0u32; MI_BLOCK_SIZE];
+
+        // The cells of this superblock row that lie inside the frame.
+        let n_cols = MI_BLOCK_SIZE.min(mi_cols - mi_col);
+        let mut r = 0;
+        while r < MI_BLOCK_SIZE && mi_row + r < mi_rows {
+            // One slice (one bounds proof) per superblock row; the per-cell form
+            // recomputed the 2-D index and re-checked it for every cell.
+            let mi_row_cells = &mi_grid[(mi_row + r) * mi_cols + mi_col..][..n_cols];
+            let mut c = 0;
+            while c < n_cols {
+                let mi = &mi_row_cells[c];
+                let sb_type = mi.sb_type as usize;
+                let skip_this = mi.skip && mi.is_inter;
+                let block_edge_left = if NUM_4X4_W[sb_type] > 1 {
+                    (c & (NUM_8X8_W[sb_type] - 1)) == 0
+                } else {
+                    true
+                };
+                let skip_this_c = skip_this && !block_edge_left;
+                let block_edge_above = if NUM_4X4_H[sb_type] > 1 {
+                    (r & (NUM_8X8_H[sb_type] - 1)) == 0
+                } else {
+                    true
+                };
+                let skip_this_r = skip_this && !block_edge_above;
+                let tx_size = plane_tx_size(mi, ss_x, ss_y);
+                let skip_border_4x4_c = ss_x == 1 && mi_col + c == mi_cols - 1;
+                let skip_border_4x4_r = ss_y == 1 && mi_row + r == mi_rows - 1;
+                let cc = c >> ss_x;
+
+                let level = get_filter_level(lf, mi);
+                lfl[(r << 3) + cc] = level;
+                if level == 0 {
+                    c += col_step;
+                    continue;
+                }
+
+                if tx_size == 3 {
+                    if !skip_this_c && (cc & 3) == 0 {
+                        if !skip_border_4x4_c {
+                            v16[r] |= 1 << cc
+                        } else {
+                            v8[r] |= 1 << cc
+                        }
+                    }
+                    if !skip_this_r && ((r >> ss_y) & 3) == 0 {
+                        if !skip_border_4x4_r {
+                            m16x16[r] |= 1 << cc
+                        } else {
+                            m8x8[r] |= 1 << cc
+                        }
+                    }
+                } else if tx_size == 2 {
+                    if !skip_this_c && (cc & 1) == 0 {
+                        if !skip_border_4x4_c {
+                            v16[r] |= 1 << cc
+                        } else {
+                            v8[r] |= 1 << cc
+                        }
+                    }
+                    if !skip_this_r && ((r >> ss_y) & 1) == 0 {
+                        if !skip_border_4x4_r {
+                            m16x16[r] |= 1 << cc
+                        } else {
+                            m8x8[r] |= 1 << cc
+                        }
+                    }
+                } else {
+                    if !skip_this_c {
+                        if tx_size == 1 || (cc & 3) == 0 {
+                            v8[r] |= 1 << cc
+                        } else {
+                            v4[r] |= 1 << cc
+                        }
+                    }
+                    if !skip_this_r {
+                        if tx_size == 1 || ((r >> ss_y) & 3) == 0 {
+                            m8x8[r] |= 1 << cc
+                        } else {
+                            m4x4[r] |= 1 << cc
+                        }
+                    }
+                    if !skip_this && tx_size == 0 && !skip_border_4x4_c {
+                        m4x4_int[r] |= 1 << cc;
+                    }
+                }
+                c += col_step;
+            }
+            r += row_step;
+        }
+        SbMasks {
+            v16,
+            v8,
+            v4,
+            m16x16,
+            m8x8,
+            m4x4,
+            m4x4_int,
+            lfl,
+        }
+    }
+
+    /// Both mask builds over random partitionings of frames of every edge
+    /// alignment, each block with its own transform size, skip and level.
+    #[test]
+    fn masks_by_block_match_by_cell() {
+        let mut s = 0x0123_4567_89ab_cdefu64;
+        let mut rnd = move |n: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as usize % n
+        };
+        for it in 0..3000usize {
+            let (mi_rows, mi_cols) = (1 + rnd(20), 1 + rnd(20));
+            let mut grid = vec![ModeInfo::default(); mi_rows * mi_cols];
+            // Split 64x64s at random: (row, col, size in 8x8 units).
+            let mut todo: Vec<(usize, usize, usize)> = (0..mi_rows)
+                .step_by(8)
+                .flat_map(|r| (0..mi_cols).step_by(8).map(move |c| (r, c, 8)))
+                .collect();
+            while let Some((r, c, n)) = todo.pop() {
+                if r >= mi_rows || c >= mi_cols {
+                    continue;
+                }
+                let h = n / 2;
+                let blocks: Vec<(usize, usize, usize)> = match rnd(5) {
+                    // Types as BLOCK_SIZE orders them: N x N/2 below, N/2 x N
+                    // two below the square one.
+                    0 | 1 if n > 1 => {
+                        todo.extend([(r, c, h), (r, c + h, h), (r + h, c, h), (r + h, c + h, h)]);
+                        continue;
+                    }
+                    2 if n > 1 => vec![(r, c, 1), (r + h, c, 1)],
+                    3 if n > 1 => vec![(r, c, 2), (r, c + h, 2)],
+                    _ if n == 1 => vec![(r, c, rnd(4))],
+                    _ => vec![(r, c, 0)],
+                };
+                let square = 3 + 3 * n.trailing_zeros() as usize;
+                for (br, bc, back) in blocks {
+                    let sb = square - back;
+                    let is_inter = rnd(2) == 0;
+                    let mi = ModeInfo {
+                        sb_type: sb as u8,
+                        tx_size: rnd(MAX_TXSIZE[sb] as usize + 1) as u8,
+                        skip: rnd(2) == 0,
+                        is_inter,
+                        mode: if is_inter { 10 + rnd(4) as u8 } else { 0 },
+                        ref_frame: if is_inter {
+                            [1 + rnd(3) as i8, -1]
+                        } else {
+                            [0, -1]
+                        },
+                        segment_id: rnd(8) as u8,
+                        ..Default::default()
+                    };
+                    for y in br..(br + NUM_8X8_H[sb]).min(mi_rows) {
+                        for x in bc..(bc + NUM_8X8_W[sb]).min(mi_cols) {
+                            grid[y * mi_cols + x] = mi;
+                        }
+                    }
+                }
+            }
+            let mut lf = build_lf_info(&hdr(20, 0));
+            for l in lf.lvl.iter_mut().flatten().flatten() {
+                *l = [0, 5, 33, 63][rnd(4)];
+            }
+            for (ss_x, ss_y) in [(0, 0), (1, 1), (1, 0), (0, 1)] {
+                for r in (0..mi_rows).step_by(8) {
+                    for c in (0..mi_cols).step_by(8) {
+                        let f = |f: fn(
+                            usize,
+                            usize,
+                            &LfInfo,
+                            &[ModeInfo],
+                            usize,
+                            usize,
+                            usize,
+                            usize,
+                        ) -> SbMasks| {
+                            f(ss_x, ss_y, &lf, &grid, mi_rows, mi_cols, r, c)
+                        };
+                        assert_eq!(
+                            f(build_sb_masks),
+                            f(build_sb_masks_by_cell),
+                            "frame {it} {mi_rows}x{mi_cols} ss {ss_x}{ss_y} at {r},{c}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// The branchless 8-wide [`filter_edge8`] must be bit-identical to applying
     /// the scalar [`filter_edge`] at each of the 8 edge positions, for every
