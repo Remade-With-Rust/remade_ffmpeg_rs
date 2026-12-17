@@ -64,6 +64,17 @@ fn forward_couple(m_out: f32, a_out: f32) -> (f32, f32) {
     }
 }
 
+/// What the decoder makes of a coupled pair (lewton's `inverse_couple`).
+#[inline(always)]
+fn inverse_couple(m: f32, a: f32) -> (f32, f32) {
+    let moved = if (m > 0.0) == (a > 0.0) { m - a } else { m + a };
+    if a > 0.0 {
+        (m, moved)
+    } else {
+        (moved, m)
+    }
+}
+
 with_avx!(
     /// [`forward_couple`] over two channels, in place.
     fn couple = couple_body(m_row: &mut [f32], a_row: &mut [f32])
@@ -107,6 +118,11 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
 /// `None` once it is certain not to be below `best`. `least_bits` is the least the cascade can
 /// take (every codeword the shortest of its book).
 ///
+/// The distortion is that of the channels as they are heard, `heard` being their lines in the place
+/// of the coupled pairs in `seg`: half the squared error of both. An error in the magnitude goes
+/// into both channels and one in the angle into one, which the coupled pair itself does not show.
+/// Where the lines are not coupled (`heard` is `None`) it is the squared error.
+///
 /// The trial is abandoned when the bits spent so far plus the least the rest can take, with the
 /// distortion of the vectors already final, cost `best` or more. The distortion is a running sum of
 /// squares in order, so a prefix of it is a partial sum of the finished one and never above it; the
@@ -117,12 +133,12 @@ fn write_entry(bw: &mut BitWriter, book: &Codebook, e: u32) -> Result<()> {
 /// entries chosen, pass by pass, which is what the emitter writes if this class wins.
 fn cascade_cost(
     seg: &[f32],
+    heard: Option<&[f32]>,
     books: &[i16; 8],
     codebooks: &[Codebook],
     lambda: f32,
     (mut least_bits, best): (u32, f32),
-    work: &mut Vec<f32>,
-    entries: &mut Vec<u32>,
+    (work, entries): (&mut Vec<f32>, &mut Vec<u32>),
 ) -> Option<f32> {
     work.clear();
     work.extend_from_slice(seg);
@@ -138,15 +154,20 @@ fn cascade_cost(
             .as_ref()
             .expect("residue book must have a VQ lookup");
         let mut vectors = work.chunks_exact_mut(dim);
+        let mut at = 0;
         for x in &mut vectors {
             let e = book.quantize_vector(x, lambda) as usize;
             entries.push(e as u32);
             least_bits += u32::from(book.lengths[e] - book.min_len);
             for (x, u) in x.iter_mut().zip(&rows[e * dim..(e + 1) * dim]) {
                 *x -= u;
-                if last {
-                    distortion += *x * *x;
-                }
+            }
+            if last {
+                distortion += match heard {
+                    Some(heard) => misheard(&heard[at..at + dim], &seg[at..at + dim], x),
+                    None => x.iter().map(|x| x * x).sum(),
+                };
+                at += dim;
             }
             if distortion + lambda * least_bits as f32 >= best {
                 return None;
@@ -162,14 +183,28 @@ fn cascade_cost(
     (cost < best).then_some(cost)
 }
 
+/// Half the squared error of both channels: `heard` holds the two, line by line, `seg` the coupled
+/// pairs they make, and `left` what of those is not coded.
+#[inline(always)]
+fn misheard(heard: &[f32], seg: &[f32], left: &[f32]) -> f32 {
+    let pairs = heard.chunks_exact(2).zip(seg.chunks_exact(2));
+    let errors = pairs.zip(left.chunks_exact(2)).map(|((h, s), x)| {
+        let (l, r) = inverse_couple(s[0] - x[0], s[1] - x[1]);
+        (h[0] - l) * (h[0] - l) + (h[1] - r) * (h[1] - r)
+    });
+    0.5 * errors.sum::<f32>()
+}
+
 /// Encode a residue-2 submap: interleave the channel vectors, partition, classify each
 /// partition by rate-distortion, then emit classifications + cascade VQ in lewton's exact order.
-/// Returns whether anything but zeros was coded.
+/// `heard` holds the lines of the two channels before they were coupled, as pairs (nothing if they
+/// are not). Returns whether anything but zeros was coded.
 fn encode_residue2(
     bw: &mut BitWriter,
     resid: &Residue,
     codebooks: &[Codebook],
     channels: &[Vec<f32>],
+    heard: &[f32],
     m: usize,
     lambda: f32,
 ) -> Result<bool> {
@@ -233,8 +268,13 @@ fn encode_residue2(
     let peak_matters = psize as f32 * widest * widest * 1.01;
     for (p, cl) in classes.iter_mut().enumerate() {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
-        // Class 0 has no books: its RD cost is exactly the partition residual energy (0 bits).
         let energy: f32 = seg.iter().map(|x| x * x).sum();
+        // Class 0 has no books: its RD cost is the distortion of leaving it all out (0 bits).
+        let seg_heard = heard.get(begin + p * psize..begin + (p + 1) * psize);
+        let left_out = match seg_heard {
+            Some(heard) => 0.5 * heard.iter().map(|x| x * x).sum::<f32>(),
+            None => energy,
+        };
         // Magnitudes order as their bit patterns do, and an integer maximum vectorizes.
         let peak = if energy < peak_matters {
             let bits = seg.iter().map(|x| x.abs().to_bits() as i32).max();
@@ -243,7 +283,7 @@ fn encode_residue2(
             f32::INFINITY
         };
         let mut best_c = 0usize;
-        let mut best_cost = energy;
+        let mut best_cost = left_out;
         // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
         // around the energy-predicted class (the shortlist speed lever).
         let (lo, hi) = if window >= nclasses_us {
@@ -262,9 +302,9 @@ fn encode_residue2(
             }
             let limits = (least_bits, best_cost);
             let books = &resid.books[c];
-            if let Some(cost) =
-                cascade_cost(seg, books, codebooks, lambda, limits, &mut work, &mut trial)
-            {
+            let buffers = (&mut work, &mut trial);
+            let cost = cascade_cost(seg, seg_heard, books, codebooks, lambda, limits, buffers);
+            if let Some(cost) = cost {
                 best_cost = cost;
                 best_c = c;
                 std::mem::swap(&mut trial, &mut winner);
@@ -466,6 +506,7 @@ fn encode_block_from(
         std::sync::atomic::Ordering::Relaxed,
     );
 
+    let mut heard = Vec::new();
     // Forward channel coupling (in order; decode inverse-couples in reverse).
     for &(mag, angle) in &mapping.coupling {
         let (mag, angle) = (mag as usize, angle as usize);
@@ -483,13 +524,19 @@ fn encode_block_from(
             let hz = (i * STEREO_STEP) as f32 * sample_rate as f32 / n as f32;
             merge_faint(l, r, psy::stereo_limit(hz, quality));
         }
+        // What the pairs stand for, which is what an error is measured in.
+        if channels == 2 && mag < angle {
+            heard.resize(n, 0.0);
+            kernels::interleave(m_row, a_row, &mut heard);
+        }
         couple(m_row, a_row);
     }
 
     // Residue per submap (q4 has a single submap covering all channels).
     let resid = &setup.residues[mapping.submap_residues[0] as usize];
     let lambda = psy::lambda_for_quality(quality);
-    if !encode_residue2(&mut bw, resid, &setup.codebooks, &residue, m, lambda)? {
+    let books = &setup.codebooks;
+    if !encode_residue2(&mut bw, resid, books, &residue, &heard, m, lambda)? {
         // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
         bw = header();
         for _ in 0..channels {
@@ -715,7 +762,7 @@ mod tests {
     #[test]
     fn forward_couple_inverts_lewton() {
         // lewton's inverse_couple, verbatim.
-        fn inverse_couple(m: f32, a: f32) -> (f32, f32) {
+        fn lewton(m: f32, a: f32) -> (f32, f32) {
             if m > 0.0 {
                 if a > 0.0 {
                     (m, m - a)
@@ -732,6 +779,7 @@ mod tests {
             for &a in &[-4.0f32, -2.0, 0.0, 1.0, 6.0] {
                 let (cm, ca) = forward_couple(m, a);
                 let (rm, ra) = inverse_couple(cm, ca);
+                assert_eq!((rm, ra), lewton(cm, ca));
                 assert!(
                     (rm - m).abs() < 1e-4 && (ra - a).abs() < 1e-4,
                     "m={m} a={a}"
