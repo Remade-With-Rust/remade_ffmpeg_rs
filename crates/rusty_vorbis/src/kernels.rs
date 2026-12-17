@@ -68,6 +68,29 @@ fn deinterleave_body(x: &[f32], a: &mut [f32], b: &mut [f32]) {
     }
 }
 
+/// The energy of the second difference of `x`, which is two samples shorter than it.
+pub(crate) fn bend_energy(x: &[f32]) -> f32 {
+    let mut lanes = [0.0; 8];
+    bends(x, &mut lanes);
+    let done = (x.len() - 2) / 8 * 8;
+    let rest = x[done..].windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]);
+    lanes.iter().sum::<f32>() + rest.map(|x| x * x).sum::<f32>()
+}
+
+with_avx!(fn bends = bends_body(x: &[f32], lanes: &mut [f32; 8]));
+
+#[inline(always)]
+fn bends_body(x: &[f32], lanes: &mut [f32; 8]) {
+    let mut sum = *lanes;
+    let (one, two) = (&x[1..], &x[2..]);
+    let blocks = as_blocks::<_, 8>(x).iter().zip(as_blocks::<_, 8>(one));
+    for ((a, b), c) in blocks.zip(as_blocks::<_, 8>(two)) {
+        let bend: [f32; 8] = std::array::from_fn(|i| c[i] - 2.0 * b[i] + a[i]);
+        sum = std::array::from_fn(|i| sum[i] + bend[i] * bend[i]);
+    }
+    *lanes = sum;
+}
+
 /// The largest magnitude in `x`, 0 when there is none; NaNs are passed over.
 pub(crate) fn peak(x: &[f32]) -> f32 {
     let mut lanes = [0.0; 8];
@@ -103,6 +126,15 @@ mod tests {
             let (mut c, mut d) = (vec![0.0; n], vec![0.0; n]);
             deinterleave(&out, &mut c, &mut d);
             assert_eq!((c, d), (a, b));
+        }
+    }
+
+    #[test]
+    fn bend_energy_matches_a_sum() {
+        let x: Vec<f32> = (0..40).map(|i| (i * 37 % 11) as f32).collect();
+        for to in 2..x.len() {
+            let bends = x[..to].windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]);
+            assert_eq!(bend_energy(&x[..to]), bends.map(|x| x * x).sum::<f32>());
         }
     }
 

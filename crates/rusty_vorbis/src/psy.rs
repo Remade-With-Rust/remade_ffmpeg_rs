@@ -142,6 +142,16 @@ impl Bands {
 /// Per-bin masking threshold (magnitude) for one channel's `m` MDCT coefficients.
 /// `quality` in [0, 1] shifts the threshold (higher = lower threshold = more bits).
 pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f32> {
+    threshold(spectrum, sample_rate, quality, 0.0)
+}
+
+/// [`masking_curve`], raised by `coarser` dB (but never over the sound itself).
+pub(crate) fn threshold(
+    spectrum: &[f32],
+    sample_rate: u32,
+    quality: f32,
+    coarser: f32,
+) -> Vec<f32> {
     let m = spectrum.len();
     let bands = Bands::get(m, sample_rate, quality);
     let band_start = &bands.start;
@@ -171,7 +181,7 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     // Spread + threshold per band. Tonal bands get a deeper mask (coded more precisely);
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
     let t = tune();
-    let q_db = (quality - 0.5) * t.q_scale;
+    let q_db = (quality - 0.5) * t.q_scale - coarser;
     // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
     // order, but a row of bands per step.
     let mut thr = vec![0.0f32; nb];

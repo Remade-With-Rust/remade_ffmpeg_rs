@@ -45,6 +45,7 @@ pub mod floor;
 pub mod frame;
 mod kernels;
 pub mod mdct;
+mod plan;
 pub mod psy;
 pub mod setup;
 mod simd;
@@ -365,75 +366,46 @@ impl VorbisEncoder {
         self.flushed = true;
     }
 
-    /// Encode all buffered long blocks (mode 1, n=2048, hop n/2) plus the final zero-padded
-    /// block into audio packets, **in parallel across cores** — each block is a pure function of
-    /// its window, and libvorbis is single-threaded per stream, so this is the structural speed
-    /// win. Called once at flush. Vorbis's first packet decodes to 0 samples (it primes the
-    /// overlap), so the granule / packet pts advances a hop per packet.
+    /// Cut the buffered stream into long and short blocks ([`plan`]) and encode them into audio
+    /// packets, **in parallel across cores** — each block is a pure function of its window, and
+    /// libvorbis is single-threaded per stream, so this is the structural speed win. Called once at
+    /// flush. The granule / packet pts advances to the middle of each block: the sample of the
+    /// input up to which the decoder can put it out.
     fn produce_all(&mut self) -> Result<()> {
-        const N: usize = 2048;
-        const HOP: usize = N / 2;
-        let buffered = self.chans.first().map_or(0, |c| c.len());
-        let mut starts: Vec<usize> = Vec::new();
-        let mut p = 0;
-        while p + N <= buffered {
-            starts.push(p);
-            p += HOP;
-        }
-        let tail = (p < buffered).then_some(p);
-        let nblocks = starts.len() + tail.is_some() as usize;
-        if nblocks == 0 {
+        let blocks = plan::plan(&self.chans);
+        if blocks.is_empty() {
             return Ok(());
         }
-
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
-            .min(nblocks);
-        let mut out: Vec<Result<Vec<u8>>> = (0..nblocks).map(|_| Ok(Vec::new())).collect();
+            .min(blocks.len());
+        let mut out: Vec<Result<Vec<u8>>> = blocks.iter().map(|_| Ok(Vec::new())).collect();
         {
             let Some(setup) = self.setup.as_ref() else {
                 return Ok(());
             };
             let chans = &self.chans;
-            let starts = &starts;
-            let (channels, sr, q) = (self.channels, self.sample_rate, self.quality);
-            let chunk = nblocks.div_ceil(threads);
+            let (sr, q) = (self.sample_rate, self.quality);
+            let chunk = blocks.len().div_ceil(threads);
             std::thread::scope(|s| {
-                for (ti, slot) in out.chunks_mut(chunk).enumerate() {
-                    let base = ti * chunk;
+                for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
                     s.spawn(move || {
-                        for (j, res) in slot.iter_mut().enumerate() {
-                            let bi = base + j;
-                            let padded: Vec<Vec<f32>>;
-                            let blocks: Vec<&[f32]> = if bi < starts.len() {
-                                let pos = starts[bi];
-                                (0..channels).map(|c| &chans[c][pos..pos + N]).collect()
-                            } else {
-                                let pos = tail.unwrap();
-                                padded = (0..channels)
-                                    .map(|c| {
-                                        let mut b = chans[c][pos..].to_vec();
-                                        b.resize(N, 0.0);
-                                        b
-                                    })
-                                    .collect();
-                                padded.iter().map(Vec::as_slice).collect()
-                            };
-                            *res = frame::encode_long_packet_from(setup, &blocks, sr, q);
+                        for (slot, block) in slots.iter_mut().zip(blocks) {
+                            *slot = frame::encode_planned(setup, chans, block, sr, q);
                         }
                     });
                 }
             });
         }
 
-        let mut granule = 0u64;
-        for res in out {
-            let data = res?;
-            granule += HOP as u64;
+        let mut granule = 0;
+        for (res, block) in out.into_iter().zip(&blocks) {
+            let duration = block.samples as i64;
+            granule += duration;
             self.queue.push_back(EncodedPacket {
-                data,
-                pts: granule as i64,
-                duration: HOP as i64,
+                data: res?,
+                pts: granule,
+                duration,
             });
         }
         Ok(())

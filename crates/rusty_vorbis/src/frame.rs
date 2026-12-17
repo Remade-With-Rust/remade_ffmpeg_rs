@@ -9,14 +9,10 @@ use crate::kernels;
 use crate::simd::with_avx;
 use crate::{Error, Result};
 
-use super::mdct::{mdct_forward, window_bounds, window_for};
+use super::mdct::{mdct_forward, window_for};
+use super::plan::{self, Block, LONG, SHORT};
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
-
-/// Long-block size (mode 1) and its output hop (n/2), and the short-block size (mode 0).
-const LONG: usize = 2048;
-const HOP: usize = LONG / 2; // 1024 — one "long period" of PCM output
-const SHORT: usize = 256;
 
 /// Lines that share a limit for merging the channels.
 const STEREO_STEP: usize = 16;
@@ -365,27 +361,14 @@ pub fn encode_long_packet(
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<u8>> {
-    let mode_idx = setup
-        .modes
-        .iter()
-        .position(|m| m.blockflag)
-        .ok_or_else(|| Error::invalid("vorbis encode: no long-block mode"))?;
+    let mode_idx = mode_for(setup, true)?;
     encode_block(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
 }
 
-/// [`encode_long_packet`] from blocks borrowed out of the stream's buffers.
-pub(crate) fn encode_long_packet_from(
-    setup: &SetupTables,
-    ch_blocks: &[&[f32]],
-    sample_rate: u32,
-    quality: f32,
-) -> Result<Vec<u8>> {
-    let mode_idx = setup
-        .modes
-        .iter()
-        .position(|m| m.blockflag)
-        .ok_or_else(|| Error::invalid("vorbis encode: no long-block mode"))?;
-    encode_block_from(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
+/// The index of the mode for long (or short) blocks.
+fn mode_for(setup: &SetupTables, long: bool) -> Result<usize> {
+    let found = setup.modes.iter().position(|m| m.blockflag == long);
+    found.ok_or_else(|| Error::invalid("vorbis encode: the setup lacks a block size"))
 }
 
 /// Encode one block of any size/mode for all channels into a Vorbis audio packet. `mode_idx`
@@ -406,23 +389,23 @@ pub fn encode_block(
         setup,
         &blocks,
         mode_idx,
-        prev_long,
-        next_long,
+        (prev_long, next_long),
         sample_rate,
         quality,
+        0.0,
     )
 }
 
 /// [`encode_block`] from borrowed blocks: the window is applied on the way out of them, so a block
-/// is never copied first.
+/// is never copied first. The noise is let up by `coarser` dB over what `quality` gives.
 fn encode_block_from(
     setup: &SetupTables,
     ch_blocks: &[&[f32]],
     mode_idx: usize,
-    prev_long: bool,
-    next_long: bool,
+    (prev_long, next_long): (bool, bool),
     sample_rate: u32,
     quality: f32,
+    coarser: f32,
 ) -> Result<Vec<u8>> {
     let mode = &setup.modes[mode_idx];
     let mapping: &Mapping = &setup.mappings[mode.mapping as usize];
@@ -466,7 +449,7 @@ fn encode_block_from(
         let Floor::One(fl) = floor_cfg else {
             return Err(Error::invalid("vorbis encode: expected floor type 1"));
         };
-        let target = psy::masking_curve(spectrum, sample_rate, quality);
+        let target = psy::threshold(spectrum, sample_rate, quality, coarser);
         let curve = floor::fit_and_encode_floor(&mut bw, &target, fl, &setup.codebooks, m)?;
         // The curve is made of table gains, all positive, so every line has a quotient.
         kernels::divide(spectrum, &curve);
@@ -506,139 +489,54 @@ fn encode_block_from(
     Ok(bw.into_bytes())
 }
 
-/// Transient-detection attack ratio: a 128-sample sub-block whose energy jumps by more than this
-/// factor over the previous one marks the long period for a short-block run. `VORBIS_TRANSIENT`
-/// overrides it; a huge value disables block switching (all long blocks).
-fn transient_ratio() -> f32 {
-    use std::sync::OnceLock;
-    static R: OnceLock<f32> = OnceLock::new();
-    *R.get_or_init(|| {
-        std::env::var("VORBIS_TRANSIENT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6.0)
-    })
-}
-
-/// Flag each `HOP`-sample long period that contains a transient attack (a sudden energy rise in a
-/// 128-sample sub-block vs the preceding one, summed over channels) — those periods are coded with
-/// short blocks to time-localize the attack and avoid pre-echo.
-fn detect_transients(channels: &[Vec<f32>], total: usize) -> Vec<bool> {
-    let ratio = transient_ratio();
-    let nsub = total.div_ceil(SHORT / 2); // 128-sample sub-blocks
-    let mut sub_e = vec![0.0f32; nsub + 1];
-    for ch in channels {
-        for (s, &x) in ch.iter().enumerate() {
-            sub_e[s / (SHORT / 2)] += x * x;
-        }
-    }
-    let peak = sub_e.iter().fold(0.0f32, |a, &e| a.max(e));
-    let floor = peak * 1e-3; // ignore attacks in near-silence
-    let n_periods = total.div_ceil(HOP);
-    let mut out = vec![false; n_periods];
-    for (p, o) in out.iter_mut().enumerate() {
-        let base = p * (HOP / (SHORT / 2)); // 8 sub-blocks per period
-        for k in 0..(HOP / (SHORT / 2)) {
-            let i = base + k;
-            if i == 0 || i >= nsub {
-                continue;
-            }
-            if sub_e[i] > ratio * (sub_e[i - 1] + 1e-9) && sub_e[i] > floor {
-                *o = true;
-            }
-        }
-    }
-    out
+/// Encode one block of a planned stream; samples past the end are silence.
+pub(crate) fn encode_planned(
+    setup: &SetupTables,
+    channels: &[Vec<f32>],
+    block: &Block,
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let n = if block.long { LONG } else { SHORT };
+    let padded: Vec<Vec<f32>>;
+    let blocks: Vec<&[f32]> = if block.at + n <= channels[0].len() {
+        channels.iter().map(|c| &c[block.at..][..n]).collect()
+    } else {
+        let cut = |c: &Vec<f32>| {
+            let mut samples = c.get(block.at..).unwrap_or(&[]).to_vec();
+            samples.resize(n, 0.0);
+            samples
+        };
+        padded = channels.iter().map(cut).collect();
+        padded.iter().map(Vec::as_slice).collect()
+    };
+    let shape = (block.prev_long, block.next_long);
+    let mode = mode_for(setup, block.long)?;
+    encode_block_from(
+        setup,
+        &blocks,
+        mode,
+        shape,
+        sample_rate,
+        quality,
+        block.coarser,
+    )
 }
 
 /// Encode a whole multi-channel signal into Vorbis audio packets **with block switching**: long
-/// blocks by default, a short-block run bracketed by long start/stop transition blocks over each
-/// transient period. Returns one packet per block. Positions follow lewton's window geometry
-/// ([`window_bounds`]) via an output cursor, so the packets overlap-add to the original PCM.
+/// blocks, and short ones where the sound starts suddenly. Returns one packet per block; they
+/// overlap-add to the original from sample 1024 on. This is what [`crate::VorbisEncoder`] does, but
+/// one block after the other.
 pub fn encode_stream_bs(
     setup: &SetupTables,
     channels: &[Vec<f32>],
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<Vec<u8>>> {
-    let total = channels[0].len();
-    let long_mode = setup
-        .modes
+    plan::plan(channels)
         .iter()
-        .position(|m| m.blockflag)
-        .ok_or_else(|| Error::invalid("vorbis encode: no long-block mode"))?;
-    let short_mode = setup
-        .modes
-        .iter()
-        .position(|m| !m.blockflag)
-        .ok_or_else(|| Error::invalid("vorbis encode: no short-block mode"))?;
-    let trans = detect_transients(channels, total);
-    let n_periods = total.div_ceil(HOP);
-
-    // Build the block-size sequence (true = long). A transient period becomes a short-block run
-    // bracketed by a long start (→short) and long stop (short→): [L, S×8, L], spanning 3 periods.
-    let mut sizes: Vec<bool> = Vec::new();
-    let mut p = 0;
-    while p < n_periods {
-        // Trigger one period early so the short run covers the attack, not the long-start's tail.
-        let transient_soon =
-            trans.get(p + 1).copied().unwrap_or(false) || trans.get(p).copied().unwrap_or(false);
-        if transient_soon && p + 3 <= n_periods {
-            sizes.push(true); // long start
-            sizes.resize(sizes.len() + 8, false); // short run (8 shorts = one long period)
-            sizes.push(true); // long stop
-            p += 3;
-        } else {
-            sizes.push(true);
-            p += 1;
-        }
-    }
-
-    // Encode each block at its cursor-driven position.
-    let mut packets = Vec::with_capacity(sizes.len());
-    let mut cursor: i64 = 0;
-    for i in 0..sizes.len() {
-        let is_long = sizes[i];
-        let prev_long = if i == 0 { true } else { sizes[i - 1] };
-        let next_long = if i + 1 == sizes.len() {
-            true
-        } else {
-            sizes[i + 1]
-        };
-        let (n, mode_idx) = if is_long {
-            (LONG, long_mode)
-        } else {
-            (SHORT, short_mode)
-        };
-        let (lws, rws) = window_bounds(n, prev_long, next_long);
-        let pos = cursor - lws as i64;
-        let ch_blocks: Vec<Vec<f32>> = channels
-            .iter()
-            .map(|ch| {
-                (0..n)
-                    .map(|k| {
-                        let s = pos + k as i64;
-                        if s >= 0 && (s as usize) < total {
-                            ch[s as usize]
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        packets.push(encode_block(
-            setup,
-            &ch_blocks,
-            mode_idx,
-            prev_long,
-            next_long,
-            sample_rate,
-            quality,
-        )?);
-        cursor += (rws - lws) as i64;
-    }
-    Ok(packets)
+        .map(|block| encode_planned(setup, channels, block, sample_rate, quality))
+        .collect()
 }
 
 #[cfg(test)]
