@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.1...rusty_vorbis-v0.4.2) - 2026-12-17
+
+### Performance
+
+- Encoding takes 2-3% fewer instructions, with the same output. The work done for every block,
+  which adds up where there are many short ones, is less.
+
 ## [0.4.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.0...rusty_vorbis-v0.4.1) - 2026-12-17
 
 ### Other

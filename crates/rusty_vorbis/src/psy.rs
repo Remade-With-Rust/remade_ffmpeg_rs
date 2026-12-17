@@ -7,6 +7,7 @@
 //! floor. `quality` (0 = low, 1 = high) shifts the whole threshold — lower threshold → more
 //! of the spectrum rises above the floor → more residue bits → higher quality.
 
+use crate::kernels;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Env-tunable psychoacoustic parameters, loaded once. Defaults reproduce the shipped model, so
@@ -77,7 +78,8 @@ struct Bands {
     width: Vec<f32>,
     /// [`stereo_limit`] of every [`STEREO_STEP`] lines.
     stereo: Vec<f32>,
-    /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
+    /// How much of masker `j`'s energy spreads to each band: a row for every masker, filled up
+    /// with zeros to whole [`kernels::ROW`]s.
     spread: Vec<f32>,
 }
 
@@ -108,9 +110,14 @@ impl Bands {
         };
         let bark: Vec<f32> = start.windows(2).map(|w| hz_to_bark(centre(w))).collect();
         let masker = |from: f32| bark.iter().map(move |to| spreading(to - from, t));
+        let whole = bark.len().next_multiple_of(kernels::ROW);
+        let filling = std::iter::repeat_n(0.0, whole - bark.len());
         Bands {
             key: (m, sample_rate, quality.to_bits()),
-            spread: bark.iter().flat_map(|&from| masker(from)).collect(),
+            spread: bark
+                .iter()
+                .flat_map(|&from| masker(from).chain(filling.clone()))
+                .collect(),
             bark,
             stereo: (0..m.div_ceil(STEREO_STEP))
                 .map(|i| stereo_limit((i * STEREO_STEP) as f32 * bin_hz, quality))
@@ -166,7 +173,7 @@ pub(crate) fn threshold(
 
     // Per-band energy and tonality (from spectral flatness).
     let mut powers = vec![(0.0f32, 0.0f32); nb];
-    crate::kernels::powers(spectrum, band_start, &mut powers);
+    kernels::powers(spectrum, band_start, &mut powers);
     let tonal = |b: usize| {
         let (sum, logsum) = powers[b];
         let cnt = (band_start[b + 1] - band_start[b]) as f32;
@@ -179,15 +186,9 @@ pub(crate) fn threshold(
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
     let t = tune();
     let q_db = (quality - 0.5) * t.q_scale - coarser;
-    // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
-    // order, but a row of bands per step.
-    let mut thr = vec![0.0f32; nb];
-    for (&(e, _), row) in powers.iter().zip(bands.spread.chunks_exact(nb)) {
-        for (sum, &s) in thr.iter_mut().zip(row) {
-            *sum += e * s;
-        }
-    }
-    for (i, thr) in thr.iter_mut().enumerate() {
+    let mut thr = vec![0.0f32; nb.next_multiple_of(kernels::ROW)];
+    kernels::spread(&powers, &bands.spread, &mut thr);
+    for (i, thr) in thr[..nb].iter_mut().enumerate() {
         let spread = *thr;
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
@@ -198,7 +199,7 @@ pub(crate) fn threshold(
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a
     // crude ATH; the upper bound keeps the floor below the frame peak so the loudest content
     // is always coded — dense signals whose summed masking exceeds every bin don't black out.
-    let peak = crate::kernels::peak(spectrum);
+    let peak = kernels::peak(spectrum);
     let noise_floor = peak * t.nfloor;
     let ceiling = peak * t.ceil;
     let mut out = Vec::with_capacity(m);

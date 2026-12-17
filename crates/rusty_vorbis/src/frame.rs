@@ -5,6 +5,9 @@
 //! residue-2 partition/classify/cascade-VQ (brick 4) → the packet bitstream. Brick 5 adds the
 //! perceptual (masking-driven) bit allocation on top of the `LAMBDA` / floor-scale knobs.
 
+use std::cell::RefCell;
+use std::thread::LocalKey;
+
 use crate::kernels;
 use crate::simd::{as_blocks, as_blocks_mut, with_avx};
 use crate::{Error, Result};
@@ -472,6 +475,27 @@ pub fn encode_block(
     )
 }
 
+thread_local! {
+    static WINDOWED: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static CODED: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static HEARD: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` on the first `n` values of a thread's buffer, which hold whatever was left there. A
+/// buffer of its own for every block would have to be cleared, only to be written over.
+fn scratch<R>(
+    buffer: &'static LocalKey<RefCell<Vec<f32>>>,
+    n: usize,
+    f: impl FnOnce(&mut [f32]) -> R,
+) -> R {
+    buffer.with_borrow_mut(|buffer| {
+        if buffer.len() < n {
+            buffer.resize(n, 0.0);
+        }
+        f(&mut buffer[..n])
+    })
+}
+
 /// [`encode_block`] from borrowed blocks: the window is applied on the way out of them, so a block
 /// is never copied first. The noise is let up by `coarser` dB over what `quality` gives.
 fn encode_block_from(
@@ -494,11 +518,12 @@ fn encode_block_from(
     #[cfg(test)]
     let _tm = std::time::Instant::now();
     let mut spectra = Vec::with_capacity(channels);
-    let mut windowed = kernels::zeros(n);
-    for block in ch_blocks {
-        kernels::multiply(block, &window, &mut windowed);
-        spectra.push(mdct_forward(&windowed));
-    }
+    scratch(&WINDOWED, n, |windowed| {
+        for block in ch_blocks {
+            kernels::multiply(block, &window, windowed);
+            spectra.push(mdct_forward(windowed));
+        }
+    });
     #[cfg(test)]
     prof::MDCT_NS.fetch_add(
         _tm.elapsed().as_nanos() as u64,
@@ -545,15 +570,20 @@ fn encode_block_from(
     // are looked at.
     let resid = &setup.residues[mapping.submap_residues[0] as usize];
     let lines = (resid.end as usize).min(channels * m).div_ceil(channels);
-    let mut coded = kernels::zeros(lines * channels);
-    let mut heard = Vec::new();
-    if let ([left, right], [(0, 1)]) = (&residue[..], &mapping.coupling[..]) {
+    let lambda = psy::lambda_for_quality(quality);
+    let books = &setup.codebooks;
+    let all = lines * channels;
+    let something = if let ([left, right], [(0, 1)]) = (&residue[..], &mapping.coupling[..]) {
         // Faint lines carry little of the stereo image, but their angles cost as much to code as
         // the lines themselves: they are merged on the way.
-        heard.resize(coded.len(), 0.0);
         let limits = psy::StereoLimits::new(m, sample_rate, quality);
         let (left, right) = (&left[..lines], &right[..lines]);
-        join(left, right, limits.get(), &mut heard, &mut coded);
+        scratch(&CODED, all, |coded| {
+            scratch(&HEARD, all, |heard| {
+                join(left, right, limits.get(), heard, coded);
+                encode_residue2(&mut bw, resid, books, coded, heard, lambda)
+            })
+        })?
     } else {
         // Forward channel coupling (in order; decode inverse-couples in reverse).
         for &(mag, angle) in &mapping.coupling {
@@ -563,16 +593,16 @@ fn encode_block_from(
             }
             residue[mag as usize] = mag_row;
         }
-        for (c, row) in residue.iter().enumerate() {
-            let row = row[..lines].iter();
-            row.zip(coded[c..].iter_mut().step_by(channels))
-                .for_each(|(&x, out)| *out = x);
-        }
-    }
-
-    let lambda = psy::lambda_for_quality(quality);
-    let books = &setup.codebooks;
-    if !encode_residue2(&mut bw, resid, books, &coded, &heard, lambda)? {
+        scratch(&CODED, all, |coded| {
+            for (c, row) in residue.iter().enumerate() {
+                let row = row[..lines].iter();
+                row.zip(coded[c..].iter_mut().step_by(channels))
+                    .for_each(|(&x, out)| *out = x);
+            }
+            encode_residue2(&mut bw, resid, books, coded, &[], lambda)
+        })?
+    };
+    if !something {
         // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
         bw = header();
         for _ in 0..channels {
