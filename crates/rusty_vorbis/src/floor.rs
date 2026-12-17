@@ -66,7 +66,7 @@ pub const FLOOR1_INV_DB: [f32; 256] = [
 
 const RANGES: [i32; 4] = [256, 128, 86, 64];
 
-/// What it costs, in bits, to have a post one step (1.1 dB at the multiplier of 2 both floors use)
+/// What it costs, in bits, to have a post one step (1.1 dB, at a multiplier of 2)
 /// from its target, for the share of the block's lines that lies between its neighbours.
 const MISS_BITS: f32 = 3.2;
 /// How many steps from its target a post is tried at.
@@ -370,6 +370,8 @@ pub fn fit_and_encode_floor(
     let b = 32 - (range as u32 - 1).leading_zeros();
     let nposts = fl.x_list.len();
     let layout = Layout::get(fl, codebooks);
+    // A miss costs by its square, and a step is as large as the multiplier.
+    let miss_bits = MISS_BITS * f32::from(fl.multiplier).powi(2) / 4.0;
 
     // Fit each post to the (masking-threshold) target magnitude around it.
     let target: Vec<i32> = post_levels(target_mag, fl, &layout, m)
@@ -402,7 +404,7 @@ pub fn fit_and_encode_floor(
         // The value to code is the one whose bits and miss cost the least together. A post that
         // lies near the line through its neighbours is often best left there.
         let codes = &layout.codes[layout.classes[i]];
-        let weight = MISS_BITS * (hx - lx) as f32 / m as f32;
+        let weight = miss_bits * (hx - lx) as f32 / m as f32;
         let (val, sc) = best_value(codes, target[i], predicted, range, weight);
         floor1_y[i] = val;
         subclass[i] = sc;

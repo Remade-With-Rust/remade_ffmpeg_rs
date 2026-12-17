@@ -1,15 +1,14 @@
 //! Fit the codeword lengths of a Vorbis setup header to what this encoder writes with it.
 //!
 //! ```text
-//! cargo run --release --example fit_setup -- 2 in.bin out.bin 6,7,8 clip.f32 ...
+//! cargo run --release --example fit_setup -- 2 44100 in.bin out.bin 6,7,8 clip.f32 ...
 //! ```
 //!
-//! The first argument is the number of channels of the setup and the clips, which are raw `f32` at
-//! 44.1 kHz. They are encoded at every quality given (on the encoder's own scale: 7.5 is `-q 3`), the codebook
+//! The first two arguments are the channels and the sample rate of the clips, which are raw `f32`.
+//! They are encoded at every quality given (on the encoder's own scale: 7.5 is `-q 3`), the codebook
 //! entries used are counted, and each book gets the Huffman code for its counts; three times over,
 //! since the encoder's choices follow the lengths. Dictionaries, floors, residues, and which entries
-//! exist are left alone. `src/setup_q4_stereo.bin` and
-//! `src/setup_mono.bin` were made from libvorbis q4 headers this way.
+//! exist are left alone. The `src/setup_*.bin` were made from headers of libvorbis q4 files this way.
 
 #[path = "../tests/common/count.rs"]
 mod count;
@@ -17,7 +16,7 @@ mod count;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use rusty_vorbis::{frame, setup};
+use rusty_vorbis::{frame, setup, BlockSizes};
 
 #[global_allocator]
 static GLOBAL_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
@@ -150,14 +149,15 @@ fn refit(header: &[u8], counts: &[Vec<f64>]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [count, input, output, qualities, clips @ ..] = &args[..] else {
-        panic!("usage: fit_setup channels in.bin out.bin q,q,.. clip.f32 ..");
+    let [count, rate, input, output, qualities, clips @ ..] = &args[..] else {
+        panic!("usage: fit_setup channels rate in.bin out.bin q,q,.. clip.f32 ..");
     };
-    let count: u8 = count.parse().unwrap();
+    let (count, rate): (u8, u32) = (count.parse().unwrap(), rate.parse().unwrap());
     let original = std::fs::read(input).unwrap();
     let mut header = original.clone();
     for round in 0..3 {
-        let tables = setup::parse_setup(&header, count).unwrap();
+        let mut tables = setup::parse_setup(&header, count).unwrap();
+        tables.sizes = BlockSizes::for_rate(rate);
         let entries = tables.codebooks.iter().map(|b| vec![0.0; b.lengths.len()]);
         let mut counts: Vec<Vec<f64>> = entries.collect();
         let mut total = 0;
@@ -172,7 +172,7 @@ fn main() {
                 .for_each(|(i, x)| channels[i % usize::from(count)].push(x));
             for q in qualities.split(',') {
                 let quality = (q.parse::<f32>().unwrap() + 1.0) / 11.0;
-                let packets = frame::encode_stream_bs(&tables, &channels, 44_100, quality).unwrap();
+                let packets = frame::encode_stream_bs(&tables, &channels, rate, quality).unwrap();
                 let bytes: usize = packets.iter().map(Vec::len).sum();
                 total += bytes;
                 // Every clip and quality has the same say.
