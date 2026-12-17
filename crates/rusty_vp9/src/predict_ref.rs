@@ -1,6 +1,7 @@
 //! The per-sample intra predictors, transcribed from libvpx: the oracle for
 //! [`crate::predict`].
-#![allow(dead_code)]
+// A transcription, kept in the shape of its source.
+#![allow(clippy::all)]
 
 #[inline]
 fn avg2(a: u16, b: u16) -> u16 {

@@ -8871,7 +8871,7 @@ mod tests {
             for qindex in [40u32, 120, 200] {
                 let px = |x: usize, y: usize, t: usize, p: usize| {
                     let (x, y) = (x + 2 * t, y + t);
-                    (128 + (x * (3 + p) + y * 5) % 64 + (x / 5 * 7 ^ y / 3 * 11) % 23) as u16
+                    (128 + (x * (3 + p) + y * 5) % 64 + ((x / 5 * 7) ^ (y / 3 * 11)) % 23) as u16
                 };
                 let frame = |t: usize| -> [Vec<u16>; 3] {
                     std::array::from_fn(|p| {

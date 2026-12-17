@@ -1203,11 +1203,6 @@ mod idct_avx2 {
         ]
     }
 
-    /// AVX2 8×8 DCT_DCT inverse + add: `dest += round_pow2(idct²(coeffs), 5)`,
-    /// clamped to `[0, max]`. Rows ≥ `nz_rows` are treated as zero (matching the
-    /// scalar contract). Byte-identical to the scalar for inputs within
-    /// [`IDCT8_AVX2_MAX_COEF`](super::IDCT8_AVX2_MAX_COEF).
-    #[target_feature(enable = "avx2")]
     /// The 4-lane 1-D `idct16` butterfly — mirrors the scalar `idct16` stage for
     /// stage, with each lane an independent COLUMN.
     #[target_feature(enable = "avx2")]
@@ -1602,6 +1597,10 @@ mod idct_avx2 {
         }
     }
 
+    /// AVX2 8×8 DCT_DCT inverse + add: `dest += round_pow2(idct²(coeffs), 5)`,
+    /// clamped to `[0, max]`. Rows ≥ `nz_rows` are treated as zero (matching the
+    /// scalar contract). Byte-identical to the scalar for inputs within
+    /// [`IDCT8_AVX2_MAX_COEF`](super::IDCT8_AVX2_MAX_COEF).
     // `target_feature` matters here: without it this function is compiled for
     // the baseline, the SSE4.1/AVX2 intrinsics below cannot inline into it, and
     // every one of them becomes a real call with its vectors passed in memory.
