@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.10...rff-format-ogg-v0.9.11) - 2026-12-17
+
+### Other
+
+- *(rff-format-ogg)* fill pages instead of sending one per packet
+
 ## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.9...rff-format-ogg-v0.9.10) - 2026-12-17
 
 ### Fixed

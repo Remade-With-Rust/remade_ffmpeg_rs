@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.1...rusty_webp-v0.5.2) - 2026-12-17
+
+### Other
+
+- *(supply-chain)* publisher records for the 0.9.10 family and rusty_alloc 2.7.1
+
 ## [0.5.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.0...rusty_webp-v0.5.1) - 2026-12-17
 
 ### Other
