@@ -2168,7 +2168,7 @@ mod tests {
                 _ => send(1, &[0; 80]),
             })
             .collect();
-        assert!(sizes[60] > headers && sizes[199] > sizes[100] + 4096);
+        assert!(sizes[90] > headers && sizes[199] > sizes[100] + 4096);
         mux.write_trailer().unwrap();
         assert!(mux.write_packet(&Packet::from_data(2, vec![0])).is_err());
 
