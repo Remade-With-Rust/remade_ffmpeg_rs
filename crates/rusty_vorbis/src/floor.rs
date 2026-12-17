@@ -298,7 +298,7 @@ impl Layout {
 /// The level each post is to take: the mean of the target, in decibels, over the stretch the post
 /// shapes, which is from the post before it to the one after. One line's value would carry whatever
 /// the target does there, and jump from block to block with it.
-fn post_levels(target: &[f32], fl: &Floor1, layout: &Layout, m: usize) -> Vec<f32> {
+fn post_levels(target: &[f32], fl: &Floor1, layout: &Layout, m: usize) -> [f32; MAX_POINTS] {
     // Running sums of the logarithm; the target is level over most of its length.
     let mut sums = Vec::with_capacity(m + 1);
     let (mut sum, mut last, mut log) = (0.0f32, f32::NAN, 0.0);
@@ -311,7 +311,7 @@ fn post_levels(target: &[f32], fl: &Floor1, layout: &Layout, m: usize) -> Vec<f3
         sums.push(sum);
     }
     let line = |i: usize| (fl.x_list[layout.order[i]] as usize).min(m - 1);
-    let mut levels = vec![0.0; layout.order.len()];
+    let mut levels = [0.0; MAX_POINTS];
     for (i, &post) in layout.order.iter().enumerate() {
         let from = line(i.saturating_sub(1));
         let to = line((i + 1).min(layout.order.len() - 1)) + 1;
@@ -374,17 +374,18 @@ pub fn fit_and_encode_floor(
     let miss_bits = MISS_BITS * f32::from(fl.multiplier).powi(2) / 4.0;
 
     // Fit each post to the (masking-threshold) target magnitude around it.
-    let target: Vec<i32> = post_levels(target_mag, fl, &layout, m)
-        .iter()
-        .map(|&level| db_index_for(level, fl.multiplier, range).min(range as u32 - 1) as i32)
-        .collect();
+    let levels = post_levels(target_mag, fl, &layout, m);
+    let mut target = [0i32; MAX_POINTS];
+    for (target, &level) in target.iter_mut().zip(&levels[..nposts]) {
+        *target = db_index_for(level, fl.multiplier, range).min(range as u32 - 1) as i32;
+    }
 
     // Incremental differential coding: mirrors compute_amplitude but derives each coded
     // residual from the fit, then commits the reconstructed final_y + step2 flags.
-    let mut floor1_y = vec![0u32; nposts];
-    let mut subclass = vec![0usize; nposts];
-    let mut final_y = vec![0i32; nposts];
-    let mut step2 = vec![false; nposts];
+    let mut floor1_y = [0u32; MAX_POINTS];
+    let mut subclass = [0u8; MAX_POINTS];
+    let mut final_y = [0i32; MAX_POINTS];
+    let mut step2 = [false; MAX_POINTS];
     final_y[0] = target[0];
     final_y[1] = target[1];
     step2[0] = true;
@@ -407,7 +408,7 @@ pub fn fit_and_encode_floor(
         let weight = miss_bits * (hx - lx) as f32 / m as f32;
         let (val, sc) = best_value(codes, target[i], predicted, range, weight);
         floor1_y[i] = val;
-        subclass[i] = sc;
+        subclass[i] = sc as u8;
         if val > 0 {
             step2[li] = true;
             step2[hi_i] = true;
@@ -435,7 +436,7 @@ pub fn fit_and_encode_floor(
             write_entry(bw, &codebooks[fl.class_masterbooks[c] as usize], cval)?;
         }
         for p in 0..cdim {
-            let book = fl.subclass_books[c][subclass[idx + p]];
+            let book = fl.subclass_books[c][usize::from(subclass[idx + p])];
             if book >= 0 {
                 write_entry(bw, &codebooks[book as usize], floor1_y[idx + p])?;
             }
