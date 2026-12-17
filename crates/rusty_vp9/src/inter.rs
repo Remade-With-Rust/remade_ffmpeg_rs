@@ -2152,6 +2152,29 @@ pub fn predict_block(
     avg: bool,
     max: i32,
 ) {
+    predict_block_inline(
+        refp, bx, by, subpel_x, subpel_y, filter, dst, dst_stride, w, h, avg, max,
+    )
+}
+
+/// [`predict_block`] for the decoder's one call site, which would otherwise
+/// pass twelve arguments only to have most of them passed on again.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_block_inline(
+    refp: &RefPlane,
+    bx: i32,
+    by: i32,
+    subpel_x: usize,
+    subpel_y: usize,
+    filter: usize,
+    dst: &mut [u16],
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+    avg: bool,
+    max: i32,
+) {
     let fx = &SUBPEL_FILTERS[filter][subpel_x];
     let fy = &SUBPEL_FILTERS[filter][subpel_y];
 
