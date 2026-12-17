@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.11...rff-format-ogg-v0.10.0) - 2026-12-17
+
+### Added
+
+- *(rusty_vorbis)* [**breaking**] encode mono, and whole files
+
+### Fixed
+
+- *(rff-format-ogg)* Vorbis that is copied, its packet times, and tags
+
 ## [0.9.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.10...rff-format-ogg-v0.9.11) - 2026-12-17
 
 ### Improved

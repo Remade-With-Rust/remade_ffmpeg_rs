@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.42](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.41...rff-cli-v0.4.42) - 2026-12-17
+
+### Added
+
+- audio settings people expect
+
+### Fixed
+
+- *(rff)* ask for an audio copy by an option, not a new field
+
+### Other
+
+- rusty_vorbis 0.5.0 and the audio settings
+
 ## [0.4.41](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.40...rff-cli-v0.4.41) - 2026-12-17
 
 ### Changed

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.11...remade-ffmpeg-v0.10.0) - 2026-12-17
+
+### Added
+
+- *(rusty_vorbis)* encode surround, 3 to 8 channels
+- audio settings people expect
+- *(rusty_vorbis)* [**breaking**] encode mono, and whole files
+
+### Fixed
+
+- *(rff)* ask for an audio copy by an option, not a new field
+
 ## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.9...remade-ffmpeg-v0.9.10) - 2026-12-05
 
 ### Other
