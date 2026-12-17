@@ -50,25 +50,34 @@ pub(crate) struct Block {
 pub(crate) fn plan(channels: &[Vec<f32>]) -> Vec<Block> {
     let energies: Vec<Vec<f32>> = channels.iter().map(|c| step_energies(c)).collect();
     let mut blocks = cut(&attacks(&energies), channels.first().map_or(0, Vec::len));
-    let masked = masked_by_the_past(&energies);
-    for block in blocks.iter_mut().filter(|b| !b.long) {
-        let step = (block.at + SHORT / 2) / STEP;
-        block.coarser += masked.get(step).copied().unwrap_or(0.0);
+    let mut short: Vec<&mut Block> = blocks.iter_mut().filter(|b| !b.long).collect();
+    let steps: Vec<usize> = short.iter().map(|b| (b.at + SHORT / 2) / STEP).collect();
+    for (block, masked) in short.iter_mut().zip(masked_by_the_past(&energies, &steps)) {
+        block.coarser += masked;
     }
     blocks
 }
 
-/// How far each step lies under what the sound before it still masks, in dB.
-fn masked_by_the_past(energies: &[Vec<f32>]) -> Vec<f32> {
+/// How far each of the steps `wanted`, in ascending order, lies under what the sound before it still
+/// masks, in dB. Steps after the end are not masked.
+fn masked_by_the_past(energies: &[Vec<f32>], wanted: &[usize]) -> Vec<f32> {
     let steps = energies.first().map_or(0, Vec::len);
     let fade = 10f32.powf(-FADE / 10.0);
-    let mut masked = 0.0f32;
-    let under = |i: usize| {
-        let energy = energies.iter().map(|e| e[i]).sum::<f32>() + 1e-9 * STEP as f32;
-        masked = energy.max(masked * fade);
-        (10.0 * (masked / energy).log10()).min(MOST_MASKED)
+    let (mut masked, mut next) = (0.0f32, 0);
+    let mut under = |&step: &usize| {
+        let mut energy = masked;
+        while next <= step && next < steps {
+            energy = energies.iter().map(|e| e[next]).sum::<f32>() + 1e-9 * STEP as f32;
+            masked = energy.max(masked * fade);
+            next += 1;
+        }
+        if step < steps {
+            (10.0 * (masked / energy).log10()).min(MOST_MASKED)
+        } else {
+            0.0
+        }
     };
-    (0..steps).map(under).collect()
+    wanted.iter().map(&mut under).collect()
 }
 
 /// Cut `total` samples into blocks around the attacks, given as ascending positions.
@@ -210,10 +219,11 @@ mod tests {
     #[test]
     fn the_past_masks_for_a_while() {
         let energies = [vec![1e-3, 1.0, 1e-3, 1e-3, 1.0, 10.0], vec![0.0; 6]];
-        let masked = masked_by_the_past(&energies);
-        let want = [0.0, 0.0, MOST_MASKED, MOST_MASKED, 0.0, 0.0];
+        let masked = masked_by_the_past(&energies, &[0, 1, 2, 3, 4, 5, 6]);
+        let want = [0.0, 0.0, MOST_MASKED, MOST_MASKED, 0.0, 0.0, 0.0];
         assert_eq!(masked, want);
-        let fading = masked_by_the_past(&[vec![1.0, 0.5, 0.5, 0.5]]);
+        assert_eq!(masked_by_the_past(&energies, &[3, 5]), [MOST_MASKED, 0.0]);
+        let fading = masked_by_the_past(&[vec![1.0, 0.5, 0.5, 0.5]], &[0, 1, 2, 3]);
         assert!(fading[1] > 1.4 && fading[2] < 0.1 && fading[3] == 0.0);
     }
 
