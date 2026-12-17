@@ -66,6 +66,12 @@ pub const FLOOR1_INV_DB: [f32; 256] = [
 
 const RANGES: [i32; 4] = [256, 128, 86, 64];
 
+/// What it costs, in bits, to have a post one step (1.1 dB at the multiplier of 2 both floors use)
+/// from its target, for the share of the block's lines that lies between its neighbours.
+const MISS_BITS: f32 = 3.2;
+/// How many steps from its target a post is tried at.
+const REACH: i32 = 6;
+
 /// Nearest earlier post with x strictly below `x_list[i]` (index, x).
 fn low_neighbor(x_list: &[u32], i: usize) -> (usize, u32) {
     let bound = x_list[i];
@@ -154,26 +160,30 @@ fn can_encode(book: &Codebook, e: u32) -> bool {
     (e as usize) < book.lengths.len() && book.lengths[e as usize] > 0
 }
 
-/// Find the largest `val' <= val` a subclass book of class `c` can encode, and which
-/// subclass carries it. `val' == 0` always works (a `-1` subclass, or entry 0).
-fn fit_val_to_books(fl: &Floor1, codebooks: &[Codebook], c: usize, val: u32) -> (u32, usize) {
+/// For a post of class `c`, by the value to code: the bits of its codeword in the cheapest subclass
+/// that has one, and that subclass. The subclass itself is priced at its index, since the ones for
+/// larger values are the rarer ones. A value no subclass has costs infinity; 0 always works (a `-1`
+/// subclass, or entry 0).
+fn cheapest_codes(fl: &Floor1, codebooks: &[Codebook], c: usize) -> Vec<(f32, u8)> {
+    let range = RANGES[usize::from(fl.multiplier - 1)] as u32;
     let books = &fl.subclass_books[c];
-    let mut v = val;
-    loop {
+    let cost = |value: u32| {
+        let mut best = (if value == 0 { 0.0 } else { f32::INFINITY }, 0);
+        let mut found = false;
         for (sc, &book) in books.iter().enumerate() {
-            if v == 0 {
-                if book < 0 || can_encode(&codebooks[book as usize], 0) {
-                    return (0, sc);
-                }
-            } else if book >= 0 && can_encode(&codebooks[book as usize], v) {
-                return (v, sc);
+            let bits = match usize::try_from(book).ok().map(|b| &codebooks[b]) {
+                None if value == 0 => 0,
+                Some(book) if can_encode(book, value) => book.lengths[value as usize],
+                _ => continue,
+            };
+            let bits = f32::from(bits) + sc as f32;
+            if !found || bits < best.0 {
+                (best, found) = ((bits, sc as u8), true);
             }
         }
-        if v == 0 {
-            return (0, 0);
-        }
-        v -= 1;
-    }
+        best
+    };
+    (0..range).map(cost).collect()
 }
 
 /// Nearest floor post value whose curve amplitude best matches `mag`.
@@ -214,19 +224,28 @@ fn post_classes(fl: &Floor1) -> Vec<usize> {
     classes
 }
 
-/// What follows from a floor's post positions and partitions alone.
+/// What follows from a floor's configuration and its books.
 struct Layout {
-    key: (Vec<u32>, Vec<u8>, Vec<u8>),
+    key: (Vec<u32>, Vec<u8>, Vec<u8>, Vec<u8>),
     /// [`post_classes`].
     classes: Vec<usize>,
     /// Each post's [`low_neighbor`] and [`high_neighbor`].
     neighbors: Vec<((usize, u32), (usize, u32))>,
     /// The posts by ascending position.
     order: Vec<usize>,
+    /// [`cheapest_codes`] of each class.
+    codes: Vec<Vec<(f32, u8)>>,
+}
+
+/// The codeword lengths of the books that code the values of a floor's posts.
+fn value_lengths<'a>(fl: &'a Floor1, codebooks: &'a [Codebook]) -> impl Iterator<Item = u8> + 'a {
+    let books = fl.subclass_books.iter().flatten();
+    let books = books.filter_map(|&b| usize::try_from(b).ok());
+    books.flat_map(|b| codebooks[b].lengths.iter().copied())
 }
 
 impl Layout {
-    fn new(fl: &Floor1) -> Layout {
+    fn new(fl: &Floor1, codebooks: &[Codebook]) -> Layout {
         let x = &fl.x_list[..];
         let mut order: Vec<usize> = (0..x.len()).collect();
         order.sort_by_key(|&i| x[i]);
@@ -235,29 +254,36 @@ impl Layout {
                 x.to_vec(),
                 fl.partition_class.clone(),
                 fl.class_dimensions.clone(),
+                value_lengths(fl, codebooks).collect(),
             ),
             classes: post_classes(fl),
             neighbors: (0..x.len())
                 .map(|i| (low_neighbor(x, i), high_neighbor(x, i)))
                 .collect(),
             order,
+            codes: (0..fl.subclass_books.len())
+                .map(|c| cheapest_codes(fl, codebooks, c))
+                .collect(),
         }
     }
 
     /// The layout of `fl`, kept from the last time it was asked for. A setup has a few floors.
-    fn get(fl: &Floor1) -> Arc<Layout> {
+    fn get(fl: &Floor1, codebooks: &[Codebook]) -> Arc<Layout> {
         const KEEP: usize = 8;
         static RECENT: Mutex<Vec<Arc<Layout>>> = Mutex::new(Vec::new());
         // The list is only ever pushed to and popped from, so a panic elsewhere leaves it usable.
         let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
         let same = |l: &&Arc<Layout>| {
-            let (x, partitions, dims) = &l.key;
-            *x == fl.x_list && *partitions == fl.partition_class && *dims == fl.class_dimensions
+            let (x, partitions, dims, lengths) = &l.key;
+            *x == fl.x_list
+                && *partitions == fl.partition_class
+                && *dims == fl.class_dimensions
+                && value_lengths(fl, codebooks).eq(lengths.iter().copied())
         };
         if let Some(layout) = recent.iter().find(same) {
             return Arc::clone(layout);
         }
-        let layout = Arc::new(Layout::new(fl));
+        let layout = Arc::new(Layout::new(fl, codebooks));
         if recent.len() == KEEP {
             recent.remove(0);
         }
@@ -303,7 +329,7 @@ pub fn fit_and_encode_floor(
     let range = RANGES[(fl.multiplier - 1) as usize];
     let b = 32 - (range as u32 - 1).leading_zeros();
     let nposts = fl.x_list.len();
-    let layout = Layout::get(fl);
+    let layout = Layout::get(fl, codebooks);
 
     // Fit each post to the (masking-threshold) target magnitude around it.
     let target: Vec<i32> = post_levels(target_mag, fl, &layout, m)
@@ -333,8 +359,22 @@ pub fn fit_and_encode_floor(
             final_y[hi_i] as u32,
             fl.x_list[i],
         ) as i32;
-        let raw = encode_val(target[i], predicted, range);
-        let (val, sc) = fit_val_to_books(fl, codebooks, layout.classes[i], raw);
+        // The value to code is the one whose bits and miss cost the least together. A post that
+        // lies near the line through its neighbours is often best left there.
+        let codes = &layout.codes[layout.classes[i]];
+        let weight = MISS_BITS * (hx - lx) as f32 / m as f32;
+        let mut best = f32::INFINITY;
+        let (mut val, mut sc) = (0, 0);
+        let near = (target[i] - REACH).max(0)..=(target[i] + REACH).min(range - 1);
+        for post in std::iter::once(predicted.clamp(0, range - 1)).chain(near) {
+            let coded = encode_val(post, predicted, range);
+            let (bits, subclass) = codes[coded as usize];
+            let miss = (post - target[i]) as f32;
+            let cost = bits + weight * miss * miss;
+            if cost < best {
+                (best, val, sc) = (cost, coded, usize::from(subclass));
+            }
+        }
         floor1_y[i] = val;
         subclass[i] = sc;
         if val > 0 {
