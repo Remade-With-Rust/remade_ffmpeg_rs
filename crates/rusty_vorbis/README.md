@@ -9,8 +9,8 @@ permissive license.
 
 - **Fast.** On one core it decodes at about 2,600× real time, twice as fast as symphonia, and
   encodes 1.9–3.5× as fast as libvorbis.
-- **Good quality per bit.** Files are about the size of libvorbis's for the same quality, in mono
-  and stereo, from 8 kHz speech to 96 kHz music.
+- **Good quality per bit.** Files are about the size of libvorbis's for the same quality, from mono
+  speech at 8 kHz to 7.1 surround.
 - **Safe on untrusted input.** Damaged packets return an error, never a panic, and headers cannot
   claim unbounded memory.
 - **Free to ship.** Vorbis is royalty-free.
@@ -49,7 +49,7 @@ fn main() -> Result<(), Error> {
 
 `-q` means about what it does in libvorbis; `bitrate_bps` aims for an average bitrate instead. Files
 decode to exactly the samples that went in.
-Surround is not encoded yet.
+Up to 8 channels are encoded, in Vorbis order.
 
 ## Decode
 
@@ -89,8 +89,8 @@ Bitrate for the PEAQ score libvorbis has at `-q 3`, as a multiple of its own:
 | Mono | 0.98× | 1.03× | 1.00× | 0.95× | 0.96× | 0.98× |
 | Stereo | 0.97× | 1.05× | 1.11× | 1.08× | 1.07× | 1.17× |
 
-Choose libvorbis for surround, or where every bit counts in stereo: nearer to transparent, at its
-`-q 4`, we need 22% more. Clips and method are in the
+Surround at 48 kHz takes 0.96–1.08×, depending on the layout. Choose libvorbis where every bit
+counts in stereo: nearer to transparent, at its `-q 4`, we need 22% more. Clips and method are in the
 [benchmarks](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/docs/benchmarks.md#vorbis).
 
 ## Reliability

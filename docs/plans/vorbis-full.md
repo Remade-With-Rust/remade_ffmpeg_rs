@@ -6,7 +6,8 @@
 bitrate at its `-q 3`, and files in Ogg, MKV and WebM decode to exactly the samples that went in,
 in our decoder and in FFmpeg. Phase 2 is done, in 0.4.0: for libvorbis's score at `-q 3` we need
 0.96× its bitrate at 48 kHz in mono and 1.07× in stereo, and 0.85–1.11× at 8 to 32 kHz. The tables
-below are as they stood before both. Phase 3 is done too, in 0.5.0 and the family release after it.
+below are as they stood before both. Phase 3 is done too, in 0.5.0 and the family release after it,
+and phase 4 in 0.6.0: 0.96× in 5.1 and 1.02× in 7.1.
 
 **Goal:** anyone can give our Vorbis encoder any ordinary audio and get a complete, correctly
 tagged file, within about 10% of libvorbis's bitrate at the same quality.
@@ -143,7 +144,12 @@ our tags back.
 
 Items 2 to 6 also help other codecs, so they ship in the family release.
 
-### Phase 4: surround
+### Phase 4: surround (done)
+
+What turned out differently: coding left and right as pairs was to be the gain, and it is a loss.
+Channels coded one by one take 10 to 30% less for the same score from about ODG −1 up. So each is
+coded like mono, with no tables of their own, and the LFE like the rest. Left over: real surround
+recordings, since ours are put together from stereo clips.
 
 1. Reorder input channels to Vorbis order (5.1 is FL C FR RL RR LFE). The decoder has the reverse.
 2. Add table sets for 3 to 8 channels: pair left with right, front and rear, and code the centre
@@ -158,6 +164,13 @@ Items 2 to 6 also help other codecs, so they ship in the family release.
 PEAQ compares one or two channels, so score surround by channel pair, and on a stereo downmix.
 
 ### Phase 5: hard content
+
+**Found during phase 4, and to be tried first:** left and right of *stereo* coded one by one, for the
+same score from ODG −0.5 to −0.05, take 17 to 42% less on applause and 7 to 36% less on piano, our two
+weakest, and 36 to 70% more on voices. A packet can say which it is by its mode, so the encoder can
+choose block by block. The experiment is on the branch `exp/vorbis-pair-or-solo`. Surround would gain
+from the same choice where its channels are alike.
+
 
 1. Find where the bits go on applause and piano before changing anything, by stage, against
    libvorbis.
