@@ -9,8 +9,8 @@ dependencies, and a permissive license.
 
 - **Decodes at about 2,600× real time on one core**, about twice as fast as
   symphonia and nearly five times as fast as lewton.
-- **The first permissively licensed Vorbis encoder in Rust.** At matched quality
-  on music it encodes about twice as fast as libvorbis.
+- **The first permissively licensed Vorbis encoder in Rust.** It encodes 1.9–3.5× as
+  fast as libvorbis on one core, at about the same size and quality.
 - **Safe on untrusted input.** Damaged packets return an error, never a panic,
   and headers cannot claim unbounded memory.
 - **Free to ship.** Apache-2.0, and Vorbis itself is royalty-free.
@@ -21,12 +21,9 @@ cargo add rusty_vorbis
 
 ## Performance
 
-The corpus is four 60-second stereo clips at 44.1 kHz: guitar, piano, vocals and
-applause.
-
 ### Decode
 
-One core, files made by libvorbis:
+One core, on four 60-second stereo files made by libvorbis:
 
 | Speed against | `-q 3` | `-q 5` | `-q 8` |
 |---|---:|---:|---:|
@@ -37,23 +34,25 @@ One core, files made by libvorbis:
 
 ### Encode
 
-One core against libvorbis at `-q 3`, with our `-q` set so that the PEAQ score is
-about equal or better:
+`-q` means about what it does in libvorbis. Averages over 14 stereo clips of music,
+speech and applause:
 
-| Clip | Speed against libvorbis | Times real time | Bitrate, ours / libvorbis |
-|---|---:|---:|---:|
-| Guitar | **2.1×** | 127× | 202 / 117 kbps |
-| Piano | **2.2×** | 168× | 159 / 96 kbps |
-| Vocals | **2.2×** | 143× | 113 / 88 kbps |
+| `-q` | Bitrate, ours / libvorbis | PEAQ score, ours / libvorbis |
+|---:|---:|---:|
+| 1 | 83 / 74 kbps | **−0.73** / −1.03 |
+| 3 (default) | 110 / 103 kbps | **−0.20** / −0.34 |
+| 5 | 144 / 147 kbps | −0.08 / −0.05 |
 
-With more cores the encoder works on many blocks at once; libvorbis uses one core
-per stream.
+PEAQ scores run from 0, no audible difference, down to −4.
 
-**When to choose libvorbis instead:** it still gives better quality per bit. We
-need 1.3–1.7× its bitrate for the same score on music. Dense noise is harder:
-on applause our highest setting does not reach libvorbis at `-q 3`. Our `-q` values
-also produce much smaller files than libvorbis's, so choose them by ear or by
-bitrate. For music at PEAQ scores near transparent, use `-q 8` to `-q 10`.
+On one core at `-q 3`, encoding is **1.9–3.5× as fast as libvorbis**, or 140–310× real time.
+With more cores the encoder works on many blocks at once; libvorbis uses one core per
+stream.
+
+**When to choose libvorbis instead:** when every bit counts. For the same score we need
+about 4% more than libvorbis at `-q 2`, 8% more at `-q 3` and 22% more at `-q 4`, where
+both are close to transparent. At `-q 3`, speech and singing take fewer bits than
+libvorbis, applause and solo piano more.
 
 <details>
 <summary>How this was measured</summary>
@@ -64,8 +63,8 @@ symphonia and lewton in all 24 of every cell, and two runs of our own decoder
 agreed within 4%. FFmpeg was timed as a process, less its time to copy the stream
 without decoding, over 9 rounds. Encoding was timed over 15 rounds, with
 libvorbis run through FFmpeg and FFmpeg's own input and output subtracted.
-Quality is PEAQ, averaged over both channels of a 10-second excerpt. System: WSL 2,
-December 2026.
+Quality is PEAQ on 10-second clips, averaged over both channels; four of the 14 clips
+were kept aside while the encoder was tuned. System: WSL 2, December 2026.
 
 </details>
 
@@ -85,7 +84,7 @@ fn main() -> Result<(), Error> {
         .collect();
 
     let mut enc = VorbisEncoder::new(VorbisEncoderConfig {
-        quality: quality01_from_vorbis_q(4.0), // the Vorbis `-q:a` scale, −1..=10
+        quality: quality01_from_vorbis_q(3.0), // the Vorbis `-q:a` scale, −1..=10
         ..VorbisEncoderConfig::default()
     });
     enc.push_pcm_f32(&pcm, 2, sr)?; // also: push_pcm_s16 for i16 input
@@ -106,9 +105,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Feed samples with `push_pcm_f32` or `push_pcm_s16`, then pull packets.
+The encoder takes stereo at any sample rate; it is tuned at 44.1 kHz. Feed samples with
+`push_pcm_f32` or `push_pcm_s16`, then pull packets.
 `Err(Error::Again)` asks for more input, and `Err(Error::Eof)` means everything has
-been delivered.
+been delivered. The first 1,024 samples (23 ms at 44.1 kHz) only start the overlap and are
+not heard, so put that much silence in front if the very start matters.
 
 ## Decode
 

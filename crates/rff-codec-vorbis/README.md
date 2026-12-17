@@ -10,8 +10,8 @@ engine to the rff codec registry. No C, no FFI, royalty-free.
 
 - **Decode:** at about 2,600× real time on one core, with FFmpeg's channel
   order, frame counts and end trimming.
-- **Encode:** `-q:a 0` to `-q:a 10`, about twice as fast as libvorbis per core at
-  matched quality on music. libvorbis still needs fewer bits for that quality.
+- **Encode:** stereo, `-q:a -1` to `-q:a 10` on libvorbis's scale, 1.9–3.5× as fast as
+  libvorbis per core at about the same size and quality.
 
 [`rusty_vorbis`](https://crates.io/crates/rusty_vorbis) has the benchmarks and how they
 were made.

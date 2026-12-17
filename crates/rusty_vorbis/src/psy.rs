@@ -38,11 +38,11 @@ pub(crate) fn tune() -> &'static PsyTune {
     T.get_or_init(|| PsyTune {
         smr_base: envf("VORBIS_SMR_BASE", 6.0),
         smr_tonal: envf("VORBIS_SMR_TONAL", 18.0),
-        spread_up: envf("VORBIS_SPREAD_UP", -10.0),
+        spread_up: envf("VORBIS_SPREAD_UP", -14.5),
         spread_dn: envf("VORBIS_SPREAD_DN", -27.0),
         q_scale: envf("VORBIS_Q_SCALE", 30.0),
-        ceil: envf("VORBIS_CEIL", 0.5),
-        nfloor: envf("VORBIS_NFLOOR", 1.0e-4),
+        ceil: envf("VORBIS_CEIL", 2.0),
+        nfloor: envf("VORBIS_NFLOOR", 1.0e-5),
         ath_tilt: envf("VORBIS_ATH_TILT", 60.0),
         ps_gate: envf("VORBIS_PS_GATE", 0.55),
         ps_hz: envf("VORBIS_PS_HZ", 5500.0),
@@ -72,6 +72,11 @@ struct Bands {
     bark: Vec<f32>,
     /// How far each band's noise floor sits above the one at DC (the crude ATH), as a factor.
     ath: Vec<f32>,
+    /// What to divide a band's threshold by for the lines it has: wide bands sum up more energy,
+    /// but each of their lines is masked by little more.
+    width: Vec<f32>,
+    /// [`stereo_limit`] of every [`STEREO_STEP`] lines.
+    stereo: Vec<f32>,
     /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
     spread: Vec<f32>,
 }
@@ -107,6 +112,13 @@ impl Bands {
             key: (m, sample_rate, quality.to_bits()),
             spread: bark.iter().flat_map(|&from| masker(from)).collect(),
             bark,
+            stereo: (0..m.div_ceil(STEREO_STEP))
+                .map(|i| stereo_limit((i * STEREO_STEP) as f32 * bin_hz, quality))
+                .collect(),
+            width: start
+                .windows(2)
+                .map(|w| ((w[1] - w[0]) as f32).powf(0.2))
+                .collect(),
             ath: start.windows(2).map(|w| tilt(centre(w))).collect(),
             start,
         }
@@ -135,50 +147,52 @@ impl Bands {
 /// Per-bin masking threshold (magnitude) for one channel's `m` MDCT coefficients.
 /// `quality` in [0, 1] shifts the threshold (higher = lower threshold = more bits).
 pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f32> {
+    threshold(spectrum, sample_rate, quality, 0.0)
+}
+
+/// [`masking_curve`], raised by `coarser` dB (but never over the sound itself).
+pub(crate) fn threshold(
+    spectrum: &[f32],
+    sample_rate: u32,
+    quality: f32,
+    coarser: f32,
+) -> Vec<f32> {
+    /// Decibels in a factor of e.
+    const DB: f32 = 10.0 * std::f32::consts::LOG10_E;
     let m = spectrum.len();
     let bands = Bands::get(m, sample_rate, quality);
     let band_start = &bands.start;
     let nb = bands.bark.len();
 
     // Per-band energy and tonality (from spectral flatness).
-    let mut energy = vec![0.0f32; nb];
-    let mut tonal = vec![0.0f32; nb];
-    for b in 0..nb {
-        let (s, e) = (band_start[b], band_start[b + 1]);
-        let cnt = (e - s).max(1) as f32;
-        let mut sum = 0.0f32;
-        let mut logsum = 0.0f32;
-        for &x in &spectrum[s..e] {
-            let p = x * x + 1e-12;
-            sum += p;
-            logsum += p.ln();
-        }
-        energy[b] = sum;
-        // Spectral flatness (geo/arith mean): ~1 = noise-like, ~0 = tonal.
-        let geo = (logsum / cnt).exp();
-        let arith = sum / cnt + 1e-20;
-        let sfm_db = 10.0 * (geo / arith).clamp(1e-10, 1.0).log10();
-        tonal[b] = (sfm_db / -60.0).clamp(0.0, 1.0);
-    }
+    let mut powers = vec![(0.0f32, 0.0f32); nb];
+    crate::kernels::powers(spectrum, band_start, &mut powers);
+    let tonal = |b: usize| {
+        let (sum, logsum) = powers[b];
+        let cnt = (band_start[b + 1] - band_start[b]) as f32;
+        // Spectral flatness in dB (geo/arith mean): ~0 = noise-like, -60 and less = tonal.
+        let flatness = logsum / cnt - (sum / cnt + 1e-20).ln();
+        (flatness * (DB / -60.0)).clamp(0.0, 1.0)
+    };
 
     // Spread + threshold per band. Tonal bands get a deeper mask (coded more precisely);
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
     let t = tune();
-    let q_db = (quality - 0.5) * t.q_scale;
+    let q_db = (quality - 0.5) * t.q_scale - coarser;
     // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
     // order, but a row of bands per step.
     let mut thr = vec![0.0f32; nb];
-    for (&e, row) in energy.iter().zip(bands.spread.chunks_exact(nb)) {
+    for (&(e, _), row) in powers.iter().zip(bands.spread.chunks_exact(nb)) {
         for (sum, &s) in thr.iter_mut().zip(row) {
             *sum += e * s;
         }
     }
-    for i in 0..nb {
-        let spread = thr[i];
+    for (i, thr) in thr.iter_mut().enumerate() {
+        let spread = *thr;
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
-        let offset_db = (t.smr_base + tonal[i] * t.smr_tonal + q_db).max(0.0);
-        thr[i] = spread * 10f32.powf(-offset_db / 10.0);
+        let offset_db = (t.smr_base + tonal(i) * t.smr_tonal + q_db).max(0.0);
+        *thr = spread * 10f32.powf(-offset_db / 10.0) / bands.width[i];
     }
 
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a
@@ -187,13 +201,11 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
     let peak = crate::kernels::peak(spectrum);
     let noise_floor = peak * t.nfloor;
     let ceiling = peak * t.ceil;
-    let mut out = vec![noise_floor; m];
+    let mut out = Vec::with_capacity(m);
     for b in 0..nb {
         let nf_b = noise_floor * bands.ath[b];
         let tv = thr[b].max(0.0).sqrt().clamp(nf_b, ceiling.max(nf_b));
-        for o in out[band_start[b]..band_start[b + 1]].iter_mut() {
-            *o = tv;
-        }
+        out.resize(band_start[b + 1], tv);
     }
     out
 }
@@ -202,8 +214,35 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
 /// (higher quality → less rate pressure). Paired with the masking threshold's `quality`
 /// shift, this gives one `-q` knob two coordinated effects.
 pub fn lambda_for_quality(q01: f32) -> f32 {
-    // 0.15 at q=0.5, ~0.04 at q=1, ~0.6 at q=0.
-    0.15 * 2f32.powf((0.5 - q01) * 4.0)
+    // 0.1 at q=0.5, ~0.025 at q=1, ~0.4 at q=0.
+    0.1 * 2f32.powf((0.5 - q01) * 4.0)
+}
+
+/// Lines that share a limit for merging the channels.
+pub(crate) const STEREO_STEP: usize = 16;
+
+/// The [`stereo_limit`] of every [`STEREO_STEP`] lines of a block with `m`.
+pub(crate) struct StereoLimits(Arc<Bands>);
+
+impl StereoLimits {
+    pub(crate) fn new(m: usize, sample_rate: u32, quality: f32) -> StereoLimits {
+        StereoLimits(Bands::get(m, sample_rate, quality))
+    }
+
+    pub(crate) fn get(&self) -> &[f32] {
+        &self.0.stereo
+    }
+}
+
+/// How far over the floor both channels of a line can be and still be coded as one value: under the
+/// floor at the bottom of the spectrum, where the ear places sounds by their phase, up to three
+/// times it from 6 kHz on, and less of both at high quality.
+pub(crate) fn stereo_limit(hz: f32, quality: f32) -> f32 {
+    const LOW: (f32, f32) = (1000.0, 0.9);
+    const HIGH: (f32, f32) = (6000.0, 3.0);
+    let octaves = (hz.max(LOW.0) / LOW.0).log2() / (HIGH.0 / LOW.0).log2();
+    let limit = LOW.1 + (HIGH.1 - LOW.1) * octaves.min(1.0);
+    limit * (1.0 - 1.5 * (quality - 0.7)).max(0.0)
 }
 
 /// Point-stereo cutoff bin: above this frequency the coupling angle is collapsed to a point
@@ -211,6 +250,7 @@ pub fn lambda_for_quality(q01: f32) -> f32 {
 /// already-masked content saves nothing), so it is a genuine quality/rate trade reserved for
 /// **low bitrate**: active only below q 0.5 with an aggressive ~6–9 kHz cutoff, and off (full
 /// stereo preserved) at normal/high quality. A no-op for correlated stereo (angle already ~0).
+#[deprecated(note = "the encoder merges the channels line by line, by level")]
 pub fn point_stereo_bin(quality: f32, m: usize, sample_rate: u32) -> usize {
     let t = tune();
     if quality >= t.ps_gate {

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.1.7...rusty_vorbis-v0.2.0) - 2026-12-17
+
+### Changed
+
+- **Files from the same `-q` are larger and sound much better.** `-q` now means about what it
+  does in libvorbis. `-q 3` used to give about 30 kbps and audible damage; it gives about
+  110 kbps now. For files as small as before, use a lower `-q`; `-q -1` is the smallest.
+- The default is `-q 3`, as in `oggenc` and FFmpeg. It used to give about 60 kbps.
+- `VorbisEncoderConfig::quality` goes up to 1.36 (`-q 10`). Take it from
+  `quality01_from_vorbis_q`.
+- `psy::point_stereo_bin` is deprecated; the encoder no longer uses it.
+
+### Improved
+
+- The encoder needs about 1.04-1.2x the bitrate of libvorbis for the same PEAQ score. It
+  used to need about 1.4-1.5x.
+- Encoding to the same quality is 1.15-1.50x faster than 0.1.7 on one core.
+- Silent blocks take one byte.
+
+### Fixed
+
+- A sample that is NaN or infinite no longer makes the encoder panic. It counts as silence.
+
 ## [0.1.7](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.1.6...rusty_vorbis-v0.1.7) - 2026-12-17
 
 ### Other

@@ -64,7 +64,7 @@ ffmpeg -threads 1 -benchmark -stream_loop 49 \
 ## Vorbis
 
 Measured December 2026 under WSL 2. The corpus is four 60-second stereo clips at
-44.1 kHz: guitar, piano, vocals and applause. Everything ran on one pinned core with
+44.1 kHz: guitar, piano, vocals and applause (encoding has its own, below). Everything ran on one pinned core with
 the programs interleaved.
 
 ### Decode
@@ -91,33 +91,61 @@ the stream without decoding, over 9 rounds.
 
 ### Encode
 
-The same `-q` means different things to the two encoders: ours writes 27 to 64 kbps at
-`-q 3`, libvorbis 88 to 155. So the comparison holds quality, not `-q`. libvorbis ran at
-`-q 3` through FFmpeg, with FFmpeg's input and output subtracted; 15 rounds, and ours was
-faster in all 15 of each row.
+Version 0.2, December 2026, on 14 stereo clips of 10 seconds at 44.1 kHz. Ten were used to
+tune the encoder; guitar 2, vocals 2, piano 2 and live were not. Each cell is the bitrate in
+kbps and the ODG: PEAQ's score, from about 0 (no audible difference) down to −4, averaged over both
+channels.
 
-| Clip | Our `-q` | Ours, ms | libvorbis, ms | Speed | kbps, ours / libvorbis | ODG, ours / libvorbis |
+| Clip | `-q 1` ours | libvorbis | `-q 3` ours | libvorbis | `-q 5` ours | libvorbis |
 |---|---:|---:|---:|---:|---:|---:|
-| guitar | 10 | 473 | 963 | 2.06× | 202 / 117 | −0.16 / −0.24 |
-| piano | 10 | 357 | 790 | 2.21× | 159 / 96 | −0.18 / −0.22 |
-| vocals | 8 | 419 | 906 | 2.19× | 113 / 88 | −0.29 / −0.30 |
-| applause | 10 | 635 | 1,163 | 1.82× | 297 / 155 | −0.96 / −0.20 (not matched) |
+| guitar | 91 / −0.45 | 81 / −0.62 | 122 / −0.26 | 113 / −0.24 | 164 / −0.14 | 156 / −0.05 |
+| guitar 2 | 83 / −1.32 | 68 / −2.21 | 106 / −0.47 | 103 / −0.48 | 136 / −0.18 | 147 / −0.05 |
+| guitar 3 | 91 / −0.38 | 81 / −0.55 | 122 / −0.21 | 116 / −0.19 | 162 / −0.10 | 159 / −0.03 |
+| piano | 78 / −0.92 | 63 / −1.22 | 109 / −0.22 | 97 / −0.22 | 140 / −0.07 | 140 / 0.08 |
+| piano 2 | 78 / −0.95 | 63 / −1.16 | 111 / −0.21 | 96 / −0.20 | 144 / −0.09 | 139 / 0.07 |
+| piano 3 | 77 / −1.03 | 63 / −1.34 | 110 / −0.24 | 96 / −0.22 | 144 / −0.07 | 138 / 0.07 |
+| vocals | 78 / −0.33 | 65 / −0.81 | 103 / −0.11 | 87 / −0.30 | 135 / −0.03 | 122 / −0.10 |
+| vocals 2 | 79 / −0.31 | 65 / −0.78 | 103 / −0.10 | 87 / −0.29 | 134 / −0.03 | 122 / −0.09 |
+| vocals 3 | 77 / −0.45 | 65 / −1.49 | 101 / −0.10 | 89 / −0.32 | 130 / −0.02 | 126 / −0.05 |
+| rock | 105 / −0.37 | 73 / −1.40 | 139 / −0.20 | 108 / −0.28 | 194 / −0.07 | 164 / −0.05 |
+| loud | 87 / 0.02 | 65 / −0.28 | 109 / 0.10 | 78 / −0.12 | 132 / 0.07 | 101 / −0.01 |
+| live | 99 / −0.51 | 124 / −0.28 | 128 / −0.27 | 170 / −0.12 | 169 / −0.15 | 249 / −0.02 |
+| applause | 92 / −1.13 | 114 / −0.36 | 119 / −0.48 | 155 / −0.20 | 161 / −0.31 | 234 / −0.10 |
+| speech | 51 / −2.08 | 44 / −1.90 | 61 / −0.09 | 54 / −1.59 | 74 / 0.09 | 68 / −0.30 |
+| **mean** | 83 / −0.73 | 74 / −1.03 | 110 / −0.20 | 103 / −0.34 | 144 / −0.08 | 147 / −0.05 |
 
-ODG is PEAQ's score, from 0 (no audible difference) down to −4, averaged over both
-channels of a 10-second excerpt.
+Bitrate needed for the score libvorbis has at a given `-q`, as a multiple of its own:
 
-**libvorbis gives better quality per bit.** At about the same bitrate:
+| libvorbis `-q` | Its mean ODG | Version 0.2 | Range over clips | Version 0.1 |
+|---:|---:|---:|---:|---:|
+| 2 | −0.58 | **1.04×** | 0.94–1.33 | 1.46× |
+| 3 | −0.34 | **1.08×** | 0.92–1.42 | 1.41× |
+| 4 | −0.21 | **1.22×** | 0.89–1.89 | 1.37× |
 
-| Clip | Ours | libvorbis |
-|---|---|---|
-| guitar | −0.86 at 107 kbps | −0.38 at 99 kbps |
-| piano | −0.77 at 111 kbps | −0.04 at 114 kbps |
-| vocals | −0.91 at 81 kbps | −0.30 at 87 kbps |
-| applause | −2.06 at 146 kbps | −0.20 at 153 kbps |
+These are geometric means. The clip "loud" is left out, since every setting of ours scores
+better on it than libvorbis at `-q 4`. Version 0.1 is averaged over the clips where it
+reached the score at all: 12, 10 and 7 of 14. Above about −0.2 the differences are too small
+to hear, and a small change in score is a large one in bitrate.
+
+Speed on one core, both at `-q 3`. libvorbis ran through FFmpeg, with FFmpeg's input and
+output subtracted; the fastest of 15 interleaved rounds each. Ours was faster in
+all 15 on every clip.
+
+| Clip | Ours, ms | libvorbis, ms | Speed | Times real time |
+|---|---:|---:|---:|---:|
+| guitar | 60 | 127 | 2.13× | 167× |
+| guitar 2 | 48 | 124 | 2.59× | 209× |
+| piano | 43 | 122 | 2.83× | 233× |
+| piano 2 | 46 | 123 | 2.68× | 217× |
+| vocals | 55 | 119 | 2.17× | 183× |
+| vocals 2 | 54 | 121 | 2.25× | 185× |
+| rock | 67 | 128 | 1.91× | 150× |
+| live | 71 | 170 | 2.41× | 141× |
+| applause | 64 | 159 | 2.48× | 156× |
+| speech | 32 | 111 | 3.45× | 311× |
 
 On several cores our encoder works on many blocks at once, which libvorbis does not do
-for one stream. An earlier run measured 5.2× at about 140 kbps on 24 cores; it has not
-been repeated since the encoder became faster.
+for one stream.
 
 The PEAQ tools are in `tools/quality/` (`setup_peaq.py`, `peaq_align.py`).
 

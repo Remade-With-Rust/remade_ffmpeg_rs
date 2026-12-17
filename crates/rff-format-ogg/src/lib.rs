@@ -41,7 +41,8 @@
 //! on the final packet of the EOS page: decoders trim the stream's end padding
 //! from those, as FFmpeg and libvorbis do.
 //!
-//! The muxer writes one packet per page (`OpusHead`, `OpusTags`, then audio).
+//! The muxer gives each codec header its own page, then fills pages of about 4 KB with audio
+//! packets, as libogg does.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -520,28 +521,94 @@ fn is_flac_frame(p: &[u8]) -> bool {
 
 const SERIAL: u32 = 1;
 
-/// Append one Ogg page wrapping a single `packet` (CRC computed over the page).
-fn write_page(out: &mut Vec<u8>, header_type: u8, granule: u64, seq: u32, packet: &[u8]) {
-    let full = packet.len() / 255;
-    let last = (packet.len() % 255) as u8;
-    let num_segments = full + 1;
+/// A page is sent once it holds this many bytes, or this many packets (a second of Opus).
+const PAGE_BYTES: usize = 4096;
+const PAGE_PACKETS: usize = 50;
 
-    let start = out.len();
-    out.extend_from_slice(b"OggS");
-    out.push(0); // version
-    out.push(header_type);
-    out.extend_from_slice(&granule.to_le_bytes());
-    out.extend_from_slice(&SERIAL.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    let crc_at = out.len();
-    out.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
-    out.push(num_segments as u8);
-    out.extend(std::iter::repeat_n(255, full));
-    out.push(last);
-    out.extend_from_slice(packet);
+/// Lays packets out as the pages of one logical stream.
+struct PageWriter<'a> {
+    out: &'a mut Vec<u8>,
+    seq: u32,
+    /// The page being filled: its lacing values, its body, and how many packets end on it.
+    laces: Vec<u8>,
+    body: Vec<u8>,
+    ended: usize,
+    /// The granule position after the last packet that ends on it.
+    granule: u64,
+    /// It starts with the rest of a packet from the page before.
+    continued: bool,
+}
 
-    let crc = ogg_crc32(&out[start..]);
-    out[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+impl<'a> PageWriter<'a> {
+    fn new(out: &'a mut Vec<u8>) -> PageWriter<'a> {
+        PageWriter {
+            out,
+            seq: 0,
+            laces: Vec::new(),
+            body: Vec::new(),
+            ended: 0,
+            granule: 0,
+            continued: false,
+        }
+    }
+
+    /// Add a packet after which the stream stands at `granule`.
+    fn packet(&mut self, packet: &[u8], granule: u64) {
+        if self.body.len() >= PAGE_BYTES || self.ended >= PAGE_PACKETS {
+            self.flush(false);
+        }
+        // A packet ends with a lace below 255, which is 0 if its length is a multiple of 255.
+        let whole = packet.chunks_exact(255);
+        let rest = whole.remainder();
+        for segment in whole.chain([rest]) {
+            if self.laces.len() == 255 {
+                self.flush(false);
+                self.continued = segment.as_ptr() != packet.as_ptr();
+            }
+            self.laces.push(segment.len() as u8);
+            self.body.extend_from_slice(segment);
+        }
+        self.ended += 1;
+        self.granule = granule;
+    }
+
+    /// Send the page, `last` being the end of the stream.
+    fn flush(&mut self, last: bool) {
+        if self.laces.is_empty() {
+            return;
+        }
+        let mut flags = 0;
+        for (on, flag) in [
+            (self.continued, FLAG_CONTINUED),
+            (self.seq == 0, FLAG_BOS),
+            (last, FLAG_EOS),
+        ] {
+            flags |= if on { flag } else { 0 };
+        }
+        let granule = if self.ended > 0 {
+            self.granule
+        } else {
+            u64::MAX
+        };
+        let start = self.out.len();
+        self.out.extend_from_slice(b"OggS");
+        self.out.extend_from_slice(&[0, flags]); // version, flags
+        self.out.extend_from_slice(&granule.to_le_bytes());
+        self.out.extend_from_slice(&SERIAL.to_le_bytes());
+        self.out.extend_from_slice(&self.seq.to_le_bytes());
+        self.out.extend_from_slice(&[0; 4]); // CRC, below
+        self.out.push(self.laces.len() as u8);
+        self.out.extend_from_slice(&self.laces);
+        self.out.extend_from_slice(&self.body);
+        let crc = ogg_crc32(&self.out[start..]);
+        self.out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+
+        self.seq += 1;
+        self.laces.clear();
+        self.body.clear();
+        self.ended = 0;
+        self.continued = false;
+    }
 }
 
 fn opus_head(channels: u8, sample_rate: u32) -> Vec<u8> {
@@ -897,18 +964,18 @@ impl Muxer for OggMuxer {
 }
 
 impl OggMuxer {
-    /// Opus: synthesize OpusHead + OpusTags, then one audio packet per page (48 kHz
+    /// Opus: synthesize OpusHead + OpusTags, then the audio packets (48 kHz
     /// granule, 960 samples per 20 ms frame).
     fn write_opus(&self, out: &mut Vec<u8>) {
-        write_page(out, 0x02, 0, 0, &opus_head(self.channels, self.sample_rate));
-        write_page(out, 0x00, 0, 1, &opus_tags());
-        let mut granule: u64 = 0;
-        let last = self.packets.len().saturating_sub(1);
-        for (i, packet) in self.packets.iter().enumerate() {
-            granule += 960;
-            let header_type = if i == last { 0x04 } else { 0x00 };
-            write_page(out, header_type, granule, (i + 2) as u32, packet);
+        let mut pages = PageWriter::new(out);
+        for header in [opus_head(self.channels, self.sample_rate), opus_tags()] {
+            pages.packet(&header, 0);
+            pages.flush(false);
         }
+        for (i, packet) in self.packets.iter().enumerate() {
+            pages.packet(packet, 960 * (i as u64 + 1));
+        }
+        pages.flush(true);
     }
 
     /// Vorbis: the encoder emits its three setup headers (ident/comment/setup) as the first
@@ -917,22 +984,18 @@ impl OggMuxer {
     /// long blocks, where the encoder does not say). The demuxer likewise treats the first 3 as
     /// headers.
     fn write_vorbis(&self, out: &mut Vec<u8>) {
-        let nheaders = 3.min(self.packets.len());
-        for (i, h) in self.packets[..nheaders].iter().enumerate() {
-            let htype = if i == 0 { 0x02 } else { 0x00 }; // BOS on the ident header
-            write_page(out, htype, 0, i as u32, h);
+        let (headers, audio) = self.packets.split_at(3.min(self.packets.len()));
+        let mut pages = PageWriter::new(out);
+        for header in headers {
+            pages.packet(header, 0);
+            pages.flush(false);
         }
-        let audio = &self.packets[nheaders..];
-        let last = audio.len().saturating_sub(1);
         let mut granule: u64 = 0;
-        for (i, packet) in audio.iter().enumerate() {
-            granule += match self.durations[nheaders + i] {
-                d if d > 0 => d as u64,
-                _ => 1024,
-            };
-            let header_type = if i == last { 0x04 } else { 0x00 }; // EOS on last
-            write_page(out, header_type, granule, (nheaders + i) as u32, packet);
+        for (packet, &duration) in audio.iter().zip(&self.durations[headers.len()..]) {
+            granule += if duration > 0 { duration as u64 } else { 1024 };
+            pages.packet(packet, granule);
         }
+        pages.flush(true);
     }
 }
 
@@ -1680,6 +1743,61 @@ mod tests {
         assert!(matches!(dem.read_packet(), Err(Error::Eof)));
     }
 
+    /// Small packets share pages, long ones run over several, and every page says where the last
+    /// packet that ends on it ends.
+    #[test]
+    fn pages_are_filled_and_packets_continue() {
+        let sizes = (0..400).map(|i| match i % 100 {
+            7 => 255 * (i / 10),
+            50 => 70_000,
+            51 => 255 * 255,
+            52 => 0,
+            _ => 1 + i % 90,
+        });
+        let packets: Vec<Vec<u8>> = sizes.map(|n| vec![n as u8; n]).collect();
+        let sink = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let mut mux = OggMuxer::new(Box::new(sink.clone()));
+        let mut s = Stream::new(0, CodecId::Opus);
+        s.channels = 2;
+        s.sample_rate = 48_000;
+        mux.write_header(&[s]).unwrap();
+        for p in &packets {
+            mux.write_packet(&Packet::from_data(0, p.clone())).unwrap();
+        }
+        mux.write_trailer().unwrap();
+        let file = sink.0.lock().unwrap().clone();
+        assert_eq!(demux_bytes(&file).unwrap().2, packets);
+
+        let (mut at, mut seq, mut ended, mut open, mut body_bytes) = (0, 0u32, 0u64, false, 0);
+        while at < file.len() {
+            assert_eq!(&file[at..at + 4], b"OggS");
+            let laces = &file[at + 27..][..usize::from(file[at + 26])];
+            let body: usize = laces.iter().map(|&l| usize::from(l)).sum();
+            let end = at + 27 + laces.len() + body;
+            let flags = file[at + 5];
+            assert_eq!(flags & FLAG_CONTINUED != 0, open);
+            assert_eq!(flags & FLAG_BOS != 0, at == 0);
+            assert_eq!(flags & FLAG_EOS != 0, end == file.len());
+            assert_eq!(file[at + 18..at + 22], seq.to_le_bytes());
+            let here = laces.iter().filter(|&&l| l < 255).count() as u64;
+            ended += here;
+            let granule = match (here, seq) {
+                (0, _) => u64::MAX,
+                (_, 0 | 1) => 0,
+                _ => 960 * (ended - 2),
+            };
+            assert_eq!(file[at + 6..at + 14], granule.to_le_bytes());
+            assert!(here <= PAGE_PACKETS as u64);
+            open = laces.last() == Some(&255);
+            (at, seq, body_bytes) = (end, seq + 1, body_bytes + body);
+        }
+        assert_eq!(ended, 402);
+        assert!(
+            file.len() < body_bytes + body_bytes / 100,
+            "over 1% of framing"
+        );
+    }
+
     #[test]
     fn ogg_mux_then_demux_roundtrips_vorbis() {
         // Real-shaped Vorbis headers (ident/comment/setup) + two audio packets.
@@ -1750,13 +1868,14 @@ mod tests {
         let a = vec![0x11u8; 50];
         let b = vec![0x22u8; 70];
 
-        // Hand-build the Ogg stream (our muxer only writes Opus).
+        // Hand-build the Ogg stream, a page per packet.
         let mut file = Vec::new();
-        write_page(&mut file, 0x02, 0, 0, &ident);
-        write_page(&mut file, 0x00, 0, 1, &comment);
-        write_page(&mut file, 0x00, 0, 2, &setup);
-        write_page(&mut file, 0x00, 960, 3, &a);
-        write_page(&mut file, 0x04, 1920, 4, &b);
+        let flags = [FLAG_BOS, 0, 0, 0, FLAG_EOS];
+        let packets = [&ident, &comment, &setup, &a, &b];
+        for (seq, (flags, packet)) in flags.into_iter().zip(packets).enumerate() {
+            let laces = [packet.len() as u8];
+            file.extend(raw_page(flags, 1, seq as u32, &laces, packet));
+        }
 
         let mut dem = OggDemuxer::new(Box::new(Cursor::new(file)));
         let streams = dem.read_header().unwrap();
