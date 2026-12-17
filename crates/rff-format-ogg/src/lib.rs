@@ -847,6 +847,8 @@ struct OggMuxer {
     channels: u8,
     sample_rate: u32,
     packets: Vec<Vec<u8>>,
+    /// The duration of each packet in samples, 0 where the encoder gave none.
+    durations: Vec<i64>,
 }
 
 impl OggMuxer {
@@ -857,6 +859,7 @@ impl OggMuxer {
             channels: 0,
             sample_rate: 0,
             packets: Vec::new(),
+            durations: Vec::new(),
         }
     }
 }
@@ -877,6 +880,7 @@ impl Muxer for OggMuxer {
 
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
         self.packets.push(packet.data.clone());
+        self.durations.push(packet.duration);
         Ok(())
     }
 
@@ -908,8 +912,10 @@ impl OggMuxer {
     }
 
     /// Vorbis: the encoder emits its three setup headers (ident/comment/setup) as the first
-    /// three packets. Page those as the header pages, then the audio packets (one long-block
-    /// hop = 1024 samples of granule each). The demuxer likewise treats the first 3 as headers.
+    /// three packets. Page those as the header pages, then the audio packets, each adding
+    /// its own duration to the granule (blocks differ in size; 1024 samples, the step between two
+    /// long blocks, where the encoder does not say). The demuxer likewise treats the first 3 as
+    /// headers.
     fn write_vorbis(&self, out: &mut Vec<u8>) {
         let nheaders = 3.min(self.packets.len());
         for (i, h) in self.packets[..nheaders].iter().enumerate() {
@@ -920,7 +926,10 @@ impl OggMuxer {
         let last = audio.len().saturating_sub(1);
         let mut granule: u64 = 0;
         for (i, packet) in audio.iter().enumerate() {
-            granule += 1024; // long-block hop
+            granule += match self.durations[nheaders + i] {
+                d if d > 0 => d as u64,
+                _ => 1024,
+            };
             let header_type = if i == last { 0x04 } else { 0x00 }; // EOS on last
             write_page(out, header_type, granule, (nheaders + i) as u32, packet);
         }
@@ -1703,12 +1712,17 @@ mod tests {
             s.sample_rate = 44_100;
             mux.write_header(&[s]).unwrap();
             for p in [&ident, &comment, &setup, &a, &b] {
-                mux.write_packet(&Packet::from_data(0, p.clone())).unwrap();
+                let mut packet = Packet::from_data(0, p.clone());
+                // A long block next to a short one; the packet before leaves it open.
+                packet.duration = if p == &b { 576 } else { 0 };
+                mux.write_packet(&packet).unwrap();
             }
             mux.write_trailer().unwrap();
         }
         let file = sink.0.lock().unwrap().clone();
         assert_eq!(&file[0..4], b"OggS");
+        let last = file.windows(4).rposition(|w| w == b"OggS").unwrap();
+        assert_eq!(file[last + 6..last + 14], (1024u64 + 576).to_le_bytes());
 
         let mut dem = OggDemuxer::new(Box::new(Cursor::new(file)));
         let streams = dem.read_header().unwrap();
