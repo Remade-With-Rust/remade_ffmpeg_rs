@@ -112,6 +112,29 @@ fn bends_body(x: &[f32], lanes: &mut [f32; 8]) {
     *lanes = sum;
 }
 
+/// How many bands [`spread`] takes at a time.
+pub(crate) const ROW: usize = 8;
+
+with_avx!(
+    /// Add up what every masker, the first of each pair being its energy, spreads to the bands. `shares`
+    /// has a row as long as `sums` for each, in whole [`ROW`]s. Every sum takes the maskers in order.
+    pub(crate) fn spread = spread_body(maskers: &[(f32, f32)], shares: &[f32], sums: &mut [f32])
+);
+
+#[inline(always)]
+fn spread_body(maskers: &[(f32, f32)], shares: &[f32], sums: &mut [f32]) {
+    let rows = sums.len() / ROW;
+    let shares = &as_blocks::<_, ROW>(shares)[..maskers.len() * rows];
+    for (column, sums) in as_blocks_mut::<_, ROW>(sums).iter_mut().enumerate() {
+        let mut sum = *sums;
+        for (&(energy, _), row) in maskers.iter().zip(shares.chunks_exact(rows)) {
+            let share = &row[column];
+            sum = std::array::from_fn(|i| sum[i] + energy * share[i]);
+        }
+        *sums = sum;
+    }
+}
+
 /// For each stretch `start[b]..start[b + 1]` of `x`, the sum of its lines' powers (the squares, and
 /// a trace so that none is zero) and the sum of the logarithms of those.
 pub(crate) fn powers(x: &[f32], start: &[usize], sums: &mut [(f32, f32)]) {
