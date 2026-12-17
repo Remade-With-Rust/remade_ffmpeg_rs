@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.0...rusty_nvenc-v0.6.1) - 2026-12-17
+
+### Other
+
+- take FLAC, HEVC, PNG and GIF from crates.io
+
 ## [0.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.5.0...rusty_nvenc-v0.6.0) - 2026-12-06
 
 ### Highlights

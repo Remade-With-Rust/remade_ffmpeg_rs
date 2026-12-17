@@ -7,6 +7,12 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.3.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.0...rusty_mp3-v1.3.1) - 2026-12-17
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [1.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.2.5...rusty_mp3-v1.3.0) - 2026-12-16
 
 ### Added
