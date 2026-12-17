@@ -38,10 +38,10 @@ pub(crate) fn tune() -> &'static PsyTune {
     T.get_or_init(|| PsyTune {
         smr_base: envf("VORBIS_SMR_BASE", 6.0),
         smr_tonal: envf("VORBIS_SMR_TONAL", 18.0),
-        spread_up: envf("VORBIS_SPREAD_UP", -10.0),
+        spread_up: envf("VORBIS_SPREAD_UP", -14.5),
         spread_dn: envf("VORBIS_SPREAD_DN", -27.0),
         q_scale: envf("VORBIS_Q_SCALE", 30.0),
-        ceil: envf("VORBIS_CEIL", 0.5),
+        ceil: envf("VORBIS_CEIL", 2.0),
         nfloor: envf("VORBIS_NFLOOR", 1.0e-5),
         ath_tilt: envf("VORBIS_ATH_TILT", 60.0),
         ps_gate: envf("VORBIS_PS_GATE", 0.55),
@@ -72,6 +72,9 @@ struct Bands {
     bark: Vec<f32>,
     /// How far each band's noise floor sits above the one at DC (the crude ATH), as a factor.
     ath: Vec<f32>,
+    /// What to divide a band's threshold by for the lines it has: wide bands sum up more energy,
+    /// but each of their lines is masked by little more.
+    width: Vec<f32>,
     /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
     spread: Vec<f32>,
 }
@@ -107,6 +110,10 @@ impl Bands {
             key: (m, sample_rate, quality.to_bits()),
             spread: bark.iter().flat_map(|&from| masker(from)).collect(),
             bark,
+            width: start
+                .windows(2)
+                .map(|w| ((w[1] - w[0]) as f32).powf(0.2))
+                .collect(),
             ath: start.windows(2).map(|w| tilt(centre(w))).collect(),
             start,
         }
@@ -178,7 +185,7 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
         let offset_db = (t.smr_base + tonal[i] * t.smr_tonal + q_db).max(0.0);
-        thr[i] = spread * 10f32.powf(-offset_db / 10.0);
+        thr[i] = spread * 10f32.powf(-offset_db / 10.0) / bands.width[i];
     }
 
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a
@@ -202,8 +209,8 @@ pub fn masking_curve(spectrum: &[f32], sample_rate: u32, quality: f32) -> Vec<f3
 /// (higher quality → less rate pressure). Paired with the masking threshold's `quality`
 /// shift, this gives one `-q` knob two coordinated effects.
 pub fn lambda_for_quality(q01: f32) -> f32 {
-    // 0.15 at q=0.5, ~0.04 at q=1, ~0.6 at q=0.
-    0.15 * 2f32.powf((0.5 - q01) * 4.0)
+    // 0.1 at q=0.5, ~0.025 at q=1, ~0.4 at q=0.
+    0.1 * 2f32.powf((0.5 - q01) * 4.0)
 }
 
 /// How far over the floor both channels of a line can be and still be coded as one value: under the
