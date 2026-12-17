@@ -75,6 +75,8 @@ struct Bands {
     /// What to divide a band's threshold by for the lines it has: wide bands sum up more energy,
     /// but each of their lines is masked by little more.
     width: Vec<f32>,
+    /// [`stereo_limit`] of every [`STEREO_STEP`] lines.
+    stereo: Vec<f32>,
     /// How much of masker `j`'s energy spreads to band `i`, at `j * bands + i`.
     spread: Vec<f32>,
 }
@@ -110,6 +112,9 @@ impl Bands {
             key: (m, sample_rate, quality.to_bits()),
             spread: bark.iter().flat_map(|&from| masker(from)).collect(),
             bark,
+            stereo: (0..m.div_ceil(STEREO_STEP))
+                .map(|i| stereo_limit((i * STEREO_STEP) as f32 * bin_hz, quality))
+                .collect(),
             width: start
                 .windows(2)
                 .map(|w| ((w[1] - w[0]) as f32).powf(0.2))
@@ -221,6 +226,22 @@ pub(crate) fn threshold(
 pub fn lambda_for_quality(q01: f32) -> f32 {
     // 0.1 at q=0.5, ~0.025 at q=1, ~0.4 at q=0.
     0.1 * 2f32.powf((0.5 - q01) * 4.0)
+}
+
+/// Lines that share a limit for merging the channels.
+pub(crate) const STEREO_STEP: usize = 16;
+
+/// The [`stereo_limit`] of every [`STEREO_STEP`] lines of a block with `m`.
+pub(crate) struct StereoLimits(Arc<Bands>);
+
+impl StereoLimits {
+    pub(crate) fn new(m: usize, sample_rate: u32, quality: f32) -> StereoLimits {
+        StereoLimits(Bands::get(m, sample_rate, quality))
+    }
+
+    pub(crate) fn get(&self) -> &[f32] {
+        &self.0.stereo
+    }
 }
 
 /// How far over the floor both channels of a line can be and still be coded as one value: under the

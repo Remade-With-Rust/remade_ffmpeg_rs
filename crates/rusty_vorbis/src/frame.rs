@@ -11,11 +11,9 @@ use crate::{Error, Result};
 
 use super::mdct::{mdct_forward, window_for};
 use super::plan::{self, Block, LONG, SHORT};
+use super::psy::STEREO_STEP;
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
-
-/// Lines that share a limit for merging the channels.
-const STEREO_STEP: usize = 16;
 
 /// vorbis `ilog`.
 fn ilog(v: u32) -> u32 {
@@ -533,10 +531,11 @@ fn encode_block_from(
         };
         // Faint lines carry little of the stereo image, but their angles cost as much to code as
         // the lines themselves.
+        let limits = psy::StereoLimits::new(m, sample_rate, quality);
         let rows = m_row.chunks_mut(STEREO_STEP);
-        for (i, (l, r)) in rows.zip(a_row.chunks_mut(STEREO_STEP)).enumerate() {
-            let hz = (i * STEREO_STEP) as f32 * sample_rate as f32 / n as f32;
-            merge_faint(l, r, psy::stereo_limit(hz, quality));
+        let rows = rows.zip(a_row.chunks_mut(STEREO_STEP));
+        for ((l, r), &limit) in rows.zip(limits.get()) {
+            merge_faint(l, r, limit);
         }
         // What the pairs stand for, which is what an error is measured in.
         if channels == 2 && mag < angle {
