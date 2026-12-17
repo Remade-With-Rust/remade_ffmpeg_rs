@@ -7061,11 +7061,7 @@ impl FrameEncoder {
         // `VP9_TRIAL_RECON=1` restores the exact path.
         if !is_emit && !self.skip_trial && mi.is_inter && !self.trial_recon {
             let norm = basis_normsq(tx_size, tx_type);
-            let mut d = 0.0f64;
-            for p in 0..n {
-                let e = (dqcoeff[p] - coeffs[p]) as f64;
-                d += e * e * norm[p];
-            }
+            let d = super::blockkern::weighted_sse(&dqcoeff[..n], &coeffs[..n], &norm[..]);
             self.tx_scratch = Some(scratch); // restore before the early exit
             return (bits, d as u64);
         }
