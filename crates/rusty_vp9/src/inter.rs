@@ -1756,6 +1756,50 @@ pub unsafe fn subpel_score8x8_u8(
     }
 }
 
+/// The SADs of the 4x4 block `src` against the nine 4x4 blocks that start at
+/// columns 0 to 8 of `rows`.
+///
+/// `mpsadbw` gives a 4-byte SAD at eight neighbouring offsets, so a row of
+/// `src` costs one instruction for eight candidates; the ninth is the first
+/// lane of another.
+#[inline]
+pub(crate) fn sad4x4_row9(rows: &[[u8; 16]; 4], src: &[[u8; 4]; 4]) -> [u16; 9] {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 was just detected.
+        return unsafe { sad4x4_row9_avx2(rows, src) };
+    }
+    sad4x4_row9_scalar(rows, src)
+}
+
+fn sad4x4_row9_scalar(rows: &[[u8; 16]; 4], src: &[[u8; 4]; 4]) -> [u16; 9] {
+    std::array::from_fn(|c| {
+        let line = |r: usize| (0..4).map(move |k| rows[r][c + k].abs_diff(src[r][k]) as u16);
+        (0..4).flat_map(line).sum()
+    })
+}
+
+/// # Safety
+/// AVX2 present.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sad4x4_row9_avx2(rows: &[[u8; 16]; 4], src: &[[u8; 4]; 4]) -> [u16; 9] {
+    use std::arch::x86_64::*;
+    let row = |r: usize| _mm_loadu_si128(rows[r].as_ptr() as *const __m128i);
+    let s = _mm_loadu_si128(src.as_ptr() as *const __m128i);
+    // The source row is picked by the immediate; the reference starts at byte 0.
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let a = _mm_add_epi16(_mm_mpsadbw_epu8::<0>(r0, s), _mm_mpsadbw_epu8::<1>(r1, s));
+    let b = _mm_add_epi16(_mm_mpsadbw_epu8::<2>(r2, s), _mm_mpsadbw_epu8::<3>(r3, s));
+    let mut out = [0u16; 9];
+    _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_add_epi16(a, b));
+    // Column 8: bytes 8..12 of each row, as one block.
+    let last = _mm_unpacklo_epi64(_mm_unpackhi_epi32(r0, r1), _mm_unpackhi_epi32(r2, r3));
+    let d = _mm_sad_epu8(last, s);
+    out[8] = (_mm_cvtsi128_si32(d) + _mm_extract_epi16::<4>(d)) as u16;
+    out
+}
+
 /// Whether the reference window a [`subpel_score4x4_u8`] call reads lies inside
 /// a `w x h` plane. The horizontal kernels read one 16-byte window per row
 /// (columns `bx-3 .. bx+13`), the vertical-only kernel 8-byte rows.
@@ -3245,6 +3289,26 @@ mod tests {
     /// + SAD) exactly, for every filter and every (subpel_x, subpel_y) phase
     /// pair, at positions that sweep the whole legal window including its edges.
     #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sad4x4_row9_matches_scalar() {
+        let mut s = 0x2468_1357u32;
+        let mut rng = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for it in 0..3000 {
+            let mut px = || match it % 4 {
+                0 => 255 * (rng() & 1) as u8,
+                _ => rng() as u8,
+            };
+            let rows = std::array::from_fn(|_| std::array::from_fn(|_| px()));
+            let src = std::array::from_fn(|_| std::array::from_fn(|_| px()));
+            assert_eq!(sad4x4_row9(&rows, &src), sad4x4_row9_scalar(&rows, &src));
+        }
+    }
+
     #[test]
     fn score4x4_u8_matches_u16_path() {
         if !has_avx2() {

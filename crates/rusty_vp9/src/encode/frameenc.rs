@@ -318,6 +318,27 @@ pub fn ref_hist_take() -> [u64; 4] {
     std::array::from_fn(|i| REF_HIST[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The 9x9 whole-sample candidates around a motion vector for one 4x4 block;
+/// see [`FrameEncoder::sub4x4_square`], which checks that they are all readable.
+struct Square4x4<'a> {
+    /// The reference from the square's first candidate on.
+    refs: &'a [u8],
+    stride: usize,
+    src: [[u8; 4]; 4],
+}
+
+impl Square4x4<'_> {
+    /// The SADs of the nine candidates `dr` rows from the centre, in column order.
+    fn row(&self, dr: i32) -> [u16; 9] {
+        let top = (dr + 4) as usize * self.stride;
+        let rows = std::array::from_fn(|k| {
+            let at = top + k * self.stride;
+            self.refs[at..at + 16].try_into().unwrap()
+        });
+        crate::inter::sad4x4_row9(&rows, &self.src)
+    }
+}
+
 /// Append `h` rows of `w` samples of a strided plane; [`copy_rows`] undoes it.
 fn save_rows(out: &mut Vec<u16>, src: &[u16], stride: usize, w: usize, h: usize) {
     let rows = src.chunks(stride).take(h);
@@ -6077,6 +6098,45 @@ impl FrameEncoder {
         sad
     }
 
+    /// The whole-sample candidates within `radius` (4) of the motion `centre`
+    /// (rows, columns) for the 4x4 block at sample (`x`, `y`), if every one of
+    /// them lies inside the reference and within the vector range.
+    fn sub4x4_square<'a>(
+        &'a self,
+        (x, y): (usize, usize),
+        (r, c): (i32, i32),
+        radius: i32,
+        (bw, bh): (i32, i32),
+        edges: (i32, i32, i32, i32),
+        ref8: Option<&'a [u8]>,
+    ) -> Option<Square4x4<'a>> {
+        debug_assert_eq!(radius, 4);
+        let r8 = ref8?;
+        let (rp, sp) = (self.aref(0), &self.src[0]);
+        let (x0, y0) = (x as i32 + c - radius, y as i32 + r - radius);
+        // The clamp moves neither extreme of the square, so it moves nothing in
+        // it.
+        let keeps = |d: i32| {
+            let mv = ((r + d) * 8, (c + d) * 8);
+            clamp_mv_umv(mv, bw, bh, 0, 0, edges) == (mv.0 * 2, mv.1 * 2)
+        };
+        // Nine columns of 4-wide blocks, read 16 bytes at a time.
+        let inside = x0 >= 0
+            && y0 >= 0
+            && x0 + 16 <= rp.w as i32
+            && y0 + 2 * radius + 4 <= rp.h as i32
+            && (rp.h - 1) * rp.stride + rp.w <= r8.len()
+            && (y + 3) * sp.stride + x + 4 <= self.src8.len();
+        (inside && keeps(-radius) && keeps(radius)).then(|| Square4x4 {
+            refs: &r8[y0 as usize * rp.stride + x0 as usize..],
+            stride: rp.stride,
+            src: std::array::from_fn(|k| {
+                let at = (y + k) * sp.stride + x;
+                self.src8[at..at + 4].try_into().unwrap()
+            }),
+        })
+    }
+
     /// SAD of one 4×4 luma sub-block vs the AVERAGED compound prediction
     /// `(slot0@mv0 + slot1@mv1 + 1)>>1` — the sub-8×8 compound scorer.
     #[allow(clippy::too_many_arguments)]
@@ -6202,21 +6262,36 @@ impl FrameEncoder {
             // Reference exhaustive ±4 (oracle for the diamond, `VP9_FULL_MSEARCH`).
             let centres = [(0i32, 0i32), (predictor.0 / 8, predictor.1 / 8)];
             for (ci, &(cr, cc)) in centres.iter().enumerate() {
+                // The predictor's square overlaps the zero-centred one whenever
+                // the predictor is within 2R of zero (all 81 positions when it
+                // rounds to zero). A repeated position has the SAD it had the
+                // first time, which cannot beat itself under the strict `<`
+                // below, so skipping it is exact.
+                let fresh = |r: i32, c: i32| ci == 0 || r.abs() > R || c.abs() > R;
+                let square = self.sub4x4_square(
+                    (mi_col * 8 + sub_x * 4, mi_row * 8 + sub_y * 4),
+                    (cr, cc),
+                    R,
+                    (bw, bh),
+                    edges,
+                    ref8,
+                );
                 for dr in -R..=R {
+                    // A row of the square in one call, where all of it can be
+                    // read as it lies; the candidates are then taken in the same
+                    // order either way.
+                    let row = square.as_ref().map(|sq| sq.row(dr));
                     for dc in -R..=R {
                         let (r, c) = (cr + dr, cc + dc);
-                        // The predictor's square overlaps the zero-centred one
-                        // whenever the predictor is within 2R of zero (all 81
-                        // positions when it rounds to zero). A repeated position
-                        // has the SAD it had the first time, which cannot beat
-                        // itself under the strict `<` below, so skipping it is
-                        // exact.
-                        if ci == 1 && r.abs() <= R && c.abs() <= R {
+                        if !fresh(r, c) {
                             continue;
                         }
                         let mv = (r * 8, c * 8);
-                        let sad =
-                            self.sub4x4_sad(mi_row, mi_col, sub_x, sub_y, mv, bw, bh, edges, ref8);
+                        let sad = match &row {
+                            Some(row) => row[(dc + R) as usize] as i64,
+                            None => self
+                                .sub4x4_sad(mi_row, mi_col, sub_x, sub_y, mv, bw, bh, edges, ref8),
+                        };
                         if sad < best_sad {
                             best_sad = sad;
                             best = mv;
