@@ -375,6 +375,8 @@ struct CopyOp {
     trimming: bool,
     /// Video: set once the first in-window keyframe has passed.
     started: bool,
+    /// Ticks at the start of the stream that timestamps leave out, but end positions count.
+    delay_ticks: i64,
 }
 
 impl CopyOp {
@@ -405,7 +407,8 @@ impl CopyOp {
         if let (true, Some(end), Some(pts)) =
             (packet.flags.end_of_stream, packet.end_position, packet.pts)
         {
-            let over = pts.saturating_add(packet.duration).saturating_sub(end);
+            let after = pts.saturating_add(packet.duration);
+            let over = after.saturating_sub(end.saturating_sub(self.delay_ticks));
             if (1..=packet.duration).contains(&over) {
                 packet.discard_padding = u32::try_from(over).unwrap_or(0);
             }
@@ -1711,6 +1714,7 @@ fn build_op(
                     end_ticks: trim.and_then(|t| t.end).map(to_ticks),
                     trimming: trim.is_some(),
                     started: false,
+                    delay_ticks: to_ticks(stream.codec_delay_ns as f64 / 1e9),
                 }),
                 os,
             ))

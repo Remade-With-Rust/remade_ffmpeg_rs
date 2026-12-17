@@ -34,8 +34,8 @@
 //! cannot be checked, and the packet it cuts would decode to audio that is not
 //! in the file (#118). A truncated file therefore reads as an exact prefix of
 //! the whole file's packets.
-//! Vorbis packets carry their start and length, worked out from the sizes of
-//! their blocks; those of other codecs carry no timestamps. No duration is
+//! Vorbis and Opus packets carry their start and length, worked out from the
+//! sizes of their blocks; those of other codecs carry no timestamps. No duration is
 //! declared — the last page's granule position would need the end of the
 //! stream. What each packet does carry is the page's granule position, on the last packet
 //! completing that page ([`Packet::end_position`]), and an end-of-stream flag
@@ -43,7 +43,8 @@
 //! from those, as FFmpeg and libvorbis do.
 //!
 //! The muxer gives each codec header its own page, then fills pages of about 4 KB with audio
-//! packets, as libogg does.
+//! packets, as libogg does, and sends each as soon as the next is begun. Several streams can go
+//! into a file; the demuxer exposes the first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -63,7 +64,7 @@ pub fn register(registry: &mut FormatRegistry) {
         muxer: Some(|output| Box::new(OggMuxer::new(output))),
         muxer_path: None,
         probe: Some(probe_ogg),
-        mux_caps: MuxCaps::single(&[CodecId::Opus, CodecId::Vorbis]),
+        mux_caps: MuxCaps::container(&[CodecId::Opus, CodecId::Vorbis]),
     });
 }
 
@@ -522,15 +523,13 @@ fn is_flac_frame(p: &[u8]) -> bool {
 // Page / OpusHead building
 // ---------------------------------------------------------------------------
 
-const SERIAL: u32 = 1;
-
 /// A page is sent once it holds this many bytes, or this many packets (a second of Opus).
 const PAGE_BYTES: usize = 4096;
 const PAGE_PACKETS: usize = 50;
 
 /// Lays packets out as the pages of one logical stream.
-struct PageWriter<'a> {
-    out: &'a mut Vec<u8>,
+struct PageWriter {
+    serial: u32,
     seq: u32,
     /// The page being filled: its lacing values, its body, and how many packets end on it.
     laces: Vec<u8>,
@@ -542,10 +541,10 @@ struct PageWriter<'a> {
     continued: bool,
 }
 
-impl<'a> PageWriter<'a> {
-    fn new(out: &'a mut Vec<u8>) -> PageWriter<'a> {
+impl PageWriter {
+    fn new(serial: u32) -> PageWriter {
         PageWriter {
-            out,
+            serial,
             seq: 0,
             laces: Vec::new(),
             body: Vec::new(),
@@ -555,17 +554,18 @@ impl<'a> PageWriter<'a> {
         }
     }
 
-    /// Add a packet after which the stream stands at `granule`.
-    fn packet(&mut self, packet: &[u8], granule: u64) {
+    /// Add a packet after which the stream stands at `granule`. Pages that are full go to `out`, but
+    /// not before there is something for the next: the last one is marked.
+    fn packet(&mut self, out: &mut Vec<u8>, packet: &[u8], granule: u64) {
         if self.body.len() >= PAGE_BYTES || self.ended >= PAGE_PACKETS {
-            self.flush(false);
+            self.flush(out, false);
         }
         // A packet ends with a lace below 255, which is 0 if its length is a multiple of 255.
         let whole = packet.chunks_exact(255);
         let rest = whole.remainder();
         for segment in whole.chain([rest]) {
             if self.laces.len() == 255 {
-                self.flush(false);
+                self.flush(out, false);
                 self.continued = segment.as_ptr() != packet.as_ptr();
             }
             self.laces.push(segment.len() as u8);
@@ -576,7 +576,7 @@ impl<'a> PageWriter<'a> {
     }
 
     /// Send the page, `last` being the end of the stream.
-    fn flush(&mut self, last: bool) {
+    fn flush(&mut self, out: &mut Vec<u8>, last: bool) {
         if self.laces.is_empty() {
             return;
         }
@@ -593,18 +593,18 @@ impl<'a> PageWriter<'a> {
         } else {
             u64::MAX
         };
-        let start = self.out.len();
-        self.out.extend_from_slice(b"OggS");
-        self.out.extend_from_slice(&[0, flags]); // version, flags
-        self.out.extend_from_slice(&granule.to_le_bytes());
-        self.out.extend_from_slice(&SERIAL.to_le_bytes());
-        self.out.extend_from_slice(&self.seq.to_le_bytes());
-        self.out.extend_from_slice(&[0; 4]); // CRC, below
-        self.out.push(self.laces.len() as u8);
-        self.out.extend_from_slice(&self.laces);
-        self.out.extend_from_slice(&self.body);
-        let crc = ogg_crc32(&self.out[start..]);
-        self.out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+        let start = out.len();
+        out.extend_from_slice(b"OggS");
+        out.extend_from_slice(&[0, flags]); // version, flags
+        out.extend_from_slice(&granule.to_le_bytes());
+        out.extend_from_slice(&self.serial.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&[0; 4]); // CRC, below
+        out.push(self.laces.len() as u8);
+        out.extend_from_slice(&self.laces);
+        out.extend_from_slice(&self.body);
+        let crc = ogg_crc32(&out[start..]);
+        out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
 
         self.seq += 1;
         self.laces.clear();
@@ -658,6 +658,47 @@ fn unpack_headers(mut packed: &[u8]) -> Vec<Vec<u8>> {
         packed = &rest[length..];
     }
     headers
+}
+
+/// How long the packets of a stream are.
+enum Timing {
+    Vorbis(VorbisTiming),
+    Opus,
+}
+
+impl Timing {
+    fn new(codec: CodecId, headers: &[Vec<u8>]) -> Option<Timing> {
+        match codec {
+            CodecId::Vorbis => VorbisTiming::new(headers).map(Timing::Vorbis),
+            CodecId::Opus => Some(Timing::Opus),
+            _ => None,
+        }
+    }
+
+    /// How many samples the next packet adds to the stream.
+    fn samples(&mut self, packet: &[u8]) -> Option<u64> {
+        match self {
+            Timing::Vorbis(t) => t.samples(packet),
+            Timing::Opus => opus_samples(packet),
+        }
+    }
+}
+
+/// The samples at 48 kHz in an Opus packet, from its first bytes (RFC 6716, 3.1).
+fn opus_samples(packet: &[u8]) -> Option<u64> {
+    let toc = *packet.first()?;
+    let (config, size) = (toc >> 3, usize::from(toc >> 3 & 3));
+    let frame = match config {
+        0..12 => [480, 960, 1920, 2880][size],
+        12..16 => [480, 960][size & 1],
+        _ => [120, 240, 480, 960][size],
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        3 => packet.get(1)? & 0x3F,
+        _ => 2,
+    };
+    Some(frame * u64::from(frames))
 }
 
 /// How long the packets of a Vorbis stream are, from its headers: FFmpeg's way of finding the modes,
@@ -762,9 +803,11 @@ struct OggDemuxer {
     time_base: Rational,
     /// The tags of its comment header.
     tags: Dictionary,
-    /// For Vorbis, what tells how long its packets are, and where the stream is.
-    timing: Option<VorbisTiming>,
+    /// What tells how long packets are, and where the stream is.
+    timing: Option<Timing>,
     position: i64,
+    /// Samples at the start that are not to be heard: the stream's time starts after them.
+    delay: i64,
 }
 
 impl OggDemuxer {
@@ -778,15 +821,16 @@ impl OggDemuxer {
             tags: Dictionary::new(),
             timing: None,
             position: 0,
+            delay: 0,
         }
     }
 
-    /// Give a Vorbis packet its time: it starts where the one before ended. Its duration is what it
+    /// Give a packet its time: it starts where the one before ended. Its duration is what it
     /// decodes to, also where the stream ends sooner.
     fn time(&mut self, packet: &mut Packet) {
         let samples = self.timing.as_mut().and_then(|t| t.samples(&packet.data));
         if let Some(samples) = samples {
-            packet.pts = Some(self.position);
+            packet.pts = Some(self.position - self.delay);
             packet.duration = samples as i64;
             self.position += samples as i64;
         }
@@ -910,8 +954,9 @@ impl Demuxer for OggDemuxer {
         if let Some(comments) = comments {
             self.tags = vorbis_comment::parse(comments).1;
         }
-        if m.codec_id == CodecId::Vorbis {
-            self.timing = VorbisTiming::new(&unpack_headers(&extradata));
+        self.timing = Timing::new(m.codec_id, &unpack_headers(&extradata));
+        if let (CodecId::Opus, Some([low, high])) = (m.codec_id, extradata.get(10..12)) {
+            self.delay = u16::from_le_bytes([*low, *high]).into();
         }
         let consumed = got.len().min(m.headers);
         self.queue = got
@@ -939,6 +984,10 @@ impl Demuxer for OggDemuxer {
         };
         stream.sample_format = Some(m.sample_format);
         stream.extradata = extradata;
+        if self.delay > 0 {
+            stream.codec_delay_ns = self.delay as u64 * 1_000_000_000 / 48_000;
+            stream.seek_preroll_ns = 80_000_000;
+        }
         stream.time_base = Rational::new(1, stream.sample_rate.max(1) as i32);
         self.time_base = stream.time_base;
         Ok(vec![stream])
@@ -1035,15 +1084,25 @@ impl Demuxer for OggDemuxer {
 
 struct OggMuxer {
     out: Output,
-    codec: CodecId,
-    channels: u8,
-    sample_rate: u32,
-    packets: Vec<Vec<u8>>,
-    times: Vec<Time>,
-    /// The headers of the stream, if it came with them.
-    extradata: Vec<u8>,
+    tracks: Vec<Track>,
+    /// Audio that came before the headers of every stream were there: those all go first.
+    early: Vec<(usize, Vec<u8>, Time)>,
+    started: bool,
     /// All the tags the file is to have; without them, those in the headers stay.
     tags: Option<Dictionary>,
+}
+
+/// One of the streams.
+struct Track {
+    codec: CodecId,
+    /// Vorbis has three: the encoder emits them as the first three packets, and a stream that is
+    /// copied has them in its extradata instead.
+    headers: Vec<Vec<u8>>,
+    pages: PageWriter,
+    timing: Option<Timing>,
+    granule: u64,
+    /// The number of audio packets so far.
+    packets: u64,
 }
 
 /// What is known of a packet's place in the stream.
@@ -1056,18 +1115,113 @@ struct Time {
     padding: u32,
 }
 
+impl Track {
+    fn new(stream: &Stream, serial: u32) -> Track {
+        let headers = match stream.codec_id {
+            CodecId::Vorbis => unpack_headers(&stream.extradata),
+            _ if stream.extradata.starts_with(b"OpusHead") => vec![stream.extradata.clone()],
+            _ => {
+                let channels = stream.channels.clamp(1, 255) as u8;
+                vec![opus_head(channels, stream.sample_rate.max(1))]
+            }
+        };
+        Track {
+            codec: stream.codec_id,
+            headers,
+            pages: PageWriter::new(serial),
+            timing: None,
+            granule: 0,
+            packets: 0,
+        }
+    }
+
+    /// Whether its headers are all there.
+    fn ready(&self) -> bool {
+        self.codec != CodecId::Vorbis || self.headers.len() >= 3
+    }
+
+    /// Put the tags where they go, and get to know the stream.
+    fn start(&mut self, tags: Option<&Dictionary>) {
+        match (self.codec, tags) {
+            (CodecId::Vorbis, Some(tags)) => {
+                if let Some(comment) = self.headers.get_mut(1) {
+                    *comment = with_tags(comment, tags);
+                }
+            }
+            (CodecId::Vorbis, None) => {}
+            (_, tags) => self
+                .headers
+                .push(opus_tags(tags.unwrap_or(&Dictionary::new()))),
+        }
+        self.timing = Timing::new(self.codec, &self.headers);
+    }
+
+    /// Give each of these headers a page.
+    fn write_headers(&mut self, out: &mut Vec<u8>, which: std::ops::Range<usize>) {
+        for header in self.headers.get(which).unwrap_or_default() {
+            self.pages.packet(out, header, 0);
+            self.pages.flush(out, false);
+        }
+    }
+
+    /// The granule after a packet is its end position; without that, what the packet says it adds;
+    /// and at the end, less what is not to be heard.
+    ///
+    /// The first packet of Vorbis, which decodes to nothing, has a page of its own: FFmpeg cuts 576
+    /// samples too many off a stream that is all on one page.
+    fn write(&mut self, out: &mut Vec<u8>, packet: &[u8], time: &Time) {
+        if self.codec == CodecId::Vorbis && self.packets == 1 && self.granule == 0 {
+            self.pages.flush(out, false);
+        }
+        let samples = self.timing.as_mut().and_then(|t| t.samples(packet));
+        self.granule = match (time.end, samples) {
+            (Some(end), _) => end.max(0) as u64,
+            (None, Some(samples)) => {
+                (self.granule + samples).saturating_sub(u64::from(time.padding))
+            }
+            // Not a packet of such a stream: a long block, unless it is said to be shorter.
+            (None, None) if time.duration > 0 => self.granule + time.duration as u64,
+            (None, None) => self.granule + 1024,
+        };
+        self.packets += 1;
+        self.pages.packet(out, packet, self.granule);
+    }
+}
+
 impl OggMuxer {
     fn new(out: Output) -> OggMuxer {
         OggMuxer {
             out,
-            codec: CodecId::Opus,
-            channels: 0,
-            sample_rate: 0,
-            packets: Vec::new(),
-            times: Vec::new(),
-            extradata: Vec::new(),
+            tracks: Vec::new(),
+            early: Vec::new(),
+            started: false,
             tags: None,
         }
+    }
+
+    /// The headers: the first of every stream, then the others, then what had to wait for them.
+    fn start(&mut self, out: &mut Vec<u8>) {
+        self.started = true;
+        for track in &mut self.tracks {
+            track.start(self.tags.as_ref());
+            track.write_headers(out, 0..1);
+        }
+        for track in &mut self.tracks {
+            let all = track.headers.len();
+            track.write_headers(out, 1..all);
+        }
+        for (track, packet, time) in std::mem::take(&mut self.early) {
+            self.tracks[track].write(out, &packet, &time);
+        }
+    }
+
+    /// Hand pages on at once, so that a stream can be heard while it is made.
+    fn send(&mut self, pages: &[u8]) -> Result<()> {
+        if !pages.is_empty() {
+            self.out.write_all(pages)?;
+            self.out.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -1077,104 +1231,55 @@ impl Muxer for OggMuxer {
     }
 
     fn write_header(&mut self, streams: &[Stream]) -> Result<()> {
-        let s = streams
-            .first()
-            .filter(|s| matches!(s.codec_id, CodecId::Opus | CodecId::Vorbis))
-            .ok_or_else(|| {
-                Error::unsupported("ogg mux: needs a single `opus` or `vorbis` stream")
-            })?;
-        self.codec = s.codec_id;
-        self.channels = s.channels.clamp(1, 255) as u8;
-        self.sample_rate = s.sample_rate.max(1);
-        self.extradata = s.extradata.clone();
+        let fits = |s: &Stream| matches!(s.codec_id, CodecId::Opus | CodecId::Vorbis);
+        if streams.is_empty() || !streams.iter().all(fits) {
+            return Err(Error::unsupported(
+                "ogg mux: holds `opus` and `vorbis` streams only",
+            ));
+        }
+        self.tracks = (1..).zip(streams).map(|(n, s)| Track::new(s, n)).collect();
         Ok(())
     }
 
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
-        self.packets.push(packet.data.clone());
-        self.times.push(Time {
-            end: packet.end_position,
-            duration: packet.duration,
-            padding: packet.discard_padding,
-        });
-        Ok(())
+        let index = packet.stream_index;
+        let Some(track) = self.tracks.get_mut(index) else {
+            return Err(Error::invalid("ogg mux: no such stream"));
+        };
+        let mut pages = Vec::new();
+        if track.codec == CodecId::Vorbis && packet.data.get(1..7) == Some(b"vorbis") {
+            if !track.ready() {
+                track.headers.push(packet.data.clone());
+            }
+        } else {
+            let time = Time {
+                end: packet.end_position,
+                duration: packet.duration,
+                padding: packet.discard_padding,
+            };
+            if self.started {
+                track.write(&mut pages, &packet.data, &time);
+            } else {
+                self.early.push((index, packet.data.clone(), time));
+            }
+        }
+        if !self.started && self.tracks.iter().all(Track::ready) {
+            self.start(&mut pages);
+        }
+        self.send(&pages)
     }
 
     fn write_trailer(&mut self) -> Result<()> {
-        let mut out = Vec::new();
-        match self.codec {
-            CodecId::Vorbis => self.write_vorbis(&mut out),
-            _ => self.write_opus(&mut out),
+        let mut pages = Vec::new();
+        if !self.started {
+            self.start(&mut pages);
         }
-        self.out.write_all(&out)?;
+        for track in &mut self.tracks {
+            track.pages.flush(&mut pages, true);
+        }
+        self.send(&pages)?;
         self.out.flush()?;
         Ok(())
-    }
-}
-
-impl OggMuxer {
-    /// Opus: synthesize OpusHead + OpusTags, then the audio packets (48 kHz
-    /// granule, 960 samples per 20 ms frame).
-    fn write_opus(&self, out: &mut Vec<u8>) {
-        let mut pages = PageWriter::new(out);
-        for header in [
-            opus_head(self.channels, self.sample_rate),
-            opus_tags(self.tags.as_ref().unwrap_or(&Dictionary::new())),
-        ] {
-            pages.packet(&header, 0);
-            pages.flush(false);
-        }
-        for (i, packet) in self.packets.iter().enumerate() {
-            pages.packet(packet, 960 * (i as u64 + 1));
-        }
-        pages.flush(true);
-    }
-
-    /// Vorbis: the encoder emits its three setup headers (ident/comment/setup) as the first three
-    /// packets; a stream that is copied has them in its extradata instead. Page those as the header
-    /// pages, then the audio packets. The granule after one is its end position; without that, what
-    /// the sizes of the blocks make it.
-    ///
-    /// The first audio packet, which decodes to nothing, has a page of its own: FFmpeg cuts 576
-    /// samples too many off a stream that is all on one page.
-    fn write_vorbis(&self, out: &mut Vec<u8>) {
-        let own = self
-            .packets
-            .first()
-            .is_some_and(|p| p.starts_with(b"\x01vorbis"));
-        let own = if own { 3.min(self.packets.len()) } else { 0 };
-        let (headers, audio) = self.packets.split_at(own);
-        let mut headers = match own {
-            0 => unpack_headers(&self.extradata),
-            _ => headers.to_vec(),
-        };
-        if let (Some(comment), Some(tags)) = (headers.get_mut(1), &self.tags) {
-            *comment = with_tags(comment, tags);
-        }
-        let mut timing = VorbisTiming::new(&headers);
-        let mut pages = PageWriter::new(out);
-        for header in &headers {
-            pages.packet(header, 0);
-            pages.flush(false);
-        }
-        let mut granule: u64 = 0;
-        for (i, (packet, time)) in audio.iter().zip(&self.times[own..]).enumerate() {
-            let samples = timing.as_mut().and_then(|t| t.samples(packet));
-            granule = match (time.end, samples) {
-                (Some(end), _) => end.max(0) as u64,
-                (None, Some(samples)) => {
-                    (granule + samples).saturating_sub(u64::from(time.padding))
-                }
-                // Not the headers of a stream: a long block, unless it is said to be shorter.
-                (None, None) if time.duration > 0 => granule + time.duration as u64,
-                (None, None) => granule + 1024,
-            };
-            pages.packet(packet, granule);
-            if i == 0 && granule == 0 && audio.len() > 1 {
-                pages.flush(false);
-            }
-        }
-        pages.flush(true);
     }
 }
 
@@ -1263,7 +1368,6 @@ mod tests {
             match dem.read_packet() {
                 Ok(p) => {
                     assert_eq!(p.stream_index, 0);
-                    assert_eq!(p.pts, None);
                     packets.push(p.data);
                 }
                 Err(Error::Eof) => break,
@@ -1939,8 +2043,10 @@ mod tests {
         s.channels = 2;
         s.sample_rate = 48_000;
         mux.write_header(&[s]).unwrap();
-        for p in &packets {
-            mux.write_packet(&Packet::from_data(0, p.clone())).unwrap();
+        for (p, end) in packets.iter().zip((1..).map(|n| 960 * n)) {
+            let mut packet = Packet::from_data(0, p.clone());
+            packet.end_position = Some(end);
+            mux.write_packet(&packet).unwrap();
         }
         mux.write_trailer().unwrap();
         let file = sink.0.lock().unwrap().clone();
@@ -2029,6 +2135,74 @@ mod tests {
         assert_eq!(dem.read_packet().unwrap().data, a);
         assert_eq!(dem.read_packet().unwrap().data, b);
         assert!(matches!(dem.read_packet(), Err(Error::Eof)));
+    }
+
+    /// Two streams in a file: their first headers lead, then come the others, and only then audio,
+    /// though one stream has its headers late. Pages go out while packets still come in.
+    #[test]
+    fn streams_share_a_file_and_pages_go_out_early() {
+        let sink = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let mut mux = OggMuxer::new(Box::new(sink.clone()));
+        let streams = [CodecId::Opus, CodecId::Vorbis].map(|c| {
+            let mut s = Stream::new(0, c);
+            (s.channels, s.sample_rate) = (2, 48_000);
+            s
+        });
+        mux.write_header(&streams).unwrap();
+        let mut send = |stream: usize, data: &[u8]| {
+            mux.write_packet(&Packet::from_data(stream, data.to_vec()))
+                .unwrap();
+            sink.0.lock().unwrap().len()
+        };
+        // 20 ms of Opus a packet (CELT, full band).
+        let opus = [&[0xF8u8][..], &[7; 99]].concat();
+        assert_eq!(send(0, &opus), 0);
+        for head in [&b"\x01vorbis1"[..], b"\x03vorbis2"] {
+            assert_eq!(send(1, head), 0);
+        }
+        let headers = send(1, b"\x05vorbis3");
+        assert!(headers > 0);
+        let sizes: Vec<usize> = (0..200)
+            .map(|i| match i % 2 {
+                0 => send(0, &opus),
+                _ => send(1, &[0; 80]),
+            })
+            .collect();
+        assert!(sizes[60] > headers && sizes[199] > sizes[100] + 4096);
+        mux.write_trailer().unwrap();
+        assert!(mux.write_packet(&Packet::from_data(2, vec![0])).is_err());
+
+        let file = sink.0.lock().unwrap().clone();
+        let mut pages = PageReader::new(Box::new(Cursor::new(file.clone())));
+        let mut seen = Vec::new();
+        let mut last = [0u64; 2];
+        while let Some(page) = pages.next_page(false).unwrap() {
+            let stream = page.serial as usize - 1;
+            seen.push((stream, page.is_bos(), page.is_eos()));
+            last[stream] = page.granule as u64;
+        }
+        assert_eq!(seen[..2], [(0, true, false), (1, true, false)]);
+        assert_eq!(
+            seen[2..5].iter().map(|p| p.0).collect::<Vec<_>>(),
+            [0, 1, 1]
+        );
+        assert_eq!(seen.iter().filter(|p| p.1).count(), 2);
+        assert_eq!(seen[seen.len() - 2..], [(0, false, true), (1, false, true)]);
+        assert_eq!(last[0], 101 * 960);
+        // The first is the one that is read back.
+        let (codec, _, packets) = demux_bytes(&file).unwrap();
+        assert_eq!((codec, packets.len()), (CodecId::Opus, 101));
+    }
+
+    #[test]
+    fn opus_packets_tell_their_length() {
+        let samples = |toc: u8, second: u8| opus_samples(&[toc, second]).unwrap();
+        assert_eq!(samples(0xF8, 0), 960); // CELT, 20 ms
+        assert_eq!(samples(0x80, 0), 120); // CELT, 2.5 ms
+        assert_eq!(samples(0x18 | 1, 0), 2 * 2880); // SILK, twice 60 ms
+        assert_eq!(samples(0x68, 0), 960); // hybrid, 20 ms
+        assert_eq!(samples(0xE0 | 3, 0x80 | 6), 6 * 120); // CELT, six times 2.5 ms
+        assert!(opus_samples(&[]).is_none() && opus_samples(&[3]).is_none());
     }
 
     /// Setup headers end in their modes, whatever comes before them.
