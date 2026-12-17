@@ -817,6 +817,9 @@ pub struct FrameEncoder {
     /// The current superblock's variance tree (built at the 64×64 root, read by the
     /// recursion). Transient per-SB scratch; `None` outside the variance path.
     vt: Option<VarTree>,
+    /// The frame's trees in superblock order, when the dispatch threshold pass
+    /// has built them: the same source and reference the search then asks about.
+    vts: std::sync::Arc<Vec<VarTree>>,
     /// Content-adaptive DISPATCH: per-SB, choose the variance partition when the SB's
     /// root residual variance is below `dispatch_thresh` (RD wins nothing there — it
     /// over-splits flat blocks), else the full RD search (where RD's finer partitions
@@ -1390,6 +1393,7 @@ impl FrameEncoder {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(24.0),
             vt: None,
+            vts: Default::default(),
             dispatch: crate::tune::var("VP9_DISPATCH").is_ok(),
             dispatch_thresh: crate::tune::var("VP9_DISPATCH_T")
                 .ok()
@@ -3240,6 +3244,11 @@ impl FrameEncoder {
     /// difficulty signal), source variance on key frames (no reference).
     fn build_vt(&mut self, mi_row: usize, mi_col: usize) {
         let _vt = prof::Scope::new(prof::S::VarTree);
+        let sb = mi_row / 8 * self.mi_cols.div_ceil(8) + mi_col / 8;
+        if let Some(tree) = self.vts.get(sb) {
+            self.vt = Some(tree.clone());
+            return;
+        }
         let (x0, y0) = (mi_col * 8, mi_row * 8);
         let (sw, sh, sstride) = (self.src[0].w, self.src[0].h, self.src[0].stride);
         let tree = {
@@ -3266,14 +3275,16 @@ impl FrameEncoder {
         }
         let sb_rows = self.mi_rows.div_ceil(8);
         let sb_cols = self.mi_cols.div_ceil(8);
-        let mut vars: Vec<i64> = Vec::with_capacity(sb_rows * sb_cols);
+        self.vts = Default::default();
+        let mut trees = Vec::with_capacity(sb_rows * sb_cols);
         for sbr in 0..sb_rows {
             for sbc in 0..sb_cols {
                 self.build_vt(sbr * 8, sbc * 8);
-                vars.push(self.vt.as_ref().unwrap().variance(3, 0, 0));
+                trees.extend(self.vt.take());
             }
         }
-        self.vt = None;
+        let mut vars: Vec<i64> = trees.iter().map(|t| t.variance(3, 0, 0)).collect();
+        self.vts = std::sync::Arc::new(trees);
         if vars.is_empty() {
             return;
         }
