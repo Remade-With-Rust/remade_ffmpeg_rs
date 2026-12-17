@@ -503,6 +503,10 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         (None, None) => None,
     };
 
+    if copy_audio {
+        format_options.set(rff::transcode::COPY_AUDIO, "1");
+    }
+
     let output = output_path.map(|path| OutputSpec {
         path,
         format: out_format,
@@ -516,7 +520,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             options: audio_opts,
             sample_format: audio_sample_format,
         }),
-        copy_audio,
         subtitle_codec,
         video_filters,
         filter_complex,
@@ -691,7 +694,8 @@ mod tests {
         let codec = |args: &[&str]| {
             let (out, warnings) = output(args);
             let options = out.audio_codec.map(|c| (c.codec, c.options));
-            (options, out.copy_audio, warnings.len())
+            let copy = out.format_options.get(rff::transcode::COPY_AUDIO).is_some();
+            (options, copy, warnings.len())
         };
         let (got, copy, warnings) = codec(&["-i", "a.wav", "-b:a", "96k", "out.ogg"]);
         let (id, options) = got.unwrap();

@@ -448,6 +448,8 @@ fn vorbis_is_copied_whole_with_its_tags() {
     transcode(&dir, "a.ogg", "e.wav", |_| {});
     let wav = std::fs::metadata(dir.join("e.wav")).unwrap().len();
     assert_eq!(wav, 44 + 4 * want.frames() as u64);
+    let mut options = rff::core::Dictionary::new();
+    options.set(rff::transcode::COPY_AUDIO, "1");
     let copy = TranscodeSpec {
         inputs: vec![InputSpec {
             path: dir.join("a.ogg"),
@@ -455,7 +457,7 @@ fn vorbis_is_copied_whole_with_its_tags() {
         }],
         outputs: vec![OutputSpec {
             path: dir.join("f.wav"),
-            copy_audio: true,
+            format_options: options,
             ..Default::default()
         }],
     };

@@ -205,8 +205,6 @@ pub struct OutputSpec {
     pub video_codec: Option<StreamCodec>,
     /// Audio codec for the output, if an audio stream is produced.
     pub audio_codec: Option<StreamCodec>,
-    /// `-c:a copy` was asked for: never re-encode audio, not even where the container calls for it.
-    pub copy_audio: bool,
     /// Subtitle codec (`-c:s subrip|webvtt`). Text-subtitle packets share one
     /// contract (plain text + ms timing), so this relabels the stream for the
     /// muxer rather than re-encoding anything.
@@ -1193,7 +1191,10 @@ pub fn run(engine: &Engine, spec: &TranscodeSpec) -> Result<TranscodeReport> {
         .ok()
         .and_then(|format| default_audio_codec(&format, &output.path))
     {
-        Some(default) if output.audio_codec.is_none() && !output.copy_audio => {
+        Some(default)
+            if output.audio_codec.is_none()
+                && output.format_options.get(COPY_AUDIO) != Some("1") =>
+        {
             let foreign = selection.iter().any(|&(inp, local)| {
                 let s = &input_streams[inp][local];
                 s.media_type == MediaType::Audio && !default.holds.contains(&s.codec_id)
@@ -1839,6 +1840,10 @@ fn open_input(engine: &Engine, input: &InputSpec) -> Result<(String, crate::prob
 /// Decide which container to mux an output as: explicit `-f`, else by
 /// extension. An `rtmp://` target implies FLV — that is the payload RTMP
 /// carries (matching FFmpeg's default for rtmp outputs).
+/// The option in [`OutputSpec::format_options`] that says, by `1`, that `-c:a copy` was asked for:
+/// audio is then never re-encoded, not even where the container calls for it.
+pub const COPY_AUDIO: &str = "copy_audio";
+
 /// What audio becomes in a file that holds one kind only.
 pub struct DefaultAudio {
     pub codec: CodecId,
