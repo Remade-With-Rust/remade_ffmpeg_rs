@@ -86,7 +86,7 @@ use crate::mv::{find_mv_refs, get_mode_context, lower_mv_precision, use_mv_hp, M
 use crate::predict::{build_intra_edges, predict};
 use crate::prob_tables::{DEFAULT_COEF_PROBS, KF_PARTITION_PROBS};
 use crate::quant::{ac_quant, dc_quant};
-use crate::token::get_scan;
+use crate::token::{get_scan, get_scan_steps};
 use crate::transform::{
     inv_basis_normsq_1d, inverse_transform_add_rows, inverse_transform_dc_add, TxType,
     INTRA_MODE_TO_TX_TYPE,
@@ -6972,8 +6972,7 @@ impl FrameEncoder {
             let _s = prof::Scope::new(prof::S::CoefCost);
             coef_cost(
                 &levels[..n],
-                scan,
-                nb,
+                get_scan_steps(tx_size, tx_type),
                 eob,
                 default_probs,
                 tx_size,
@@ -7131,7 +7130,16 @@ impl FrameEncoder {
                         d += ((s - r) * (s - r)) as u64;
                     }
                 }
-                let r = coef_cost(&lv[..n], scan, nb, e, probs, tx_size, ctx0, &mut tc[..n], 8);
+                let r = coef_cost(
+                    &lv[..n],
+                    get_scan_steps(tx_size, tx_type),
+                    e,
+                    probs,
+                    tx_size,
+                    ctx0,
+                    &mut tc[..n],
+                    8,
+                );
                 d as f64 + lambda * (r as f64 / 256.0)
             };
             let mut eob = eob;

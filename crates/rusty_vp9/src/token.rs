@@ -69,12 +69,12 @@ fn read_coeff(w: &mut Window, probs: &[u8], n: usize) -> i32 {
 #[derive(Clone, Copy)]
 pub struct ScanStep {
     /// Raster position of the coefficient.
-    pos: u16,
+    pub(crate) pos: u16,
     /// Raster positions of its two context neighbours.
-    nb: [u16; 2],
+    pub(crate) nb: [u16; 2],
     /// Its band times 6: `band6 + ctx` indexes the flattened `[band][ctx]`
     /// probability and count tables.
-    band6: u16,
+    pub(crate) band6: u16,
 }
 
 const fn scan_steps<const N: usize, const M: usize>(
