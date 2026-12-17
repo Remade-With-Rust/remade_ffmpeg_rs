@@ -266,6 +266,31 @@ impl Layout {
     }
 }
 
+/// The level each post is to take: the mean of the target, in decibels, over the stretch the post
+/// shapes, which is from the post before it to the one after. One line's value would carry whatever
+/// the target does there, and jump from block to block with it.
+fn post_levels(target: &[f32], fl: &Floor1, layout: &Layout, m: usize) -> Vec<f32> {
+    // Running sums of the logarithm; the target is level over most of its length.
+    let mut sums = Vec::with_capacity(m + 1);
+    let (mut sum, mut last, mut log) = (0.0f32, f32::NAN, 0.0);
+    sums.push(sum);
+    for &x in &target[..m] {
+        if x != last {
+            (last, log) = (x, x.max(1e-12).ln());
+        }
+        sum += log;
+        sums.push(sum);
+    }
+    let line = |i: usize| (fl.x_list[layout.order[i]] as usize).min(m - 1);
+    let mut levels = vec![0.0; layout.order.len()];
+    for (i, &post) in layout.order.iter().enumerate() {
+        let from = line(i.saturating_sub(1));
+        let to = line((i + 1).min(layout.order.len() - 1)) + 1;
+        levels[post] = ((sums[to] - sums[from]) / (to - from) as f32).exp();
+    }
+    levels
+}
+
 /// Fit + encode a floor-1 for one channel, emit its bits, and return the reconstructed
 /// curve (length `m`). `spectrum` is the channel's `m` MDCT coefficients.
 pub fn fit_and_encode_floor(
@@ -280,12 +305,10 @@ pub fn fit_and_encode_floor(
     let nposts = fl.x_list.len();
     let layout = Layout::get(fl);
 
-    // Fit each post to the (masking-threshold) target magnitude at its bin.
-    let target: Vec<i32> = (0..nposts)
-        .map(|i| {
-            let bin = (fl.x_list[i] as usize).min(m - 1);
-            db_index_for(target_mag[bin], fl.multiplier, range).min(range as u32 - 1) as i32
-        })
+    // Fit each post to the (masking-threshold) target magnitude around it.
+    let target: Vec<i32> = post_levels(target_mag, fl, &layout, m)
+        .iter()
+        .map(|&level| db_index_for(level, fl.multiplier, range).min(range as u32 - 1) as i32)
         .collect();
 
     // Incremental differential coding: mirrors compute_amplitude but derives each coded
