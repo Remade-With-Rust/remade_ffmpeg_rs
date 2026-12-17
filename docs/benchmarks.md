@@ -127,7 +127,30 @@ better on it than libvorbis at `-q 4`. Version 0.1 is averaged over the clips wh
 reached the score at all: 12, 10 and 7 of 14. Above about −0.2 the differences are too small
 to hear, and a small change in score is a large one in bitrate.
 
-Speed on one core, both at `-q 3`. libvorbis ran through FFmpeg, with FFmpeg's input and
+**Mono**, version 0.3, on the same clips mixed down:
+
+| Clip | `-q 1` ours | libvorbis | `-q 3` ours | libvorbis | `-q 5` ours | libvorbis |
+|---|---:|---:|---:|---:|---:|---:|
+| guitar | 63 / −0.29 | 62 / −0.34 | 78 / −0.12 | 73 / −0.15 | 93 / −0.04 | 84 / −0.05 |
+| guitar 2 | 58 / −0.92 | 52 / −1.47 | 71 / −0.29 | 69 / −0.32 | 84 / −0.05 | 84 / −0.04 |
+| guitar 3 | 63 / −0.27 | 62 / −0.27 | 78 / −0.10 | 74 / −0.11 | 92 / −0.01 | 86 / −0.04 |
+| piano | 45 / −0.20 | 43 / −0.53 | 59 / 0.05 | 55 / −0.09 | 78 / 0.11 | 69 / 0.09 |
+| piano 2 | 45 / −0.22 | 43 / −0.48 | 61 / 0.06 | 55 / −0.06 | 81 / 0.09 | 69 / 0.07 |
+| piano 3 | 45 / −0.22 | 43 / −0.62 | 60 / 0.05 | 55 / −0.10 | 80 / 0.14 | 68 / 0.08 |
+| vocals | 61 / −0.30 | 56 / −0.54 | 79 / −0.04 | 65 / −0.25 | 96 / 0.04 | 74 / −0.08 |
+| vocals 2 | 61 / −0.27 | 56 / −0.55 | 79 / −0.05 | 65 / −0.22 | 95 / 0.01 | 75 / −0.08 |
+| vocals 3 | 60 / −0.47 | 55 / −0.94 | 77 / −0.05 | 67 / −0.26 | 93 / 0.03 | 78 / −0.04 |
+| rock | 73 / −0.08 | 55 / −0.68 | 92 / 0.04 | 71 / −0.20 | 112 / 0.09 | 93 / −0.02 |
+| loud | 74 / −0.04 | 60 / −0.27 | 93 / 0.06 | 69 / −0.12 | 113 / 0.07 | 84 / −0.01 |
+| live | 68 / −0.11 | 81 / −0.19 | 84 / −0.05 | 97 / −0.04 | 101 / −0.04 | 118 / −0.30 |
+| applause | 68 / −0.08 | 75 / −0.17 | 83 / −0.04 | 92 / −0.06 | 98 / −0.00 | 117 / −0.62 |
+| speech | 40 / −2.18 | 36 / −1.70 | 48 / −0.66 | 42 / −1.59 | 57 / 0.08 | 49 / −0.30 |
+| **mean** | 59 / −0.40 | 56 / −0.62 | 74 / −0.08 | 68 / −0.26 | 91 / 0.04 | 82 / −0.10 |
+
+For the score libvorbis has, mono needs 0.93× its bitrate at `-q 2` (0.76–1.15 over the clips),
+0.95× at `-q 3` (0.78–1.07) and 0.96× at `-q 4` (0.76–1.04).
+
+Speed on one core with stereo, both at `-q 3`. libvorbis ran through FFmpeg, with FFmpeg's input and
 output subtracted; the fastest of 15 interleaved rounds each. Ours was faster in
 all 15 on every clip.
 
