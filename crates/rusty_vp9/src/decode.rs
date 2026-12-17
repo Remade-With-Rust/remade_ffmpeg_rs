@@ -417,8 +417,20 @@ pub(crate) fn clamp_mv_umv(
     let spel_bottom = spel_top - 16;
     let sx = 1 << (1 - ss_x);
     let sy = 1 << (1 - ss_y);
-    let row = (mv.0 * sy).clamp(edges.2 * sy - spel_top, edges.3 * sy + spel_bottom);
-    let col = (mv.1 * sx).clamp(edges.0 * sx - spel_left, edges.1 * sx + spel_right);
+    // Not `clamp`, which panics on crossed bounds: the encoder scores 8x8 parts of
+    // a block against the block's own edges, and those cross when it hangs far
+    // below a short frame. The upper bound then wins, as in libvpx.
+    let within = |v: i32, lo: i32, hi: i32| v.max(lo).min(hi);
+    let row = within(
+        mv.0 * sy,
+        edges.2 * sy - spel_top,
+        edges.3 * sy + spel_bottom,
+    );
+    let col = within(
+        mv.1 * sx,
+        edges.0 * sx - spel_left,
+        edges.1 * sx + spel_right,
+    );
     (row, col)
 }
 

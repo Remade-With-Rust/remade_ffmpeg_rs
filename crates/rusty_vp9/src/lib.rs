@@ -621,9 +621,22 @@ impl Vp9Decoder {
     }
 
     /// Decode and return the next displayable frame. [`Error::Again`] means
-    /// more input is needed (or the just-decoded frame was hidden);
-    /// [`Error::Eof`] means the stream is drained after [`flush`](Vp9Decoder::flush).
+    /// more input is needed: every packet pushed so far has been decoded, hidden
+    /// frames included. [`Error::Eof`] means the stream is drained after
+    /// [`flush`](Vp9Decoder::flush).
     pub fn next_frame(&mut self) -> Result<DecodedFrame> {
+        loop {
+            match self.decode_queued() {
+                // A hidden frame: the one it was coded for is behind it.
+                Err(Error::Again) if !self.queue.is_empty() => {}
+                done => return done,
+            }
+        }
+    }
+
+    /// Decode the frame at the head of the queue. [`Error::Again`] if there is
+    /// none, or it is not shown.
+    fn decode_queued(&mut self) -> Result<DecodedFrame> {
         let Some((data, pts, display)) = self.queue.pop_front() else {
             return if self.eof {
                 Err(Error::Eof)
