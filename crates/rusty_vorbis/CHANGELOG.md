@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.0...rusty_vorbis-v0.4.1) - 2026-12-17
+
+### Other
+
+- A shorter README. The code is that of 0.4.0.
+
 ## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.3.0...rusty_vorbis-v0.4.0) - 2026-12-17
 
 ### Improved
