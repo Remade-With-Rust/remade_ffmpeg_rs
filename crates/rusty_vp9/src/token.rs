@@ -298,15 +298,18 @@ pub fn default_coef_probs(tx: usize, plane: usize, refr: usize) -> &'static [[[u
 /// entry is a leaf (negated token), a positive entry is the next node index.
 /// Used by the partition / intra-mode decoders (stage E).
 pub fn read_tree(bd: &mut BoolDecoder, tree: &[i8], probs: &[u8]) -> i32 {
+    let mut w = bd.window();
     let mut i: usize = 0;
-    loop {
-        let b = bd.read_bool(probs[i >> 1]) as usize;
+    let leaf = loop {
+        let b = w.read(probs[i >> 1]) as usize;
         let next = tree[i + b];
         if next <= 0 {
-            return (-next) as i32;
+            break (-next) as i32;
         }
         i = next as usize;
-    }
+    };
+    bd.restore(w);
+    leaf
 }
 
 #[cfg(test)]
