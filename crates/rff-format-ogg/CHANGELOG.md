@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.9...rff-format-ogg-v0.9.10) - 2026-12-17
+
+### Fixed
+
+- *(rff-format-ogg)* page Vorbis packets at their own durations
+
 ## [0.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.6.3...rff-format-ogg-v0.7.0) - 2026-11-21
 
 ### Fixed

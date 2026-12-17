@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.4.3...rusty_svgtree-v0.4.4) - 2026-12-17
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.4.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_svgtree-v0.4.2...rusty_svgtree-v0.4.3) - 2026-12-05
 
 ### Other
