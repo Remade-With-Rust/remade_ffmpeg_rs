@@ -317,6 +317,43 @@ fn post_levels(target: &[f32], fl: &Floor1, layout: &Layout, m: usize) -> Vec<f3
     levels
 }
 
+/// The value that codes a post for the least of bits and miss together, and its subclass: the post
+/// is put on the line through its neighbours, or up to [`REACH`] steps from its target. Of equals,
+/// the line wins, then the lowest.
+fn best_value(
+    codes: &[(f32, u8)],
+    target: i32,
+    predicted: i32,
+    range: i32,
+    weight: f32,
+) -> (u32, usize) {
+    let price = |post: i32| {
+        let coded = encode_val(post, predicted, range);
+        let (bits, subclass) = codes[coded as usize];
+        let miss = (post - target) as f32;
+        (bits + weight * miss * miss, (coded, usize::from(subclass)))
+    };
+    // The lowest post there is, so that nothing of the same cost comes before it.
+    let mut place = i32::MIN;
+    let (mut least, mut best) = price(predicted.clamp(0, range - 1));
+    for away in 0..=REACH {
+        let miss = away as f32;
+        if weight * miss * miss > least {
+            break; // No bits are few enough to make up for it, here or further out.
+        }
+        for post in [target - away, target + away] {
+            if !(0..range).contains(&post) {
+                continue;
+            }
+            let (cost, value) = price(post);
+            if cost < least || (cost == least && post < place) {
+                (least, best, place) = (cost, value, post);
+            }
+        }
+    }
+    best
+}
+
 /// Fit + encode a floor-1 for one channel, emit its bits, and return the reconstructed
 /// curve (length `m`). `spectrum` is the channel's `m` MDCT coefficients.
 pub fn fit_and_encode_floor(
@@ -363,18 +400,7 @@ pub fn fit_and_encode_floor(
         // lies near the line through its neighbours is often best left there.
         let codes = &layout.codes[layout.classes[i]];
         let weight = MISS_BITS * (hx - lx) as f32 / m as f32;
-        let mut best = f32::INFINITY;
-        let (mut val, mut sc) = (0, 0);
-        let near = (target[i] - REACH).max(0)..=(target[i] + REACH).min(range - 1);
-        for post in std::iter::once(predicted.clamp(0, range - 1)).chain(near) {
-            let coded = encode_val(post, predicted, range);
-            let (bits, subclass) = codes[coded as usize];
-            let miss = (post - target[i]) as f32;
-            let cost = bits + weight * miss * miss;
-            if cost < best {
-                (best, val, sc) = (cost, coded, usize::from(subclass));
-            }
-        }
+        let (val, sc) = best_value(codes, target[i], predicted, range, weight);
         floor1_y[i] = val;
         subclass[i] = sc;
         if val > 0 {
@@ -501,6 +527,40 @@ mod tests {
             for mag in mags {
                 assert_eq!(db_index_for(mag, multiplier, range), scan(mag), "{mag}");
             }
+        }
+    }
+
+    #[test]
+    fn best_value_matches_trying_every_post() {
+        let mut seed = 3u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        for round in 0..20_000 {
+            let range = RANGES[round % 4];
+            let mut codes: Vec<(f32, u8)> = (0..range)
+                .map(|_| match random(4) {
+                    0 => (f32::INFINITY, 0),
+                    _ => (random(12) as f32, random(4) as u8),
+                })
+                .collect();
+            codes[0].0 = random(8) as f32;
+            let target = random(range as u32) as i32;
+            let predicted = random(range as u32) as i32;
+            let weight = [0.0, 0.01, 0.125, 0.5, 3.2][random(5) as usize];
+            let near = (target - REACH).max(0)..=(target + REACH).min(range - 1);
+            let (mut least, mut want) = (f32::INFINITY, (0, 0));
+            for post in std::iter::once(predicted).chain(near) {
+                let coded = encode_val(post, predicted, range);
+                let (bits, subclass) = codes[coded as usize];
+                let miss = (post - target) as f32;
+                let cost = bits + weight * miss * miss;
+                if cost < least {
+                    (least, want) = (cost, (coded, usize::from(subclass)));
+                }
+            }
+            assert_eq!(best_value(&codes, target, predicted, range, weight), want);
         }
     }
 
