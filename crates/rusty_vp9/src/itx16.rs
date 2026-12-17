@@ -5,7 +5,8 @@
 //! add up, in magnitude, to no more than [`MAX_ABS_SUM`], every value either
 //! pass can produce fits `i16`, and the same arithmetic runs 8 or 16 lines at a
 //! time with `pmaddwd`. The sum comes with the load, so the check is nearly
-//! free; a block above it takes the 32-bit path.
+//! free. A 16x16 or 32x32 block above it may still have every row, then every
+//! column, within it; any other takes the 32-bit path.
 //!
 //! The butterflies are written once, as a macro over a lane type. The tests
 //! instantiate the same text with a type that tracks, for every intermediate,
@@ -531,7 +532,7 @@ unsafe fn hsum(x: __m128i) -> i32 {
 }
 
 /// Inverse transform and add, in 16-bit lanes. Returns `false`, having written
-/// nothing, when the block is outside [`MAX_ABS_SUM`].
+/// nothing, when a line of the block is outside [`MAX_ABS_SUM`].
 ///
 /// # Safety
 /// AVX2 is present. `n` is 4, 8, 16 or 32, and 32 only with `DctDct`.
@@ -699,7 +700,11 @@ unsafe fn add_large<const N: usize>(
     }
     let s1 = hsum(sums[1]);
     let s23 = hsum(_mm_add_epi32(sums[2], sums[3]));
-    if hsum(sums[0]) + s1 + s23 > MAX_ABS_SUM {
+    // The whole block within the bound is enough for both passes. Failing that,
+    // each needs only its own lines within it: rows now, columns once they are
+    // known. Large blocks at a coarse quantizer get here.
+    let by_line = hsum(sums[0]) + s1 + s23 > MAX_ABS_SUM;
+    if by_line && !rows_fit::<N>(buf, nz_rows) {
         return false;
     }
     let cols = if s23 != 0 {
@@ -746,6 +751,10 @@ unsafe fn add_large<const N: usize>(
         }
     }
 
+    if by_line && !columns_fit::<N>(buf, rows) {
+        return false;
+    }
+
     let round = _mm256_set1_epi16(1 << (15 - 6));
     let maxv = _mm256_set1_epi16(max as i16);
     for x in (0..N).step_by(16) {
@@ -779,6 +788,44 @@ unsafe fn add_large<const N: usize>(
         }
     }
     true
+}
+
+/// Whether each of the first `rows` rows sums, in magnitude, to at most
+/// [`MAX_ABS_SUM`].
+///
+/// # Safety
+/// AVX2; `rows * N` readable values.
+#[target_feature(enable = "avx2")]
+#[cold]
+unsafe fn rows_fit<const N: usize>(buf: *const i16, rows: usize) -> bool {
+    (0..rows).all(|r| {
+        let mut sum = _mm_setzero_si128();
+        for k in (0..N).step_by(8) {
+            let v = _mm_loadu_si128(buf.add(r * N + k) as *const __m128i);
+            sum = _mm_add_epi32(sum, abs_sum(v));
+        }
+        hsum(sum) <= MAX_ABS_SUM
+    })
+}
+
+/// The same of each column.
+///
+/// # Safety
+/// AVX2; `rows * N` readable values.
+#[target_feature(enable = "avx2")]
+#[cold]
+unsafe fn columns_fit<const N: usize>(buf: *const i16, rows: usize) -> bool {
+    let mut over = _mm256_setzero_si256();
+    for k in (0..N).step_by(16) {
+        let mut sum = _mm256_setzero_si256();
+        for r in 0..rows {
+            let v = _mm256_loadu_si256(buf.add(r * N + k) as *const __m256i);
+            sum = _mm256_adds_epu16(sum, _mm256_abs_epi16(v));
+        }
+        let past = _mm256_subs_epu16(sum, _mm256_set1_epi16(MAX_ABS_SUM as i16));
+        over = _mm256_or_si256(over, past);
+    }
+    _mm256_testz_si256(over, over) != 0
 }
 
 #[cfg(test)]
@@ -910,7 +957,7 @@ mod tests {
             s ^= s << 17;
             s as usize >> 8
         };
-        let (mut took, mut declined) = (0, 0);
+        let (mut took, mut declined, mut past) = (0, 0, 0);
         for n in [4usize, 8, 16, 32] {
             for tx in [
                 TxType::DctDct,
@@ -945,7 +992,8 @@ mod tests {
                     let mut got = base.clone();
                     // SAFETY: AVX2 checked; `n` and `tx` as documented.
                     let ok = unsafe { inverse_add(&co, n, tx, &mut got, stride, max, nz_rows) };
-                    assert_eq!(ok, sum <= MAX_ABS_SUM as i64, "{n} {tx:?} sum {sum}");
+                    assert!(ok || sum > MAX_ABS_SUM as i64, "{n} {tx:?} sum {sum}");
+                    past += (ok && sum > MAX_ABS_SUM as i64) as usize;
                     let mut want = base;
                     if ok {
                         took += 1;
@@ -959,6 +1007,9 @@ mod tests {
                 }
             }
         }
-        assert!(took > 20_000 && declined > 3_000, "{took} {declined}");
+        assert!(
+            took > 20_000 && declined > 2_000 && past > 500,
+            "{took} {declined} {past}"
+        );
     }
 }

@@ -2450,8 +2450,10 @@ impl Reconstructor {
         let step = 1usize << tx_size;
         // Only ≤16×16 intra luma uses the mode-derived hybrid transform.
         let hybrid = !(mi.is_inter || self.lossless || plane != 0 || tx_size == 3);
-        for row in (0..max_h).step_by(step) {
-            for col in (0..max_w).step_by(step) {
+        let mut row = 0;
+        while row < max_h {
+            let mut col = 0;
+            while col < max_w {
                 let mut tx_type = TxType::DctDct;
                 if !mi.is_inter {
                     let mode = if plane != 0 {
@@ -2469,7 +2471,9 @@ impl Reconstructor {
                 if !mi.skip {
                     self.residual_tx_block(b, &grid, tx_type, row, col);
                 }
+                col += step;
             }
+            row += step;
         }
         Ok(())
     }
