@@ -27,6 +27,7 @@ use std::path::PathBuf;
 
 use rff::codec::CodecParams;
 use rff::core::{CodecId, Error, Frame, SampleFormat};
+use rff::transcode::{InputSpec, OutputSpec, TranscodeSpec};
 use rff::Engine;
 
 fn testdata(name: &str) -> PathBuf {
@@ -379,4 +380,85 @@ fn own_vorbis_files_are_whole() {
             }
         }
     }
+}
+
+/// Run the engine on files in a folder of its own.
+fn transcode(dir: &std::path::Path, input: &str, output: &str, set: impl FnOnce(&mut OutputSpec)) {
+    let mut out = OutputSpec {
+        path: dir.join(output),
+        overwrite: true,
+        ..Default::default()
+    };
+    set(&mut out);
+    let spec = TranscodeSpec {
+        inputs: vec![InputSpec {
+            path: dir.join(input),
+            format: None,
+        }],
+        outputs: vec![out],
+    };
+    rff::transcode::run(&Engine::new(), &spec).unwrap_or_else(|e| panic!("{input} {output}: {e}"));
+}
+
+/// Vorbis goes from file to file without being coded again: the same samples, the same end, and
+/// times that go up. Tags come along, and can be changed and taken away.
+#[test]
+fn vorbis_is_copied_whole_with_its_tags() {
+    let dir = std::env::temp_dir().join(format!("rff_vorbis_copy_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = "vorbis_stereo_43972.ogg";
+    std::fs::copy(testdata(fixture), dir.join(fixture)).unwrap();
+    let tagged = |o: &mut OutputSpec| {
+        o.metadata.set("title", "Grüße");
+        o.metadata.set("track", "3");
+    };
+    transcode(&dir, fixture, "a.ogg", tagged);
+    transcode(&dir, "a.ogg", "b.mkv", |_| {});
+    transcode(&dir, "b.mkv", "c.ogg", |_| {});
+    transcode(&dir, "c.ogg", "d.ogg", |o| o.metadata.set("track", ""));
+    let want = decode(fixture);
+    for name in ["a.ogg", "c.ogg", "d.ogg"] {
+        let got = decode_bytes(std::fs::read(dir.join(name)).unwrap());
+        assert_eq!(got.frames(), want.frames(), "{name}");
+        assert!(got.samples == want.samples, "{name}");
+    }
+    let engine = Engine::new();
+    let open = |format: &str, name: &str| {
+        let file = std::fs::File::open(dir.join(name)).unwrap();
+        let mut dem = engine.formats.open_demuxer(format, Box::new(file)).unwrap();
+        dem.read_header().unwrap();
+        dem
+    };
+    let mut mkv = open("matroska", "b.mkv");
+    let mut times = Vec::new();
+    while let Ok(p) = mkv.read_packet() {
+        times.push(p.pts.unwrap());
+    }
+    assert!(times.windows(2).all(|t| t[0] <= t[1]), "{times:?}");
+    assert!((950..1000).contains(times.last().unwrap()), "{times:?}");
+    let tag = |name: &str, key: &str| {
+        let dem = open("ogg", name);
+        dem.metadata().unwrap().get(key).map(str::to_string)
+    };
+    assert_eq!(tag("c.ogg", "title").as_deref(), Some("Grüße"));
+    assert_eq!(tag("c.ogg", "track").as_deref(), Some("3"));
+    assert_eq!(tag("d.ogg", "title").as_deref(), Some("Grüße"));
+    assert_eq!(tag("d.ogg", "track"), None);
+    // A WAV file cannot hold Vorbis, so it is decoded, unless a copy was asked for.
+    transcode(&dir, "a.ogg", "e.wav", |_| {});
+    let wav = std::fs::metadata(dir.join("e.wav")).unwrap().len();
+    assert_eq!(wav, 44 + 4 * want.frames() as u64);
+    let copy = TranscodeSpec {
+        inputs: vec![InputSpec {
+            path: dir.join("a.ogg"),
+            format: None,
+        }],
+        outputs: vec![OutputSpec {
+            path: dir.join("f.wav"),
+            copy_audio: true,
+            ..Default::default()
+        }],
+    };
+    assert!(rff::transcode::run(&engine, &copy).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -28,6 +28,13 @@ impl Dictionary {
         self.get(key).and_then(|v| v.parse().ok())
     }
 
+    /// Parse a number that may have a fraction (`-q:a 3.5`), returning `None` if absent, malformed or
+    /// not finite.
+    pub fn get_float(&self, key: &str) -> Option<f64> {
+        let value: f64 = self.get(key)?.trim().parse().ok()?;
+        value.is_finite().then_some(value)
+    }
+
     /// Parse a bitrate-valued option with FFmpeg's `k`/`M` suffixes
     /// (`128k` → 128 000, `1M` → 1 000 000; a bare number is taken as-is).
     /// Case-insensitive; returns `None` if absent or malformed.

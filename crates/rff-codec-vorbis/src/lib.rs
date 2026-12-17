@@ -352,15 +352,18 @@ impl Default for VorbisEncoder {
 
 impl Encoder for VorbisEncoder {
     fn configure(&mut self, options: &Dictionary) -> Result<()> {
-        if let Some(b) = options.get_int("b") {
-            if b > 0 {
-                self.inner.set_bitrate_bps(b as i32);
-            }
+        // `-b:a`: the average to aim for.
+        if let Some(b) = options.get_bitrate("b").filter(|&b| b > 0) {
+            self.inner
+                .set_bitrate_bps(u32::try_from(b).unwrap_or(u32::MAX));
         }
         // `-q:a` / `-qscale:a` (Vorbis quality, −1..=10) takes precedence when present.
-        if let Some(q) = options.get_int("q").or_else(|| options.get_int("qscale")) {
+        if let Some(q) = options
+            .get_float("q")
+            .or_else(|| options.get_float("qscale"))
+        {
             self.inner
-                .set_quality(rusty_vorbis::quality01_from_vorbis_q(q as f64));
+                .set_quality(rusty_vorbis::quality01_from_vorbis_q(q));
         }
         Ok(())
     }

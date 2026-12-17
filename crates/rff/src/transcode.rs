@@ -205,6 +205,8 @@ pub struct OutputSpec {
     pub video_codec: Option<StreamCodec>,
     /// Audio codec for the output, if an audio stream is produced.
     pub audio_codec: Option<StreamCodec>,
+    /// `-c:a copy` was asked for: never re-encode audio, not even where the container calls for it.
+    pub copy_audio: bool,
     /// Subtitle codec (`-c:s subrip|webvtt`). Text-subtitle packets share one
     /// contract (plain text + ms timing), so this relabels the stream for the
     /// muxer rather than re-encoding anything.
@@ -396,6 +398,17 @@ impl CopyOp {
             }
             packet.pts = packet.pts.map(|p| p - self.start_ticks);
             packet.dts = packet.dts.map(|d| d - self.start_ticks);
+            packet.end_position = packet.end_position.map(|e| e - self.start_ticks);
+        }
+        // An Ogg stream ends where its last page says, which containers that go by packets have to
+        // be told as padding.
+        if let (true, Some(end), Some(pts)) =
+            (packet.flags.end_of_stream, packet.end_position, packet.pts)
+        {
+            let over = pts.saturating_add(packet.duration).saturating_sub(end);
+            if (1..=packet.duration).contains(&over) {
+                packet.discard_padding = u32::try_from(over).unwrap_or(0);
+            }
         }
         packet.stream_index = self.out_index;
         Some(packet)
@@ -1174,6 +1187,32 @@ pub fn run(engine: &Engine, spec: &TranscodeSpec) -> Result<TranscodeReport> {
         output
     };
 
+    // The same for audio: a WAV or an Ogg file cannot hold what most other files have.
+    let mut output_owned;
+    let output = match resolve_output_format(engine, output)
+        .ok()
+        .and_then(|format| default_audio_codec(&format, &output.path))
+    {
+        Some(default) if output.audio_codec.is_none() && !output.copy_audio => {
+            let foreign = selection.iter().any(|&(inp, local)| {
+                let s = &input_streams[inp][local];
+                s.media_type == MediaType::Audio && !default.holds.contains(&s.codec_id)
+            });
+            if foreign {
+                output_owned = output.clone();
+                output_owned.audio_codec = Some(StreamCodec {
+                    codec: default.codec,
+                    options: Dictionary::default(),
+                    sample_format: default.sample_format,
+                });
+                &output_owned
+            } else {
+                output
+            }
+        }
+        _ => output,
+    };
+
     // Per-input op tables (Skip for unselected streams) + ordered output streams.
     let mut per_input_ops: Vec<Vec<StreamOp>> = input_streams
         .iter()
@@ -1241,8 +1280,14 @@ pub fn run(engine: &Engine, spec: &TranscodeSpec) -> Result<TranscodeReport> {
                 .open_muxer(&out_format, rff_io::create(out_path_str)?)?,
         },
     };
-    if !output.metadata.is_empty() {
-        muxer.set_metadata(&output.metadata);
+    let keep_tags = output.format_options.get("map_metadata") != Some("-1");
+    let tags = output_tags(
+        demuxers[0].metadata().filter(|_| keep_tags),
+        &output.metadata,
+    );
+    let taken_away = !keep_tags || output.metadata.iter().any(|(_, value)| value.is_empty());
+    if !tags.is_empty() || taken_away {
+        muxer.set_metadata(&tags);
     }
     // Format options (`-movflags +faststart`) reach byte-sink muxers too; a
     // path muxer already took them in its factory.
@@ -1591,9 +1636,13 @@ fn build_op(
             // decoders (AAC/Opus/Vorbis/FLAC/MP3) emit f32, so default to that
             // when the input doesn't declare a format.
             let target_sample_format = target.sample_format;
-            os.sample_format = target_sample_format
-                .or(stream.sample_format)
-                .or(Some(SampleFormat::F32));
+            // Encoders take s16 and f32; the input's own format only counts if it is one of them.
+            let own = stream.sample_format.map(|own| match own {
+                SampleFormat::S24 | SampleFormat::S32 | SampleFormat::F64 => SampleFormat::F32,
+                SampleFormat::U8 => SampleFormat::S16,
+                other => other,
+            });
+            os.sample_format = target_sample_format.or(own).or(Some(SampleFormat::F32));
             // The muxer writes os.sample_format into the container header
             // BEFORE any frame is seen, so every frame must be conformed to
             // that committed format — decoders may legitimately emit either
@@ -1790,6 +1839,59 @@ fn open_input(engine: &Engine, input: &InputSpec) -> Result<(String, crate::prob
 /// Decide which container to mux an output as: explicit `-f`, else by
 /// extension. An `rtmp://` target implies FLV — that is the payload RTMP
 /// carries (matching FFmpeg's default for rtmp outputs).
+/// What audio becomes in a file that holds one kind only.
+pub struct DefaultAudio {
+    pub codec: CodecId,
+    pub sample_format: Option<SampleFormat>,
+    /// What such a file can hold as it is.
+    holds: &'static [CodecId],
+}
+
+/// The audio codec for an output of `format` (a muxer's name) at `path`, if the format calls for one:
+/// what FFmpeg takes without `-c:a`.
+pub fn default_audio_codec(format: &str, path: &std::path::Path) -> Option<DefaultAudio> {
+    let opus = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("opus"));
+    let (codec, holds): (_, &'static [CodecId]) = match format {
+        "wav" => (CodecId::Pcm, &[CodecId::Pcm]),
+        "flac" => (CodecId::Flac, &[CodecId::Flac]),
+        "mp3" => (CodecId::Mp3, &[CodecId::Mp3]),
+        "ogg" if opus => (CodecId::Opus, &[CodecId::Opus]),
+        "ogg" => (CodecId::Vorbis, &[CodecId::Vorbis, CodecId::Opus]),
+        _ => return None,
+    };
+    Some(DefaultAudio {
+        codec,
+        sample_format: (codec == CodecId::Pcm).then_some(SampleFormat::S16),
+        holds,
+    })
+}
+
+/// The tags of the output: those of the first input, then the ones asked for, which replace them. An
+/// empty one takes a tag away. What describes the file they came from is left behind.
+fn output_tags(input: Option<&Dictionary>, asked: &Dictionary) -> Dictionary {
+    const OF_THE_FILE: [&str; 6] = [
+        "major_brand",
+        "minor_version",
+        "compatible_brands",
+        "creation_time",
+        "duration",
+        "encoder",
+    ];
+    let mut tags = Dictionary::new();
+    let all = input.into_iter().flat_map(Dictionary::iter);
+    for (name, value) in all {
+        if !OF_THE_FILE.iter().any(|f| f.eq_ignore_ascii_case(name)) && asked.get(name).is_none() {
+            tags.set(name, value);
+        }
+    }
+    for (name, value) in asked.iter().filter(|(_, value)| !value.is_empty()) {
+        tags.set(name, value);
+    }
+    tags
+}
+
 fn resolve_output_format(engine: &Engine, output: &OutputSpec) -> Result<String> {
     if let Some(forced) = &output.format {
         return Ok(forced.clone());
