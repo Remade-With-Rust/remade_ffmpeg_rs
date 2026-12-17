@@ -1436,6 +1436,34 @@ pub fn loop_filter_frame(
     if h.loop_filter_level == 0 {
         return;
     }
+    // The kernels take 8 samples of an edge at a time. A chroma plane cut to the
+    // width of an odd number of mode-info columns ends 4 samples into its last
+    // step, which would run on into the next row: filter such a plane in a copy
+    // with room for it. (The samples past the edge are written, never read by a
+    // filter inside it.)
+    let room = |stride: usize, ss_x: usize| {
+        let need = mi_cols.div_ceil(1 << ss_x) * 8;
+        (stride < need).then_some(need)
+    };
+    if let Some(k) = planes.iter().position(|p| room(p.1, p.2).is_some()) {
+        let stride = planes[k].1;
+        let need = room(stride, planes[k].2).unwrap_or(stride);
+        let rows = planes[k].0.len() / stride;
+        let mut wide = vec![0u16; need * rows];
+        for (w, row) in wide.chunks_mut(need).zip(planes[k].0.chunks(stride)) {
+            w[..row.len()].copy_from_slice(row);
+        }
+        let mut all: Vec<(&mut [u16], usize, usize, usize)> = planes
+            .iter_mut()
+            .map(|(buf, stride, ss_x, ss_y)| (&mut **buf, *stride, *ss_x, *ss_y))
+            .collect();
+        (all[k].0, all[k].1) = (&mut wide, need);
+        loop_filter_frame(&mut all, mi_grid, mi_rows, mi_cols, h);
+        for (w, row) in wide.chunks(need).zip(planes[k].0.chunks_mut(stride)) {
+            row.copy_from_slice(&w[..row.len()]);
+        }
+        return;
+    }
     let lf = build_lf_info(h);
     let bd = h.bit_depth.max(8) as i32;
     let simd = simd_levels(&lf);

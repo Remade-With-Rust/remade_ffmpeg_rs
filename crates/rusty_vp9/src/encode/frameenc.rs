@@ -8861,6 +8861,44 @@ mod tests {
         }
     }
 
+    /// A frame an odd number of 8x8 blocks wide has chroma planes 4 samples short
+    /// of a filter step, and the deblocker used to wrap its last step into the
+    /// next row: the reconstruction, and every frame predicted from it, drifted
+    /// from what a decoder shows. All three planes, over several frames.
+    #[test]
+    fn odd_block_widths_do_not_drift() {
+        for (cw, ch) in [(24usize, 40usize), (40, 24), (72, 56), (88, 72), (136, 8)] {
+            for qindex in [40u32, 120, 200] {
+                let px = |x: usize, y: usize, t: usize, p: usize| {
+                    let (x, y) = (x + 2 * t, y + t);
+                    (128 + (x * (3 + p) + y * 5) % 64 + (x / 5 * 7 ^ y / 3 * 11) % 23) as u16
+                };
+                let frame = |t: usize| -> [Vec<u16>; 3] {
+                    std::array::from_fn(|p| {
+                        let ss = (p > 0) as usize;
+                        let (w, h) = (cw >> ss, ch >> ss);
+                        (0..w * h).map(|i| px(i % w, i / w, t, p)).collect()
+                    })
+                };
+                let mut refr = None;
+                let mut dec = crate::Vp9Decoder::new();
+                for t in 0..5 {
+                    let (w, h) = (cw as u32, ch as u32);
+                    let mut enc = FrameEncoder::new(w, h, qindex as _, frame(t), refr.take());
+                    let bytes = enc.encode_frame();
+                    let recon = enc.recon_owned();
+                    dec.push(&bytes, None).unwrap();
+                    let got = dec.next_frame().unwrap();
+                    for (p, (plane, want)) in got.planes.iter().zip(&recon).enumerate() {
+                        let want: Vec<u8> = want.iter().map(|&v| v as u8).collect();
+                        assert!(*plane == want, "{cw}x{ch} q {qindex} frame {t} plane {p}");
+                    }
+                    refr = Some(recon);
+                }
+            }
+        }
+    }
+
     /// A P frame that perfectly re-predicts most of its blocks (ZEROMV, no residual)
     /// must code them `skip` — coding skip=false with empty EOB tokens is decoded
     /// consistently by *us* but drifts a conformant decoder (libvpx/ffmpeg). Assert
