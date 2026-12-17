@@ -495,15 +495,20 @@ impl VorbisEncoder {
     /// put it out; for the last one it is the end of the input.
     fn produce(&mut self, finished: bool) -> Result<()> {
         let there = self.chans.first().map_or(0, Vec::len);
-        let window = self.budget.samples(self.sample_rate, self.channels);
-        if self.bitrate.is_some() && self.budget.quality.is_none() && !finished && there < window {
-            return Ok(());
+        // For a bitrate, the first blocks are those that start in the window, all at once.
+        let mut first = 0;
+        if self.bitrate.is_some() && self.budget.quality.is_none() {
+            let window = self.budget.samples(self.sample_rate, self.channels).max(1);
+            first = self.ready.partition_point(|b| b.at < window);
+            if first == self.ready.len() && !finished {
+                return Ok(());
+            }
         }
         let mut blocks = std::mem::take(&mut self.ready);
         self.since = None;
         blocks.iter_mut().for_each(|b| b.at -= self.base);
         let out = match self.bitrate {
-            Some(bps) => self.encode_to_budget(&blocks, f64::from(bps))?,
+            Some(bps) => self.encode_to_budget(&blocks, first, f64::from(bps))?,
             None => self.encode(&blocks, self.quality)?,
         };
 
@@ -650,19 +655,24 @@ impl VorbisEncoder {
         out.into_iter().collect()
     }
 
-    /// The packets of `blocks` for a stream of `bps` on average. The first ones are all of the stream,
-    /// or a window of it, and settle the quality.
-    fn encode_to_budget(&mut self, blocks: &[plan::Block], bps: f64) -> Result<Vec<Vec<u8>>> {
-        if self.budget.quality.is_none() {
-            let (quality, packets) = self.encode_at_bitrate(blocks, bps)?;
+    /// The packets of `blocks` for a stream of `bps` on average. The `first` ones, if any, are all of
+    /// the stream or a window of it, and settle the quality.
+    fn encode_to_budget(
+        &mut self,
+        blocks: &[plan::Block],
+        first: usize,
+        bps: f64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (window, mut rest) = blocks.split_at(first);
+        let mut out = Vec::with_capacity(blocks.len());
+        if !window.is_empty() {
+            let (quality, packets) = self.encode_at_bitrate(window, bps)?;
             self.budget.quality = Some(quality);
-            self.budget.spend(&packets, blocks);
+            self.budget.spend(&packets, window);
             self.budget.segment = (0, 0.0, 0.0);
-            return Ok(packets);
+            out.extend(packets);
         }
         // The quality changes after so many blocks, not after so many calls.
-        let mut out = Vec::with_capacity(blocks.len());
-        let mut rest = blocks;
         while !rest.is_empty() {
             let left = Budget::SEGMENT - self.budget.segment.0;
             let (now, later) = rest.split_at(left.min(rest.len()));
@@ -697,16 +707,16 @@ impl VorbisEncoder {
         // What all of the blocks take for every byte of the sample, as far as is known.
         let mut scale = blocks.len() as f64 / some.len() as f64;
         let mut quality = VorbisEncoderConfig::default().quality;
-        let mut best: Option<(f64, (f32, Vec<Vec<u8>>))> = None;
+        let mut best = (f64::INFINITY, quality, Vec::new());
         for _ in 0..TRIES {
             let (found, bytes) = self.search(&some, wanted / scale, quality, &size)?;
             quality = found;
             let packets = self.encode(blocks, quality)?;
             let all = size(&packets);
             let off = (all / wanted).ln().abs();
-            let better = best.as_ref().is_none_or(|(least, _)| off < *least);
+            let better = off < best.0;
             if better {
-                best = Some((off, (quality, packets)));
+                best = (off, quality, packets);
             }
             // The sample was everything, or it is close, or a correction has not helped.
             if step == 1 || off < CLOSE || !better {
@@ -714,7 +724,7 @@ impl VorbisEncoder {
             }
             scale = all / bytes.max(1.0);
         }
-        Ok(best.map(|(_, found)| found).unwrap_or_default())
+        Ok((best.1, best.2))
     }
 
     /// The quality at which `blocks` come to `wanted` bytes, from `quality` on, and what they do
