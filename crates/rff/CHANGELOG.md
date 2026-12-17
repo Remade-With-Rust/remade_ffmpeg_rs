@@ -7,17 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.11...remade-ffmpeg-v0.10.0) - 2026-12-17
+## [0.9.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.11...remade-ffmpeg-v0.9.12) - 2026-12-17
 
 ### Added
 
-- *(rusty_vorbis)* encode surround, 3 to 8 channels
-- audio settings people expect
-- *(rusty_vorbis)* [**breaking**] encode mono, and whole files
+- Vorbis encoding in mono, stereo and surround up to 8 channels, at every sample rate.
+- An average bitrate for Vorbis, tags carried into Ogg output, and 24-bit, 32-bit and 64-bit
+  PCM into every audio encoder.
 
 ### Fixed
 
-- *(rff)* ask for an audio copy by an option, not a new field
+- Vorbis copied into Ogg can be read, and Vorbis copied from Ogg to Matroska keeps its
+  timestamps.
 
 ## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.9...remade-ffmpeg-v0.9.10) - 2026-12-05
 

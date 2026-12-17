@@ -11,15 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- audio settings people expect
+- **Vorbis takes mono, stereo and surround up to 8 channels, at every sample rate.**
+- `-b:a` and fractional `-q:a` (such as `-q:a 4.5`) for Vorbis. `-c:a libvorbis` names the
+  same encoder.
+- The output's extension picks the audio codec for WAV, FLAC, MP3 and Ogg files.
+- Tags of the first input go into Ogg output. `-map_metadata -1` leaves them out, and
+  `-metadata key=` takes one away.
+- 24-bit, 32-bit and 64-bit PCM goes into every audio encoder.
 
 ### Fixed
 
-- *(rff)* ask for an audio copy by an option, not a new field
-
-### Other
-
-- rusty_vorbis 0.5.0 and the audio settings
+- Vorbis files have the length of their input, and its first 1,024 samples.
+- Vorbis copied into an Ogg file with `-c:a copy` can be read. It could not be before.
+- Vorbis copied from Ogg to Matroska keeps its timestamps. They were all 0 before.
 
 ## [0.4.41](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.40...rff-cli-v0.4.41) - 2026-12-17
 

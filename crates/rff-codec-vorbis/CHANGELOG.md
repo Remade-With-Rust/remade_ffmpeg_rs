@@ -7,19 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-vorbis-v0.9.11...rff-codec-vorbis-v0.10.0) - 2026-12-17
+## [0.9.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-vorbis-v0.9.11...rff-codec-vorbis-v0.9.12) - 2026-12-17
 
 ### Added
 
-- *(rusty_vorbis)* encode surround, 3 to 8 channels
-- audio settings people expect
-- *(rusty_vorbis)* [**breaking**] encode mono, and whole files
+- Mono, and surround up to 8 channels.
+- Every sample rate, with blocks and tables to suit it.
+- An average bitrate, and fractional qualities.
 
-### Other
+### Fixed
 
-- *(rusty_vorbis)* 0.6.0, and what phase 4 of the Vorbis plan found
-- rusty_vorbis 0.5.0 and the audio settings
-- *(rusty_vorbis)* 0.3.0, and the Vorbis coverage plan
+- The first 1,024 samples of the input are coded, and the stream ends where the input does.
+
+### Changed
+
+- `rusty_vorbis`, which this crate re-exports, goes from 0.2 to 0.6. Its own changelog lists
+  the API changes.
 
 ## [0.9.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-vorbis-v0.9.10...rff-codec-vorbis-v0.9.11) - 2026-12-17
 
