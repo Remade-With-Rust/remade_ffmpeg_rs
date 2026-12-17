@@ -7217,18 +7217,7 @@ impl FrameEncoder {
             let mut g = s.borrow_mut();
             let (cbuf, pbuf, bbuf) = &mut *g;
             let mut tr = RateTracker::new(
-                levels,
-                scan,
-                nb,
-                eob,
-                probs,
-                tx_size,
-                tx_type as u8,
-                ctx0,
-                8,
-                cbuf,
-                pbuf,
-                bbuf,
+                levels, nb, eob, probs, tx_size, tx_type, ctx0, 8, cbuf, pbuf, bbuf,
             );
             let rj = |q8: u64| lambda * (q8 as f64 / 256.0);
             let mut eob = eob;
@@ -7280,8 +7269,7 @@ impl FrameEncoder {
                 let new_dq = sign * ((mag * step) >> dq_shift) as i32;
                 let d_new = dist - dist_of(pos, od) + dist_of(pos, new_dq);
                 if frozen && aval >= 2 && i + 1 != eob {
-                    let (band, fctx) = tr.frozen(i);
-                    let p2 = tr.probs()[band][fctx][2];
+                    let p2 = tr.frozen_pivot(i);
                     if let (Some(cn), Some(co)) = (
                         crate::encode::tokens::mag_cost_q8(p2, aval - 1),
                         crate::encode::tokens::mag_cost_q8(p2, aval),

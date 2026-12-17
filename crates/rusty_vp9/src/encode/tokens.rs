@@ -19,6 +19,7 @@ use crate::prob_tables::{
 };
 use crate::scan_tables::{COEFBAND_4X4, COEFBAND_8X8PLUS};
 use crate::token::{get_coef_context, get_scan_steps, ScanStep};
+use crate::transform::TxType;
 
 /// A destination for boolean symbols: either emit them (encode) or accumulate
 /// their bit cost (RDO). Both B1 and B2 drive the *same* tree through this, so
@@ -499,13 +500,10 @@ const NO_OVR: usize = usize::MAX;
 /// or lowering one coefficient only recomputes the handful of affected positions.
 /// `total()` is always exactly equal to `coef_cost(current levels, current eob)`.
 pub(crate) struct RateTracker<'a> {
-    scan: &'a [i16],
-    nb: &'a [i16],
-    band: &'a [u8],
-    probs: &'a [[[u8; 3]; 6]; 6],
+    steps: &'static [ScanStep],
+    probs: &'a [[u8; 3]; 36],
     rev: Rc<[Box<[u16]>]>,
-    cat6: &'a [u8],
-    cat6_bits: usize,
+    cat6: (&'static [u8], usize),
     ctx0: usize,
     max_eob: usize,
     // Borrowed reusable scratch (both ≥ max_eob) — NOT owned, so constructing a
@@ -534,39 +532,26 @@ impl<'a> RateTracker<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         levels: &[i32],
-        scan: &'a [i16],
-        nb: &'a [i16],
+        nb: &[i16],
         eob: usize,
         probs: &'a [[[u8; 3]; 6]; 6],
         tx_size: usize,
-        tx_type_id: u8,
+        tx_type: TxType,
         ctx0: usize,
         bit_depth: u32,
         cache: &'a mut [u8],
         pcost: &'a mut [u64],
         bctx: &'a mut [u8],
     ) -> Self {
-        let band: &[u8] = if tx_size == 0 {
-            &COEFBAND_4X4
-        } else {
-            &COEFBAND_8X8PLUS
-        };
-        let (cat6, cat6_bits): (&[u8], usize) = match bit_depth {
-            10 => (&CAT6_PROB_HIGH10, 16),
-            12 => (&CAT6_PROB_HIGH12, 18),
-            _ => (&CAT6_PROB, 14),
-        };
+        let max_eob = 16usize << (tx_size << 1);
         let mut t = RateTracker {
-            scan,
-            nb,
-            band,
-            probs,
-            rev: reverse_nb(tx_size, tx_type_id, nb),
-            cat6,
-            cat6_bits,
+            steps: &get_scan_steps(tx_size, tx_type)[..max_eob],
+            probs: flat(probs),
+            rev: reverse_nb(tx_size, tx_type as u8, nb),
+            cat6: cat6_model(bit_depth),
             ctx0,
-            max_eob: 16usize << (tx_size << 1),
-            cache,
+            max_eob,
+            cache: &mut cache[..max_eob],
             pcost,
             total: 0,
             eob,
@@ -598,8 +583,7 @@ impl<'a> RateTracker<'a> {
         if c == 0 {
             return self.ctx0;
         }
-        let a = self.nb[2 * c] as usize;
-        let b = self.nb[2 * c + 1] as usize;
+        let [a, b] = self.steps[c].nb.map(|p| p as usize);
         let ca = if a == ovr_pos {
             ovr_class
         } else {
@@ -626,46 +610,30 @@ impl<'a> RateTracker<'a> {
         ovr_pos: usize,
         ovr_class: u8,
     ) -> (u64, u8) {
-        let band = self.band[c] as usize;
         let ctx = self.ctx_at(c, ovr_pos, ovr_class);
-        let mut cost = 0u64;
-        let checkpoint = c == 0 || levels[self.scan[c - 1] as usize] != 0;
-        if checkpoint {
-            cost += cost_bit(self.probs[band][ctx][0], if c == eob { 0 } else { 1 });
-        }
+        let step = &self.steps[c];
+        let [p_eob, p_zero, p_two] = self.probs[step.band6 as usize + ctx];
+        let checkpoint = c == 0 || levels[self.steps[c - 1].pos as usize] != 0;
         if c == eob {
+            let cost = if checkpoint { cost_bit(p_eob, 0) } else { 0 };
             return (cost, 0);
         }
-        let pos = self.scan[c] as usize;
-        let lvl = levels[pos];
-        if lvl == 0 {
-            cost += cost_bit(self.probs[band][ctx][1], 0);
-            (cost, 0)
-        } else {
-            cost += cost_bit(self.probs[band][ctx][1], 1);
-            let mut sink = CostSink(0);
-            let class = sink.put_magnitude(
-                lvl.unsigned_abs(),
-                self.probs[band][ctx][2],
-                self.cat6,
-                self.cat6_bits,
-            );
-            cost += sink.0;
-            cost += cost_bit(128, (lvl < 0) as u32);
-            (cost, class)
+        let mut sink = CostSink(if checkpoint { cost_bit(p_eob, 1) } else { 0 });
+        let aval = levels[step.pos as usize].unsigned_abs();
+        if aval == 0 {
+            sink.put(0, p_zero);
+            return (sink.0, 0);
         }
+        sink.put(1, p_zero);
+        let class = sink.put_magnitude(aval, p_two, self.cat6.0, self.cat6.1);
+        (sink.0 + 256, class) // the sign is one bit
     }
 
-    /// The frozen (band, ctx, pivot-prob) of scan index `c` as of the build walk.
+    /// The pivot probability of scan index `c` under its context as of the
+    /// build walk.
     #[inline]
-    pub(crate) fn frozen(&self, c: usize) -> (usize, usize) {
-        (self.band[c] as usize, self.bctx[c] as usize)
-    }
-
-    /// The probs table this tracker was built with.
-    #[inline]
-    pub(crate) fn probs(&self) -> &[[[u8; 3]; 6]; 6] {
-        self.probs
+    pub(crate) fn frozen_pivot(&self, c: usize) -> u8 {
+        self.probs[self.steps[c].band6 as usize + self.bctx[c] as usize][2]
     }
 
     /// Whether an explicit EOB terminator token exists at `eob`. A FULL block
@@ -683,15 +651,22 @@ impl<'a> RateTracker<'a> {
         // all of those before anything reads them (probes included). Stale
         // bytes past the coded prefix are never reached — the same argument
         // `code_block` relies on for its token cache.
-        self.total = 0;
         let eob = self.eob;
-        for c in 0..eob {
-            self.bctx[c] = self.ctx_at(c, NO_OVR, 0) as u8;
-            let (cost, class) = self.recost(c, levels, eob, NO_OVR, 0);
-            self.pcost[c] = cost;
-            self.total += cost;
-            self.cache[self.scan[c] as usize] = class;
+        let mut walk = CostWalk {
+            cost: 0,
+            starts_run: true,
+            ctx: self.ctx0,
+        };
+        for ((step, ctx), pcost) in self.steps[..eob]
+            .iter()
+            .zip(&mut self.bctx[..eob])
+            .zip(&mut self.pcost[..eob])
+        {
+            let before = walk.cost;
+            *ctx = walk.position(step, self.probs, levels, self.cache, self.cat6) as u8;
+            *pcost = walk.cost - before;
         }
+        self.total = walk.cost;
         if self.has_term(eob) {
             let (cost, _) = self.recost(eob, levels, eob, NO_OVR, 0);
             self.pcost[eob] = cost;
@@ -730,7 +705,7 @@ impl<'a> RateTracker<'a> {
             }
         };
         if class_changed {
-            for &d in self.rev[self.scan[i] as usize].iter() {
+            for &d in self.rev[self.steps[i].pos as usize].iter() {
                 push(out, &mut n, d as usize);
             }
         }
@@ -757,9 +732,9 @@ impl<'a> RateTracker<'a> {
         }
         // Interior change (eob unchanged).
         let (new_i, new_class) = self.recost(i, levels, ne, NO_OVR, 0);
-        let old_class = self.cache[self.scan[i] as usize];
+        let old_class = self.cache[self.steps[i].pos as usize];
         let class_changed = new_class != old_class;
-        let status_flipped = (levels[self.scan[i] as usize] != 0) != (old_class != 0);
+        let status_flipped = (levels[self.steps[i].pos as usize] != 0) != (old_class != 0);
         let mut buf = [0usize; 8];
         let m = self.affected(i, class_changed, status_flipped, ne, &mut buf);
         let mut delta = new_i as i64 - self.pcost[i] as i64;
@@ -767,7 +742,7 @@ impl<'a> RateTracker<'a> {
         let mut pn = 1;
         for &d in &buf[..m] {
             let nc = self
-                .recost(d, levels, ne, self.scan[i] as usize, new_class)
+                .recost(d, levels, ne, self.steps[i].pos as usize, new_class)
                 .0;
             delta += nc as i64 - self.pcost[d] as i64;
             self.p_costs[pn] = (d, nc);
@@ -790,12 +765,12 @@ impl<'a> RateTracker<'a> {
             self.pcost[ne] = self.p_added;
             // Drop the tail from the cache (harmless but keeps state clean).
             for c in ne..self.eob {
-                self.cache[self.scan[c] as usize] = 0;
+                self.cache[self.steps[c].pos as usize] = 0;
             }
             self.eob = ne;
             return;
         }
-        self.cache[self.scan[self.p_i] as usize] = self.p_class;
+        self.cache[self.steps[self.p_i].pos as usize] = self.p_class;
         for k in 0..self.p_n {
             let (idx, cost) = self.p_costs[k];
             self.pcost[idx] = cost;
@@ -1230,8 +1205,8 @@ mod tests {
                 let mut pbuf = vec![0u64; max_eob + 1];
                 let mut bbuf = vec![0u8; max_eob];
                 let mut tr = RateTracker::new(
-                    &levels, scan, nb, eob0, coef_probs, tx_size, tx as u8, ctx0, 8, &mut cbuf,
-                    &mut pbuf, &mut bbuf,
+                    &levels, nb, eob0, coef_probs, tx_size, tx, ctx0, 8, &mut cbuf, &mut pbuf,
+                    &mut bbuf,
                 );
                 assert_eq!(
                     tr.total(),
