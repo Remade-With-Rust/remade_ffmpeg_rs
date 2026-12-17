@@ -3,6 +3,15 @@
 
 use crate::simd::{as_blocks, as_blocks_mut, with_avx};
 
+/// `n` zeros. `vec![0.0; n]` asks the allocator for cleared memory, which for buffers of a few
+/// kilobytes costs several times what clearing them does.
+#[allow(clippy::slow_vector_initialization)]
+pub(crate) fn zeros(n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n);
+    out.resize(n, 0.0);
+    out
+}
+
 with_avx!(
     /// `out[i] = a[i] * b[i]`.
     pub(crate) fn multiply = multiply_body(a: &[f32], b: &[f32], out: &mut [f32])
@@ -33,7 +42,7 @@ with_avx!(
 );
 
 #[inline(always)]
-fn interleave_body(a: &[f32], b: &[f32], out: &mut [f32]) {
+pub(crate) fn interleave_body(a: &[f32], b: &[f32], out: &mut [f32]) {
     let done = a.len().min(b.len()) / 8 * 8;
     let blocks = as_blocks_mut::<_, 16>(out).iter_mut();
     for ((out, a), b) in blocks.zip(as_blocks::<_, 8>(a)).zip(as_blocks::<_, 8>(b)) {

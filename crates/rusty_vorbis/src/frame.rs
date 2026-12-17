@@ -6,7 +6,7 @@
 //! perceptual (masking-driven) bit allocation on top of the `LAMBDA` / floor-scale knobs.
 
 use crate::kernels;
-use crate::simd::with_avx;
+use crate::simd::{as_blocks, as_blocks_mut, with_avx};
 use crate::{Error, Result};
 
 use super::mdct::{mdct_forward, window_for};
@@ -74,29 +74,56 @@ fn inverse_couple(m: f32, a: f32) -> (f32, f32) {
 }
 
 with_avx!(
-    /// [`forward_couple`] over two channels, in place.
-    fn couple = couple_body(m_row: &mut [f32], a_row: &mut [f32])
+    /// Two channels made ready for the residue, a line at a time: lines under their limit
+    /// ([`merge_faint`]) are merged; the pairs that gives go to `heard`, and coupled to `coded`.
+    /// There is a limit for every [`STEREO_STEP`] lines.
+    fn join = join_body(
+        left: &[f32],
+        right: &[f32],
+        limits: &[f32],
+        heard: &mut [f32],
+        coded: &mut [f32]
+    )
 );
 
 #[inline(always)]
-fn couple_body(m_row: &mut [f32], a_row: &mut [f32]) {
-    for (m, a) in m_row.iter_mut().zip(a_row) {
-        (*m, *a) = forward_couple(*m, *a);
+fn join_body(left: &[f32], right: &[f32], limits: &[f32], heard: &mut [f32], coded: &mut [f32]) {
+    let whole = left.len() / STEREO_STEP;
+    let from = as_blocks::<_, STEREO_STEP>(left).iter();
+    let from = from.zip(as_blocks::<_, STEREO_STEP>(right)).zip(limits);
+    let to = as_blocks_mut::<_, { 2 * STEREO_STEP }>(heard).iter_mut();
+    let to = to.zip(as_blocks_mut::<_, { 2 * STEREO_STEP }>(coded));
+    for (((left, right), &limit), (heard, coded)) in from.zip(to) {
+        let (mut l, mut r) = (*left, *right);
+        merge_faint(&mut l, &mut r, limit);
+        kernels::interleave_body(&l, &r, heard);
+        couple(&mut l, &mut r);
+        kernels::interleave_body(&l, &r, coded);
+    }
+    for i in whole * STEREO_STEP..left.len() {
+        let (mut l, mut r) = ([left[i]], [right[i]]);
+        merge_faint(&mut l, &mut r, limits[whole]);
+        (heard[2 * i], heard[2 * i + 1]) = (l[0], r[0]);
+        (coded[2 * i], coded[2 * i + 1]) = forward_couple(l[0], r[0]);
     }
 }
 
-with_avx!(
-    /// Give the lines of two channels that are both under `limit` one value in both: the mean of
-    /// their magnitudes, with the sign of their sum. Their angle is then zero, and free to code.
-    fn merge_faint = merge_faint_body(left: &mut [f32], right: &mut [f32], limit: f32)
-);
-
+/// Give the lines of two channels that are both under `limit` one value in both: the mean of their
+/// magnitudes, with the sign of their sum. Their angle is then zero, and free to code.
 #[inline(always)]
-fn merge_faint_body(left: &mut [f32], right: &mut [f32], limit: f32) {
+fn merge_faint<const N: usize>(left: &mut [f32; N], right: &mut [f32; N], limit: f32) {
     for (l, r) in left.iter_mut().zip(right) {
         let faint = l.abs().max(r.abs()) < limit;
         let same = ((l.abs() + r.abs()) * 0.5).copysign(*l + *r);
         (*l, *r) = if faint { (same, same) } else { (*l, *r) };
+    }
+}
+
+/// [`forward_couple`] over two channels, in place.
+#[inline(always)]
+fn couple(m_row: &mut [f32; STEREO_STEP], a_row: &mut [f32; STEREO_STEP]) {
+    for (m, a) in m_row.iter_mut().zip(a_row) {
+        (*m, *a) = forward_couple(*m, *a);
     }
 }
 
@@ -193,7 +220,7 @@ fn misheard(heard: &[f32], seg: &[f32], left: &[f32]) -> f32 {
     0.5 * errors.sum::<f32>()
 }
 
-/// Encode a residue-2 submap: interleave the channel vectors, partition, classify each
+/// Encode a residue-2 submap, `v` being the channels' lines interleaved: partition, classify each
 /// partition by rate-distortion, then emit classifications + cascade VQ in lewton's exact order.
 /// `heard` holds the lines of the two channels before they were coupled, as pairs (nothing if they
 /// are not). Returns whether anything but zeros was coded.
@@ -201,24 +228,12 @@ fn encode_residue2(
     bw: &mut BitWriter,
     resid: &Residue,
     codebooks: &[Codebook],
-    channels: &[Vec<f32>],
+    v: &[f32],
     heard: &[f32],
-    m: usize,
     lambda: f32,
 ) -> Result<bool> {
-    let ch = channels.len();
-    let begin = (resid.begin as usize).min(ch * m);
-    let end = (resid.end as usize).min(ch * m);
-    // Interleave the lines the residue covers: v[ch*i + j] = channel j at bin i.
-    let lines = end.div_ceil(ch);
-    let mut v = Vec::with_capacity(lines * ch);
-    if let [left, right] = channels {
-        v.resize(lines * ch, 0.0);
-        kernels::interleave(&left[..lines], &right[..lines], &mut v);
-    } else {
-        v.extend((0..lines).flat_map(|i| channels.iter().map(move |chan| chan[i])));
-    }
-
+    let begin = (resid.begin as usize).min(v.len());
+    let end = (resid.end as usize).min(v.len());
     let psize = resid.partition_size as usize;
     let n_to_read = end - begin;
     let partitions = n_to_read / psize;
@@ -518,38 +533,38 @@ fn encode_block_from(
         std::sync::atomic::Ordering::Relaxed,
     );
 
+    // Residue per submap (q4 has a single submap covering all channels). Only the lines it covers
+    // are looked at.
+    let resid = &setup.residues[mapping.submap_residues[0] as usize];
+    let lines = (resid.end as usize).min(channels * m).div_ceil(channels);
+    let mut coded = kernels::zeros(lines * channels);
     let mut heard = Vec::new();
-    // Forward channel coupling (in order; decode inverse-couples in reverse).
-    for &(mag, angle) in &mapping.coupling {
-        let (mag, angle) = (mag as usize, angle as usize);
-        // Borrow the two distinct channel rows simultaneously (mag != angle per spec).
-        let (left, right) = residue.split_at_mut(mag.max(angle));
-        let (m_row, a_row) = if mag < angle {
-            (&mut left[mag], &mut right[0])
-        } else {
-            (&mut right[0], &mut left[angle])
-        };
+    if let ([left, right], [(0, 1)]) = (&residue[..], &mapping.coupling[..]) {
         // Faint lines carry little of the stereo image, but their angles cost as much to code as
-        // the lines themselves.
+        // the lines themselves: they are merged on the way.
+        heard.resize(coded.len(), 0.0);
         let limits = psy::StereoLimits::new(m, sample_rate, quality);
-        let rows = m_row.chunks_mut(STEREO_STEP);
-        let rows = rows.zip(a_row.chunks_mut(STEREO_STEP));
-        for ((l, r), &limit) in rows.zip(limits.get()) {
-            merge_faint(l, r, limit);
+        let (left, right) = (&left[..lines], &right[..lines]);
+        join(left, right, limits.get(), &mut heard, &mut coded);
+    } else {
+        // Forward channel coupling (in order; decode inverse-couples in reverse).
+        for &(mag, angle) in &mapping.coupling {
+            let mut mag_row = std::mem::take(&mut residue[mag as usize]);
+            for (m, a) in mag_row.iter_mut().zip(&mut residue[angle as usize]) {
+                (*m, *a) = forward_couple(*m, *a);
+            }
+            residue[mag as usize] = mag_row;
         }
-        // What the pairs stand for, which is what an error is measured in.
-        if channels == 2 && mag < angle {
-            heard.resize(n, 0.0);
-            kernels::interleave(m_row, a_row, &mut heard);
+        for (c, row) in residue.iter().enumerate() {
+            let row = row[..lines].iter();
+            row.zip(coded[c..].iter_mut().step_by(channels))
+                .for_each(|(&x, out)| *out = x);
         }
-        couple(m_row, a_row);
     }
 
-    // Residue per submap (q4 has a single submap covering all channels).
-    let resid = &setup.residues[mapping.submap_residues[0] as usize];
     let lambda = psy::lambda_for_quality(quality);
     let books = &setup.codebooks;
-    if !encode_residue2(&mut bw, resid, books, &residue, &heard, m, lambda)? {
+    if !encode_residue2(&mut bw, resid, books, &coded, &heard, lambda)? {
         // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
         bw = header();
         for _ in 0..channels {
@@ -849,13 +864,36 @@ mod tests {
         );
     }
 
+    /// [`join`] is the three steps one after the other, and only faint lines lose their angle.
     #[test]
-    fn only_faint_lines_lose_their_angle() {
-        let mut left = [0.5, -0.5, 0.2, -2.5, 3.0, 0.0];
-        let mut right = [0.3, -0.1, -0.6, 2.0, 0.1, 0.0];
-        merge_faint(&mut left, &mut right, 2.6);
-        assert_eq!(left, [0.4, -0.3, -0.4, -2.25, 3.0, 0.0]);
-        assert_eq!(right, [0.4, -0.3, -0.4, -2.25, 0.1, 0.0]);
+    fn join_merges_couples_and_interleaves() {
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match seed >> 29 {
+                0 => 0.0,
+                1 => -0.0,
+                _ => (seed as i32 >> 8) as f32 / (1 << 21) as f32,
+            }
+        };
+        for n in [1usize, 7, 16, 100, 112, 880] {
+            let left: Vec<f32> = (0..n).map(|_| noise()).collect();
+            let right: Vec<f32> = (0..n).map(|_| noise()).collect();
+            let limits: Vec<f32> = (0..n.div_ceil(STEREO_STEP))
+                .map(|i| i as f32 * 0.5)
+                .collect();
+            let (mut heard, mut coded) = (vec![9.0; 2 * n], vec![9.0; 2 * n]);
+            join(&left, &right, &limits, &mut heard, &mut coded);
+            for i in 0..n {
+                let (l, r) = (left[i], right[i]);
+                let same = ((l.abs() + r.abs()) * 0.5).copysign(l + r);
+                let faint = l.abs().max(r.abs()) < limits[i / STEREO_STEP];
+                let want = if faint { (same, same) } else { (l, r) };
+                assert_eq!((heard[2 * i], heard[2 * i + 1]), want);
+                let (m, a) = forward_couple(want.0, want.1);
+                assert_eq!((coded[2 * i], coded[2 * i + 1]), (m, a));
+            }
+        }
     }
 
     /// Silence takes no floors: one byte a packet, and the decoder agrees that it is silent.
