@@ -98,11 +98,11 @@ pub(crate) fn cost_bit(prob: u8, bit: u32) -> u64 {
 /// Q8 bit cost of coding `symbol` through a boolean `tree` with `probs` — the
 /// cost-model mirror of [`BoolEncoder::write_tree`], for RD estimation.
 pub(crate) fn tree_bit_cost(tree: &[i8], probs: &[u8], symbol: i32) -> u64 {
-    let mut path: Vec<(usize, u32)> = Vec::new();
-    super::bitwriter::find_tree_path(tree, 0, symbol, &mut path);
-    path.iter()
-        .map(|&(node, bit)| cost_bit(probs[node >> 1], bit))
-        .sum()
+    let mut cost = 0;
+    super::bitwriter::tree_path_up(tree, symbol, |at| {
+        cost += cost_bit(probs[at >> 1], at as u32 & 1);
+    });
+    cost
 }
 
 /// Energy class of a magnitude — mirrors `code_magnitude`'s returns.

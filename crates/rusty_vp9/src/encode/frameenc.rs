@@ -318,6 +318,52 @@ pub fn ref_hist_take() -> [u64; 4] {
     std::array::from_fn(|i| REF_HIST[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Append `h` rows of `w` samples of a strided plane; [`copy_rows`] undoes it.
+fn save_rows(out: &mut Vec<u16>, src: &[u16], stride: usize, w: usize, h: usize) {
+    let rows = src.chunks(stride).take(h);
+    macro_rules! fixed {
+        ($w:literal) => {
+            for row in rows {
+                let row: &[u16; $w] = row[..$w].try_into().unwrap();
+                out.extend_from_slice(row);
+            }
+        };
+    }
+    match w {
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => rows.for_each(|row| out.extend_from_slice(&row[..w])),
+    }
+}
+
+/// Copy `h` rows of `w` samples between strided planes. The block widths go as
+/// fixed-size moves, where a run-time length is a `memcpy` call a row.
+fn copy_rows(dst: &mut [u16], ds: usize, src: &[u16], ss: usize, w: usize, h: usize) {
+    let rows = dst.chunks_mut(ds).zip(src.chunks(ss)).take(h);
+    macro_rules! fixed {
+        ($w:literal) => {
+            for (d, s) in rows {
+                let (d, s): (&mut [u16; $w], &[u16; $w]) = (
+                    (&mut d[..$w]).try_into().unwrap(),
+                    s[..$w].try_into().unwrap(),
+                );
+                *d = *s;
+            }
+        };
+    }
+    match w {
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => rows.for_each(|(d, s)| d[..w].copy_from_slice(&s[..w])),
+    }
+}
+
 /// Cap the free-lists: the partition recursion holds at most ~3 snapshots per level
 /// over 4 levels, so a couple of dozen buffers covers every live snapshot with room
 /// to spare. Unbounded lists would hoard the largest capacity ever seen, per thread.
@@ -1823,10 +1869,7 @@ impl FrameEncoder {
         // Vec + row memcpys: the fixed [u16; 4096] zero-initialized 8 KB per
         // snapshot (GBs of memset per encode) and copied per-pixel.
         let mut y = Vec::with_capacity(bw * bh);
-        for r in 0..bh {
-            let row = (y0 + r) * cw + x0;
-            y.extend_from_slice(&self.rec[0].buf[row..row + bw]);
-        }
+        save_rows(&mut y, &self.rec[0].buf[y0 * cw + x0..], cw, bw, bh);
         let mut above = [0u8; 16];
         let aw = bw / 4; // in-frame 4×4-columns the block spans
         above[..aw].copy_from_slice(&self.above_ctx[0][mi_col * 2..mi_col * 2 + aw]);
@@ -1837,10 +1880,14 @@ impl FrameEncoder {
         let _s = prof::Scope::new(prof::S::SnapRestore);
         let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, 0);
         let cw = self.rec[0].stride;
-        for r in 0..bh {
-            let row = (y0 + r) * cw + x0;
-            self.rec[0].buf[row..row + bw].copy_from_slice(&snap.0[r * bw..r * bw + bw]);
-        }
+        copy_rows(
+            &mut self.rec[0].buf[y0 * cw + x0..],
+            cw,
+            &snap.0,
+            bw,
+            bw,
+            bh,
+        );
         let aw = bw / 4;
         self.above_ctx[0][mi_col * 2..mi_col * 2 + aw].copy_from_slice(&snap.1[..aw]);
         self.left_ctx[0] = snap.2;
@@ -2900,11 +2947,7 @@ impl FrameEncoder {
                 let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, p);
                 let st = self.rec[p].stride;
                 let mut v = take_u16(bw * bh);
-                for r in 0..bh {
-                    v.extend_from_slice(
-                        &self.rec[p].buf[(y0 + r) * st + x0..(y0 + r) * st + x0 + bw],
-                    );
-                }
+                save_rows(&mut v, &self.rec[p].buf[y0 * st + x0..], st, bw, bh);
                 v
             })
         } else {
@@ -2964,11 +3007,14 @@ impl FrameEncoder {
             for p in 0..3 {
                 let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, p);
                 let st = self.rec[p].stride;
-                for r in 0..bh {
-                    let src = &s.rec[p][r * bw..r * bw + bw];
-                    self.rec[p].buf[(y0 + r) * st + x0..(y0 + r) * st + x0 + bw]
-                        .copy_from_slice(src);
-                }
+                copy_rows(
+                    &mut self.rec[p].buf[y0 * st + x0..],
+                    st,
+                    &s.rec[p],
+                    bw,
+                    bw,
+                    bh,
+                );
             }
         }
         for pl in 0..3 {
@@ -2982,12 +3028,9 @@ impl FrameEncoder {
         let send = (sc0 + s.seg_len as usize).min(self.above_seg.len());
         self.above_seg[sc0..send].copy_from_slice(&s.above_seg[..send - sc0]);
         self.left_seg = s.left_seg;
-        let mut k = 0;
-        for y in 0..s.y_mis {
-            for x in 0..s.x_mis {
-                self.mi[(mi_row + y) * self.mi_cols + mi_col + x] = s.mi[k];
-                k += 1;
-            }
+        let rows = self.mi[mi_row * self.mi_cols + mi_col..].chunks_mut(self.mi_cols);
+        for (row, saved) in rows.zip(s.mi.chunks_exact(s.x_mis)) {
+            row[..s.x_mis].copy_from_slice(saved);
         }
     }
 
