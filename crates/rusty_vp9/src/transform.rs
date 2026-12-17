@@ -824,10 +824,24 @@ pub fn inverse_transform_dc_add(dc: i32, n: usize, dest: &mut [u16], stride: usi
     // the closed form libvpx's `idct*_1_add` uses. `dc_offset_reference` below is
     // the old derivation, kept as the oracle that proves the identity.
     let add = round_pow2(dc_offset(dc), shift);
-    for r in 0..n {
-        let row = &mut dest[r * stride..r * stride + n];
+    match n {
+        4 => add_flat::<4>(dest, stride, add, max),
+        8 => add_flat::<8>(dest, stride, add, max),
+        16 => add_flat::<16>(dest, stride, add, max),
+        _ => add_flat::<32>(dest, stride, add, max),
+    }
+}
+
+/// Add one offset to an `N x N` block, clamped to `0..=max`.
+fn add_flat<const N: usize>(dest: &mut [u16], stride: usize, add: i32, max: i32) {
+    // Samples are at most 4095, so an offset past ±8191 clamps every one of
+    // them whatever its size, and the sum fits `i16`: 8 to an SSE2 register.
+    let add = add.clamp(-8191, 8191) as i16;
+    let max = max as i16;
+    for r in 0..N {
+        let row: &mut [u16; N] = (&mut dest[r * stride..][..N]).try_into().unwrap();
         for v in row {
-            *v = (*v as i32 + add).clamp(0, max) as u16;
+            *v = (*v as i16).wrapping_add(add).max(0).min(max) as u16;
         }
     }
 }
