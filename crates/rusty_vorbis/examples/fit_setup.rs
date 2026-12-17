@@ -1,13 +1,15 @@
 //! Fit the codeword lengths of a Vorbis setup header to what this encoder writes with it.
 //!
 //! ```text
-//! cargo run --release --example fit_setup -- in.bin out.bin 6,7,8 clip.f32 ...
+//! cargo run --release --example fit_setup -- 2 in.bin out.bin 6,7,8 clip.f32 ...
 //! ```
 //!
-//! The clips are raw `f32` stereo at 44.1 kHz. They are encoded at every `-q` given, the codebook
+//! The first argument is the number of channels of the setup and the clips, which are raw `f32` at
+//! 44.1 kHz. They are encoded at every quality given (on the encoder's own scale: 7.5 is `-q 3`), the codebook
 //! entries used are counted, and each book gets the Huffman code for its counts; three times over,
 //! since the encoder's choices follow the lengths. Dictionaries, floors, residues, and which entries
-//! exist are left alone. `src/setup_q4_stereo.bin` was made from a libvorbis q4 header this way.
+//! exist are left alone. `src/setup_q4_stereo.bin` and
+//! `src/setup_mono.bin` were made from libvorbis q4 headers this way.
 
 #[path = "../tests/common/count.rs"]
 mod count;
@@ -148,13 +150,14 @@ fn refit(header: &[u8], counts: &[Vec<f64>]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [input, output, qualities, clips @ ..] = &args[..] else {
-        panic!("usage: fit_setup in.bin out.bin q,q,.. clip.f32 ..");
+    let [count, input, output, qualities, clips @ ..] = &args[..] else {
+        panic!("usage: fit_setup channels in.bin out.bin q,q,.. clip.f32 ..");
     };
+    let count: u8 = count.parse().unwrap();
     let original = std::fs::read(input).unwrap();
     let mut header = original.clone();
     for round in 0..3 {
-        let tables = setup::parse_setup(&header, 2).unwrap();
+        let tables = setup::parse_setup(&header, count).unwrap();
         let entries = tables.codebooks.iter().map(|b| vec![0.0; b.lengths.len()]);
         let mut counts: Vec<Vec<f64>> = entries.collect();
         let mut total = 0;
@@ -163,10 +166,10 @@ fn main() {
             let samples = raw
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            let mut channels = [Vec::new(), Vec::new()];
+            let mut channels = vec![Vec::new(); count.into()];
             samples
                 .enumerate()
-                .for_each(|(i, x)| channels[i % 2].push(x));
+                .for_each(|(i, x)| channels[i % usize::from(count)].push(x));
             for q in qualities.split(',') {
                 let quality = (q.parse::<f32>().unwrap() + 1.0) / 11.0;
                 let packets = frame::encode_stream_bs(&tables, &channels, 44_100, quality).unwrap();
@@ -181,6 +184,6 @@ fn main() {
         eprintln!("round {round}: {total} bytes before the fit");
         header = refit(&original, &counts);
     }
-    setup::parse_setup(&header, 2).unwrap();
+    setup::parse_setup(&header, count).unwrap();
     std::fs::write(output, header).unwrap();
 }

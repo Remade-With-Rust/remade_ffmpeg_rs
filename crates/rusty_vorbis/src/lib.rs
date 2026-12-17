@@ -15,7 +15,7 @@
 //! FFmpeg <= 3e-8 on the libvorbis corpus) and measured ~1.4-1.6x faster than
 //! symphonia 0.5.5 and ~2.4-3.1x faster than lewton, single-threaded.
 //!
-//! **Encoder**: built brick by brick like the FLAC / MP3 / AAC encoders,
+//! **Encoder**: mono and stereo, built brick by brick like the FLAC / MP3 / AAC encoders,
 //! validated against the lewton decoder oracle + ffmpeg: window → forward MDCT
 //! ([`mdct`]) → a Bark-scale masking-threshold floor ([`psy`] + [`floor`]) →
 //! forward channel coupling + point stereo → rate-distortion residue VQ
@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 
 pub use error::{Error, Result};
 
-use setup::{parse_setup, SetupTables, SETUP_Q4_STEREO};
+use setup::{parse_setup, SetupTables, SETUP_MONO, SETUP_Q4_STEREO};
 
 /// log2 of the two blocksizes the embedded setup was trained for (256 = 2^8, 2048 = 2^11).
 pub const BS0_LOG2: u8 = 8;
@@ -157,13 +157,21 @@ pub fn write_comment_header(vendor: &str, comments: &[(&str, &str)]) -> Vec<u8> 
 
 /// The three header packets (ident, comment, setup) for a stream. The Ogg muxer
 /// takes these as the stream's `extradata` (length-prefixed) or as the first three
-/// packets. Only the stereo/44.1 kHz/q4 profile is embedded so far.
+/// packets.
 fn header_packets(channels: u8, rate: u32) -> Vec<Vec<u8>> {
     vec![
         write_ident_header(channels, rate, BS0_LOG2, BS1_LOG2, BITRATE_NOMINAL),
         write_comment_header("remade_ffmpeg_rs (rff-codec-vorbis)", &[]),
-        SETUP_Q4_STEREO.to_vec(),
+        setup_for(channels).to_vec(),
     ]
+}
+
+/// The setup header for a channel count.
+fn setup_for(channels: u8) -> &'static [u8] {
+    match channels {
+        1 => SETUP_MONO,
+        _ => SETUP_Q4_STEREO,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,8 +184,10 @@ fn header_packets(channels: u8, rate: u32) -> Vec<Vec<u8>> {
 /// The first three packets pulled from [`VorbisEncoder::next_packet`] are the
 /// identification / comment / setup **header packets** (`pts` 0, `duration` 0);
 /// the Ogg muxer pages them ahead of the audio (the natural Ogg logical-stream
-/// order). Audio packets carry `pts` = the running granule position (total
-/// decodable samples per channel) and `duration` = the samples this packet adds.
+/// order). Audio packets carry `pts` = the granule position, which is how many
+/// samples of the input (per channel) are complete once this packet is decoded,
+/// and `duration` = how many of them this packet adds. The first one adds none.
+/// The last one's `pts` is the length of the input.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
     pub data: Vec<u8>,
@@ -185,6 +195,10 @@ pub struct EncodedPacket {
     pub pts: i64,
     /// Samples per channel this packet contributes (0 for header packets).
     pub duration: i64,
+    /// Samples per channel it decodes to beyond those, which are to be dropped: the
+    /// last block runs past the end of the input. Decoders of Ogg files do so by the
+    /// granule position; other containers need to be told.
+    pub padding: u32,
 }
 
 /// Encoder configuration. `Default` is `-q 3`, the default of `oggenc` and FFmpeg.
@@ -206,6 +220,14 @@ impl Default for VorbisEncoderConfig {
         }
     }
 }
+
+/// Samples of silence in front of the input. Decoders put nothing out for the first half of the first block,
+/// so it is over these and the input is heard from its first sample.
+const LEAD: usize = plan::LONG / 2;
+
+/// How much lower on the scale of [`VorbisEncoderConfig::quality`] mono is coded: at the same value
+/// it scores better than stereo does, and takes more bits than libvorbis for it.
+const MONO_COARSER: f32 = 0.5 / 11.0;
 
 /// A sample beyond this (120 dB over full scale), or not a number, is taken as silence.
 const LOUDEST: f32 = 1e6;
@@ -267,7 +289,8 @@ impl VorbisEncoder {
         self.bitrate = bps;
     }
 
-    /// The three Vorbis setup headers for the configured stream.
+    /// The three Vorbis setup headers for the stream. They depend on the channels and the sample
+    /// rate, so ask after the first push.
     pub fn headers(&self) -> Vec<Vec<u8>> {
         header_packets(self.channels.max(1) as u8, self.sample_rate)
     }
@@ -337,12 +360,17 @@ impl VorbisEncoder {
         if self.initialized {
             return Ok(());
         }
+        if !(1..=2).contains(&channels) {
+            return Err(Error::unsupported(format!(
+                "vorbis encode: {channels} channels (only mono and stereo so far)"
+            )));
+        }
         self.sample_rate = sample_rate;
-        self.channels = channels.max(1) as usize;
-        self.chans = vec![Vec::new(); self.channels];
+        self.channels = channels.into();
+        self.chans = vec![vec![0.0; LEAD]; self.channels];
         // Parse the embedded setup into encode-side codebook tables now that we
-        // know the channel count (the embedded profile is stereo).
-        self.setup = Some(parse_setup(SETUP_Q4_STEREO, self.channels as u8)?);
+        // know the channel count.
+        self.setup = Some(parse_setup(setup_for(channels as u8), channels as u8)?);
         // Emit the three setup headers as the first packets — the Ogg muxer pages them
         // ahead of the audio (the natural Ogg logical-stream order).
         for h in self.headers() {
@@ -350,6 +378,7 @@ impl VorbisEncoder {
                 data: h,
                 pts: 0,
                 duration: 0,
+                padding: 0,
             });
         }
         self.initialized = true;
@@ -384,17 +413,18 @@ impl VorbisEncoder {
     /// packets, **in parallel across cores** — each block is a pure function of its window, and
     /// libvorbis is single-threaded per stream, so this is the structural speed win. Called once at
     /// flush. The granule / packet pts advances to the middle of each block: the sample of the
-    /// input up to which the decoder can put it out.
+    /// input up to which the decoder can put it out; for the last one it is the end of the input.
     fn produce_all(&mut self) -> Result<()> {
         for x in self.chans.iter_mut().flatten() {
             // False for NaN too.
             let sound = x.abs() <= LOUDEST;
             *x = if sound { *x } else { 0.0 };
         }
-        let blocks = plan::plan(&self.chans);
-        if blocks.is_empty() {
+        let end = self.chans.first().map_or(0, Vec::len);
+        if end <= LEAD {
             return Ok(());
         }
+        let blocks = plan::plan(&self.chans);
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(blocks.len());
@@ -406,6 +436,11 @@ impl VorbisEncoder {
             let chans = &self.chans;
             let (sr, q) = (self.sample_rate, self.quality);
             let q = if q.is_nan() { 0.0 } else { q.clamp(0.0, 2.0) };
+            let q = if chans.len() == 1 {
+                q - MONO_COARSER
+            } else {
+                q
+            };
             let chunk = blocks.len().div_ceil(threads);
             std::thread::scope(|s| {
                 for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
@@ -418,14 +453,15 @@ impl VorbisEncoder {
             });
         }
 
-        let mut granule = 0;
+        let (mut middle, mut granule) = (0, 0);
         for (res, block) in out.into_iter().zip(&blocks) {
-            let duration = block.samples as i64;
-            granule += duration;
+            middle += block.samples;
+            let before = std::mem::replace(&mut granule, middle.min(end) - LEAD);
             self.queue.push_back(EncodedPacket {
                 data: res?,
-                pts: granule,
-                duration,
+                pts: granule as i64,
+                duration: (granule - before) as i64,
+                padding: middle.saturating_sub(end) as u32,
             });
         }
         Ok(())
@@ -516,10 +552,12 @@ mod tests {
             assert_eq!(p.pts, 0);
             assert_eq!(p.duration, 0);
         }
-        // Audio packets: granule advances one hop (1024) per packet.
+        // Audio packets: nothing for the first, then the granule advances one hop (1024) per packet.
+        assert_eq!(packets.len(), 3 + total / 1024 + 1);
         for (k, p) in packets[3..].iter().enumerate() {
-            assert_eq!(p.pts, 1024 * (k as i64 + 1));
-            assert_eq!(p.duration, 1024);
+            assert_eq!(p.pts, 1024 * k as i64);
+            assert_eq!(p.duration, if k == 0 { 0 } else { 1024 });
+            assert_eq!(p.padding, 0);
         }
     }
 
@@ -576,6 +614,58 @@ mod tests {
         for quality in [f32::NAN, f32::NEG_INFINITY, -5.0, 9.0, f32::INFINITY] {
             encode(&noise[..9_000], quality).unwrap();
         }
+    }
+
+    /// Whatever the length, the granules end at it, and the blocks decode to all of it and the
+    /// padding; the start is as close to the input as the rest.
+    #[test]
+    fn inputs_come_back_whole() {
+        for channels in [1u16, 2] {
+            for n in [0usize, 1, 100, 1000, 1023, 1024, 1025, 2048, 5000, 30_000] {
+                let tone = |i: usize| 0.4 * (0.05 * (i / usize::from(channels)) as f32 + 1.0).sin();
+                let pcm: Vec<f32> = (0..n * usize::from(channels)).map(tone).collect();
+                let mut enc = VorbisEncoder::default();
+                enc.push_pcm_f32(&pcm, channels, 44_100).unwrap();
+                enc.finish();
+                let mut packets = Vec::new();
+                while let Ok(p) = enc.next_packet() {
+                    packets.push(p);
+                }
+                let (headers, audio) = packets.split_at(3);
+                let [ident, comment, setup] = headers else {
+                    unreachable!()
+                };
+                let mut dec =
+                    decode::Decoder::new(&ident.data, &comment.data, &setup.data).unwrap();
+                let mut buf = vec![0.0; dec.max_frames_per_packet() * dec.channels()];
+                let (mut out, mut granule) = (Vec::new(), 0);
+                for p in audio {
+                    let frames = dec.decode_interleaved(&p.data, &mut buf).unwrap();
+                    out.extend_from_slice(&buf[..frames * dec.channels()]);
+                    granule += p.duration;
+                    assert_eq!(p.pts, granule);
+                }
+                assert_eq!(granule, n as i64);
+                assert_eq!(audio.first().map_or(0, |p| p.duration), 0);
+                let padding = audio.last().map_or(0, |p| p.padding as usize);
+                assert_eq!(out.len(), (n + padding) * usize::from(channels));
+                // As close at the start as everywhere. Shorter inputs are clicks, coded coarsely.
+                for range in [0..1024, 0..n].map(|r| r.start..r.end * usize::from(channels)) {
+                    let Some(pcm) = pcm.get(range.clone()).filter(|_| n >= 1024) else {
+                        continue;
+                    };
+                    let power: f32 = pcm.iter().map(|x| x * x).sum();
+                    let error = pcm.iter().zip(&out[range]).map(|(a, b)| (a - b) * (a - b));
+                    let error: f32 = error.sum();
+                    assert!(
+                        error < power / 30.0,
+                        "{n} of {channels}: {error} of {power}"
+                    );
+                }
+            }
+        }
+        let refused = VorbisEncoder::default().push_pcm_f32(&[0.0; 12], 6, 48_000);
+        assert!(matches!(refused, Err(Error::Unsupported(_))));
     }
 
     /// LSB-first packing: the first bit written is bit 0 of byte 0.

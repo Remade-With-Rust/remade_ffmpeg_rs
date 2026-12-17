@@ -34,24 +34,25 @@ One core, on four 60-second stereo files made by libvorbis:
 
 ### Encode
 
-`-q` means about what it does in libvorbis. Averages over 14 stereo clips of music,
-speech and applause:
+Mono and stereo, at any sample rate. `-q` means about what it does in libvorbis. Averages
+over 14 clips of music, speech and applause, ours / libvorbis:
 
-| `-q` | Bitrate, ours / libvorbis | PEAQ score, ours / libvorbis |
-|---:|---:|---:|
-| 1 | 83 / 74 kbps | **−0.73** / −1.03 |
-| 3 (default) | 110 / 103 kbps | **−0.20** / −0.34 |
-| 5 | 144 / 147 kbps | −0.08 / −0.05 |
+| `-q` | Stereo, kbps | Stereo, PEAQ score | Mono, kbps | Mono, PEAQ score |
+|---:|---:|---:|---:|---:|
+| 1 | 83 / 74 | **−0.73** / −1.03 | 59 / 56 | **−0.40** / −0.62 |
+| 3 (default) | 110 / 103 | **−0.20** / −0.34 | 74 / 68 | **−0.08** / −0.26 |
+| 5 | 145 / 147 | −0.08 / −0.05 | 91 / 82 | **0.04** / −0.10 |
 
-PEAQ scores run from 0, no audible difference, down to −4.
+PEAQ scores run from about 0, no audible difference, down to −4.
 
-On one core at `-q 3`, encoding is **1.9–3.5× as fast as libvorbis**, or 140–310× real time.
+On one core at `-q 3`, stereo encoding is **1.9–3.5× as fast as libvorbis**, or 140–310× real time.
 With more cores the encoder works on many blocks at once; libvorbis uses one core per
 stream.
 
-**When to choose libvorbis instead:** when every bit counts. For the same score we need
-about 4% more than libvorbis at `-q 2`, 8% more at `-q 3` and 22% more at `-q 4`, where
-both are close to transparent. At `-q 3`, speech and singing take fewer bits than
+**When to choose libvorbis instead:** for surround, which we do not encode yet, and for stereo
+when every bit counts. For the same stereo score we need about 4% more than libvorbis at
+`-q 2`, 8% more at `-q 3` and 22% more at `-q 4`, where both are close to transparent. In
+mono we need 4–7% less. At `-q 3`, speech and singing take fewer bits than
 libvorbis, applause and solo piano more.
 
 <details>
@@ -105,11 +106,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-The encoder takes stereo at any sample rate; it is tuned at 44.1 kHz. Feed samples with
+The encoder takes mono and stereo at any sample rate; it is tuned at 44.1 kHz. Feed samples with
 `push_pcm_f32` or `push_pcm_s16`, then pull packets.
 `Err(Error::Again)` asks for more input, and `Err(Error::Eof)` means everything has
-been delivered. The first 1,024 samples (23 ms at 44.1 kHz) only start the overlap and are
-not heard, so put that much silence in front if the very start matters.
+been delivered. A file decodes to exactly the samples that went in: the last packet's `pts` is
+their number, and its `padding` is what a decoder has to drop.
 
 ## Decode
 
@@ -170,5 +171,7 @@ permissively-licensed building blocks that work depends on.
 
 ## License
 
-Apache-2.0. See the workspace
+Apache-2.0, with codebooks from libvorbis under its BSD licence (see
+[NOTICE](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/crates/rusty_vorbis/NOTICE)).
+See the workspace
 [LICENSE](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE).

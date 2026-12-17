@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.2.0...rusty_vorbis-v0.3.0) - 2026-12-17
+
+### Added
+
+- **Mono encoding.** It needs 4-7% less bitrate than libvorbis for the same PEAQ score, at
+  libvorbis's `-q 2` to `-q 4`.
+- `EncodedPacket::padding`: the samples at the end of the last packet to be dropped.
+- `NOTICE`, with the licence of libvorbis, where the codebooks come from.
+
+### Fixed
+
+- **The first 1,024 samples of the input are in the file.** They were left out, so a clip of
+  that length or less decoded to nothing.
+- The granule position ends at the length of the input, so files decode to exactly that.
+
+### Changed
+
+- `EncodedPacket::pts` of the first audio packet is 0, since it decodes to nothing. It was 1,024.
+- More than two channels are refused as unsupported, by `push_pcm_f32` and `push_pcm_s16`.
+- `VorbisEncoder::headers` before the first push are those of a mono stream.
+
 ## [0.2.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.1.7...rusty_vorbis-v0.2.0) - 2026-12-17
 
 ### Changed

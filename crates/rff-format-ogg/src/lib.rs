@@ -914,8 +914,8 @@ struct OggMuxer {
     channels: u8,
     sample_rate: u32,
     packets: Vec<Vec<u8>>,
-    /// The duration of each packet in samples, 0 where the encoder gave none.
-    durations: Vec<i64>,
+    /// Where the stream stands after each packet, if known, and how long the packet is, 0 if not.
+    times: Vec<(Option<i64>, i64)>,
 }
 
 impl OggMuxer {
@@ -926,7 +926,7 @@ impl OggMuxer {
             channels: 0,
             sample_rate: 0,
             packets: Vec::new(),
-            durations: Vec::new(),
+            times: Vec::new(),
         }
     }
 }
@@ -947,7 +947,7 @@ impl Muxer for OggMuxer {
 
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
         self.packets.push(packet.data.clone());
-        self.durations.push(packet.duration);
+        self.times.push((packet.end_position, packet.duration));
         Ok(())
     }
 
@@ -979,10 +979,13 @@ impl OggMuxer {
     }
 
     /// Vorbis: the encoder emits its three setup headers (ident/comment/setup) as the first
-    /// three packets. Page those as the header pages, then the audio packets, each adding
-    /// its own duration to the granule (blocks differ in size; 1024 samples, the step between two
-    /// long blocks, where the encoder does not say). The demuxer likewise treats the first 3 as
-    /// headers.
+    /// three packets. Page those as the header pages, then the audio packets. The granule after one
+    /// is its end position; without that, its duration further (blocks differ in size) or, without
+    /// that too, 1024 samples, the step between two long blocks. The demuxer likewise treats the
+    /// first 3 as headers.
+    ///
+    /// The first audio packet, which decodes to nothing, has a page of its own: FFmpeg cuts 576
+    /// samples too many off a stream that is all on one page.
     fn write_vorbis(&self, out: &mut Vec<u8>) {
         let (headers, audio) = self.packets.split_at(3.min(self.packets.len()));
         let mut pages = PageWriter::new(out);
@@ -991,9 +994,16 @@ impl OggMuxer {
             pages.flush(false);
         }
         let mut granule: u64 = 0;
-        for (packet, &duration) in audio.iter().zip(&self.durations[headers.len()..]) {
-            granule += if duration > 0 { duration as u64 } else { 1024 };
+        let times = &self.times[headers.len()..];
+        for (i, (packet, &(end, duration))) in audio.iter().zip(times).enumerate() {
+            granule = match end {
+                Some(end) => end.max(0) as u64,
+                None => granule + if duration > 0 { duration as u64 } else { 1024 },
+            };
             pages.packet(packet, granule);
+            if i == 0 && granule == 0 && audio.len() > 1 {
+                pages.flush(false);
+            }
         }
         pages.flush(true);
     }
