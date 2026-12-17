@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.5.0...rusty_vorbis-v0.6.0) - 2026-12-17
+
+### Added
+
+- **Surround encoding**, 3 to 8 channels, in Vorbis order. For the PEAQ score libvorbis has at
+  `-q 3` it needs 0.96 times the bitrate in 5.1, 1.02 in 7.1 and 1.06 in quad.
+
+Mono and stereo files are the same as before, byte for byte.
+
 ## [0.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.4.2...rusty_vorbis-v0.5.0) - 2026-12-17
 
 ### Added

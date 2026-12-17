@@ -462,3 +462,61 @@ fn vorbis_is_copied_whole_with_its_tags() {
     assert!(rff::transcode::run(&engine, &copy).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Every channel of a surround file is where FFmpeg's order has it, after our encoder and back.
+#[test]
+fn own_vorbis_surround_keeps_the_order() {
+    let engine = Engine::new();
+    for channels in 3..=8u16 {
+        // A level of its own for each.
+        let level = |c: u16| 0.05 * f32::from(c + 1);
+        let pcm: Vec<f32> = (0..20_000)
+            .flat_map(|i| (0..channels).map(move |c| level(c) * (0.05 * i as f32).sin()))
+            .collect();
+        let mut enc = engine.codecs.find_encoder(CodecId::Vorbis).unwrap();
+        enc.send_frame(&Frame::Audio(rff::core::AudioFrame {
+            sample_rate: 48_000,
+            channels,
+            format: SampleFormat::F32,
+            planes: vec![pcm.iter().flat_map(|x| x.to_le_bytes()).collect()],
+            samples: 20_000,
+            pts: Some(0),
+        }))
+        .unwrap();
+        enc.flush();
+        let mut packets = Vec::new();
+        while let Ok(p) = enc.receive_packet() {
+            packets.push(p);
+        }
+        let mut extradata = Vec::new();
+        for header in packets.drain(..3) {
+            extradata.extend_from_slice(&(header.data.len() as u32).to_le_bytes());
+            extradata.extend(header.data);
+        }
+        let mut dec = engine.codecs.find_decoder(CodecId::Vorbis).unwrap();
+        dec.configure(&CodecParams {
+            codec_id: CodecId::Vorbis,
+            extradata,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut power = vec![0.0f32; channels.into()];
+        let mut frames = 0;
+        for p in &packets {
+            dec.send_packet(p).unwrap();
+            while let Ok(Frame::Audio(a)) = dec.receive_frame() {
+                frames += a.samples;
+                let samples = a.planes[0].chunks_exact(4);
+                for (i, b) in samples.enumerate() {
+                    let x = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    power[i % usize::from(channels)] += x * x;
+                }
+            }
+        }
+        for (c, power) in (0..channels).zip(power) {
+            let got = (2.0 * power / frames as f32).sqrt();
+            let off = (got / level(c) - 1.0).abs();
+            assert!(off < 0.1, "{c} of {channels}: {got}, not {}", level(c));
+        }
+    }
+}

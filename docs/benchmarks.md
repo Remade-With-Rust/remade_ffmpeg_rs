@@ -175,6 +175,22 @@ those at 44.1 kHz. PEAQ was not made for phone speech: take 8 kHz as a guide. At
 quality, version 0.3 did better on stereo music because it cut everything over 10.3 kHz; from
 about `-q 4` up that costs more than it saves.
 
+**Surround**, version 0.6, at 48 kHz: bitrate for the score libvorbis has, as a multiple of its
+own. There are four scenes of 10 seconds, put together from the clips above (music, speech,
+applause, a concert), not real surround recordings. Scores are averaged over the channels
+without the LFE. libvorbis codes channels together in 5.1 only.
+
+| Layout | At its `-q 2` | At its `-q 3` | At its `-q 4` | Range at `-q 3` |
+|---|---:|---:|---:|---:|
+| 3.0 | 0.97× | 1.01× | 1.02× | 0.88–1.16 |
+| Quad | 1.04× | 1.06× | 0.95× | 0.89–1.50 |
+| 5.0 | 1.05× | 1.08× | 0.97× | 0.91–1.47 |
+| 5.1 | 0.96× | 0.96× | 0.94× | 0.85–1.12 |
+| 7.1 | 1.00× | 1.02× | 0.91× | 0.88–1.36 |
+
+The worst scene is the concert, whose rear channels hold quiet applause; the other three take
+0.88–1.03× outside 3.0.
+
 Speed on one core with stereo, both at `-q 3` and 44.1 kHz. libvorbis ran through FFmpeg, with FFmpeg's input and
 output subtracted; the fastest of 15 interleaved rounds each. Ours was faster in
 all 15 on every clip.

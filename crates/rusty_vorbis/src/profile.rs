@@ -43,6 +43,34 @@ impl BlockSizes {
 /// The highest frequency coded, where the sample rate has room for more than that.
 const HIGHEST: f64 = 20_000.0;
 
+/// How the channels of a stream are coded: mono and stereo by a setup of their own, and more channels
+/// one by one, each like mono. Coding left and right of surround sound as pairs, like stereo, takes
+/// 10 to 30% more for the same PEAQ scores from about ODG -1 up.
+pub(crate) struct Layout {
+    /// What a channel is coded by, or the two of stereo.
+    pub tables: SetupTables,
+    pub one_by_one: bool,
+    /// The setup header.
+    pub header: Vec<u8>,
+}
+
+impl Layout {
+    pub fn new(channels: u8, rate: u32) -> Result<Layout> {
+        let one_by_one = channels > 2;
+        let of_group = if one_by_one { 1 } else { channels };
+        let tables = tables(of_group, rate)?;
+        let mut header = setup_header(of_group, rate);
+        if one_by_one {
+            header = setup::one_by_one(&header, &tables, channels);
+        }
+        Ok(Layout {
+            tables,
+            one_by_one,
+            header,
+        })
+    }
+}
+
 /// The setup header for `channels` (one or two) at `rate`.
 pub(crate) fn setup_header(channels: u8, rate: u32) -> Vec<u8> {
     let mono = channels == 1;

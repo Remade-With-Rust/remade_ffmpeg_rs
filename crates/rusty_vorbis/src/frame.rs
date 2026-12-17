@@ -14,6 +14,7 @@ use crate::{Error, Result};
 
 use super::mdct::{mdct_forward, window_for};
 use super::plan::{self, Block};
+use super::profile::{coarser, Layout};
 use super::psy::STEREO_STEP;
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
@@ -502,11 +503,54 @@ fn encode_block_from(
     setup: &SetupTables,
     ch_blocks: &[&[f32]],
     mode_idx: usize,
-    (prev_long, next_long): (bool, bool),
+    shape: (bool, bool),
     sample_rate: u32,
     quality: f32,
     coarser: f32,
 ) -> Result<Vec<u8>> {
+    let bw = packet_header(setup, mode_idx, shape);
+    let settings = (sample_rate, quality, coarser);
+    let mut split = 0;
+    let coded = encode_group(setup, ch_blocks, mode_idx, shape, settings, bw, &mut split)?;
+    let mut bw = match coded {
+        (bw, true) => return Ok(bw.into_bytes()),
+        // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
+        _ => packet_header(setup, mode_idx, shape),
+    };
+    for _ in ch_blocks {
+        bw.write(0, 1);
+    }
+    Ok(bw.into_bytes())
+}
+
+/// What an audio packet starts with.
+fn packet_header(
+    setup: &SetupTables,
+    mode_idx: usize,
+    (prev_long, next_long): (bool, bool),
+) -> BitWriter {
+    let mut bw = BitWriter::new();
+    bw.write(0, 1); // audio packet
+    let mode_bits = ilog(setup.modes.len() as u32 - 1);
+    bw.write(mode_idx as u32, mode_bits);
+    if setup.modes[mode_idx].blockflag {
+        bw.write(prev_long as u32, 1); // previous window flag (1 = prev is long)
+        bw.write(next_long as u32, 1); // next window flag (1 = next is long)
+    }
+    bw
+}
+
+/// Encode one block of the channels `setup` is for after what is in `bw`: the floors, and from bit
+/// `split` on the residue. Returns whether it has anything but zeros.
+fn encode_group(
+    setup: &SetupTables,
+    ch_blocks: &[&[f32]],
+    mode_idx: usize,
+    (prev_long, next_long): (bool, bool),
+    (sample_rate, quality, coarser): (u32, f32, f32),
+    mut bw: BitWriter,
+    split: &mut usize,
+) -> Result<(BitWriter, bool)> {
     let mode = &setup.modes[mode_idx];
     let mapping: &Mapping = &setup.mappings[mode.mapping as usize];
     let n = ch_blocks[0].len();
@@ -530,20 +574,6 @@ fn encode_block_from(
         std::sync::atomic::Ordering::Relaxed,
     );
 
-    // Bitstream header.
-    let header = || {
-        let mut bw = BitWriter::new();
-        bw.write(0, 1); // audio packet
-        let mode_bits = ilog(setup.modes.len() as u32 - 1);
-        bw.write(mode_idx as u32, mode_bits);
-        if mode.blockflag {
-            bw.write(prev_long as u32, 1); // previous window flag (1 = prev is long)
-            bw.write(next_long as u32, 1); // next window flag (1 = next is long)
-        }
-        bw
-    };
-    let mut bw = header();
-
     // Per-channel floor-1: fit the floor to the masking threshold, emit its bits, then
     // residue = spectrum / floor curve.
     #[cfg(test)]
@@ -559,6 +589,7 @@ fn encode_block_from(
         // The curve is made of table gains, all positive, so every line has a quotient.
         kernels::divide(spectrum, &curve);
     }
+    *split = bw.bit_len();
     let mut residue = spectra;
     #[cfg(test)]
     prof::FLOOR_NS.fetch_add(
@@ -602,12 +633,50 @@ fn encode_block_from(
             encode_residue2(&mut bw, resid, books, coded, &[], lambda)
         })?
     };
-    if !something {
-        // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
-        bw = header();
-        for _ in 0..channels {
-            bw.write(0, 1);
+    Ok((bw, something))
+}
+
+/// Encode one block of a planned stream, whatever its channels.
+pub(crate) fn encode_layout(
+    layout: &Layout,
+    channels: &[Vec<f32>],
+    block: &Block,
+    sample_rate: u32,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let setup = &layout.tables;
+    if !layout.one_by_one {
+        let quality = quality - coarser(channels.len(), sample_rate);
+        return encode_planned(setup, channels, block, sample_rate, quality);
+    }
+    let shape = (block.prev_long, block.next_long);
+    let mode = mode_for(setup, block.long)?;
+    let settings = (
+        sample_rate,
+        quality - coarser(1, sample_rate),
+        block.coarser,
+    );
+    // Every channel by itself: its floor, and its residue from `split` on.
+    let mut coded = Vec::with_capacity(channels.len());
+    for channel in channels {
+        let mut split = 0;
+        let (bw, something) = with_blocks(setup, [channel].into_iter(), block, |blocks| {
+            let bw = BitWriter::new();
+            encode_group(setup, blocks, mode, shape, settings, bw, &mut split)
+        })?;
+        let all = bw.bit_len();
+        coded.push(something.then(|| (bw.into_bytes(), split, all)));
+    }
+    // The floors come first, then the residues.
+    let mut bw = packet_header(setup, mode, shape);
+    for channel in &coded {
+        match channel {
+            Some((bytes, split, _)) => bw.copy(bytes, 0, *split),
+            None => bw.write(0, 1), // silent
         }
+    }
+    for (bytes, split, all) in coded.iter().flatten() {
+        bw.copy(bytes, *split, *all);
     }
     Ok(bw.into_bytes())
 }
@@ -620,31 +689,45 @@ pub(crate) fn encode_planned(
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<u8>> {
+    let shape = (block.prev_long, block.next_long);
+    let mode = mode_for(setup, block.long)?;
+    with_blocks(setup, channels.iter(), block, |blocks| {
+        encode_block_from(
+            setup,
+            blocks,
+            mode,
+            shape,
+            sample_rate,
+            quality,
+            block.coarser,
+        )
+    })
+}
+
+/// Run `f` on the samples of `channels` under the window of `block`.
+fn with_blocks<'a, R>(
+    setup: &SetupTables,
+    channels: impl Iterator<Item = &'a Vec<f32>> + Clone,
+    block: &Block,
+    f: impl FnOnce(&[&[f32]]) -> R,
+) -> R {
     let sizes = setup.sizes;
     let n = if block.long { sizes.long } else { sizes.short };
     let padded: Vec<Vec<f32>>;
-    let blocks: Vec<&[f32]> = if block.at + n <= channels[0].len() {
-        channels.iter().map(|c| &c[block.at..][..n]).collect()
+    let whole = channels.clone().all(|c| block.at + n <= c.len());
+    let blocks: Vec<&[f32]> = if whole {
+        channels.map(|c| &c[block.at..][..n]).collect()
     } else {
         let cut = |c: &Vec<f32>| {
             let mut samples = c.get(block.at..).unwrap_or(&[]).to_vec();
+            samples.truncate(n);
             samples.resize(n, 0.0);
             samples
         };
-        padded = channels.iter().map(cut).collect();
+        padded = channels.map(cut).collect();
         padded.iter().map(Vec::as_slice).collect()
     };
-    let shape = (block.prev_long, block.next_long);
-    let mode = mode_for(setup, block.long)?;
-    encode_block_from(
-        setup,
-        &blocks,
-        mode,
-        shape,
-        sample_rate,
-        quality,
-        block.coarser,
-    )
+    f(&blocks)
 }
 
 /// Encode a whole multi-channel signal into Vorbis audio packets **with block switching**: long
