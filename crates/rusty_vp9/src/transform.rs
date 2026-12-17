@@ -862,6 +862,7 @@ pub fn inverse_transform_add(
 /// all-zero, so their 1-D transform is zero and the row pass skips them. Output
 /// is bit-identical to processing all `n` rows.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn inverse_transform_add_rows(
     coeffs: &[i32],
     n: usize,
@@ -890,6 +891,7 @@ pub fn inverse_transform_add_rows(
 /// [`inverse_transform_add_rows`] in 32-bit lanes: for coefficients too large
 /// for 16, and for targets without the 16-bit kernels.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn inverse_transform_add_rows_wide(
     coeffs: &[i32],
     n: usize,

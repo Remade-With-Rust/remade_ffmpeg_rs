@@ -12,8 +12,8 @@ use crate::block::ModeInfo;
 use crate::geom_tables::MAX_TXSIZE;
 use crate::FrameHeader;
 
-const MAX_LOOP_FILTER: usize = 63;
-const MI_BLOCK_SIZE: usize = 8; // mi units per superblock side
+pub(crate) const MAX_LOOP_FILTER: usize = 63;
+pub(crate) const MI_BLOCK_SIZE: usize = 8; // mi units per superblock side
 
 // Block geometry in 4×4 / 8×8 units, indexed by BLOCK_SIZE.
 const NUM_4X4_W: [usize; 13] = [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16];
@@ -27,12 +27,12 @@ const MODE_LF_LUT: [u8; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1];
 
 /// Per-level thresholds (`loop_filter_thresh`).
 #[derive(Clone, Copy, Default)]
-struct Thresh {
+pub(crate) struct Thresh {
     // Pre-scaled by `<<(bd-8)` so the leaf masks compare directly (i32 because a
     // 12-bit `mblim` exceeds 8 bits).
-    mblim: i32,
-    lim: i32,
-    hev_thr: i32,
+    pub(crate) mblim: i32,
+    pub(crate) lim: i32,
+    pub(crate) hev_thr: i32,
 }
 
 /// All sharpness-derived thresholds plus the per-(segment,ref,mode) levels.
@@ -181,7 +181,7 @@ fn ss_size_lookup(bsize: usize, ss_x: usize, ss_y: usize) -> usize {
 // SIMD `filter_edge8` (see the `filter_edge8_matches_scalar` test); the shipped
 // decoder always goes through `filter_edge8`, so they are test-only.
 #[cfg(test)]
-mod scalar_ref {
+pub(crate) mod scalar_ref {
     use super::*;
 
     // High-bit-depth aware leaf math. `base = 1<<(bd-1)` (128 at 8-bit); the signed
@@ -260,7 +260,7 @@ mod scalar_ref {
 
     /// Apply the appropriate-width filter at a single edge position `i` (q0), with
     /// across-edge step `st`. `width` is 4, 8, or 16 (mblim is the wide limit).
-    pub(super) fn filter_edge(
+    pub(crate) fn filter_edge(
         buf: &mut [u16],
         i: usize,
         st: usize,
@@ -383,15 +383,15 @@ fn no_mask_share() -> bool {
 /// reused across planes that share a subsampling — for 4:2:0/4:2:2/4:4:4 the U
 /// and V planes always do, so this removes one of the three walks over the
 /// `ModeInfo` grid that the loop filter used to make per superblock.
-struct SbMasks {
-    v16: [u32; MI_BLOCK_SIZE],
-    v8: [u32; MI_BLOCK_SIZE],
-    v4: [u32; MI_BLOCK_SIZE],
-    m16x16: [u32; MI_BLOCK_SIZE],
-    m8x8: [u32; MI_BLOCK_SIZE],
-    m4x4: [u32; MI_BLOCK_SIZE],
-    m4x4_int: [u32; MI_BLOCK_SIZE],
-    lfl: [u8; MI_BLOCK_SIZE * MI_BLOCK_SIZE],
+pub(crate) struct SbMasks {
+    pub(crate) v16: [u32; MI_BLOCK_SIZE],
+    pub(crate) v8: [u32; MI_BLOCK_SIZE],
+    pub(crate) v4: [u32; MI_BLOCK_SIZE],
+    pub(crate) m16x16: [u32; MI_BLOCK_SIZE],
+    pub(crate) m8x8: [u32; MI_BLOCK_SIZE],
+    pub(crate) m4x4: [u32; MI_BLOCK_SIZE],
+    pub(crate) m4x4_int: [u32; MI_BLOCK_SIZE],
+    pub(crate) lfl: [u8; MI_BLOCK_SIZE * MI_BLOCK_SIZE],
 }
 
 fn build_sb_masks(
@@ -535,8 +535,37 @@ fn apply_sb_masks(
     mi_row: usize,
     mi_col: usize,
     bd: i32,
-    avx2: bool,
+    simd: Option<&Simd>,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(levels) = simd {
+        let rows = MI_BLOCK_SIZE.min(mi_rows - mi_row);
+        // The row holding the frame's last, odd mode-info row of a vertically
+        // subsampled plane has no inner 4x4 edge.
+        let last_row_4x4 = ss_y == 1 && rows % 2 == 1 && mi_row + rows == mi_rows;
+        let origin = &mut buf[base_y * stride + base_x..];
+        // SAFETY: `Simd` exists only where AVX2 was detected. The masks set a
+        // bit only for an edge inside the coded frame, whose planes are padded
+        // to whole superblocks, and the first column and row are dropped by the
+        // two flags, so each filter window is inside `buf`.
+        unsafe {
+            crate::lf16::superblock(
+                origin.as_mut_ptr(),
+                stride as isize,
+                m,
+                lfl,
+                levels,
+                ss_y,
+                rows,
+                mi_col == 0,
+                mi_row == 0,
+                last_row_4x4,
+                bd,
+            );
+        }
+        return;
+    }
+    let _ = simd;
     let row_step = 1 << ss_y;
     let (v16, v8, v4) = (&m.v16, &m.v8, &m.v4);
     let (m16x16, m8x8, m4x4, m4x4_int) = (&m.m16x16, &m.m8x8, &m.m4x4, &m.m4x4_int);
@@ -561,7 +590,6 @@ fn apply_sb_masks(
             &lf.thr,
             &lfl[r << 3..],
             bd,
-            avx2,
         );
         r += row_step;
     }
@@ -590,7 +618,6 @@ fn apply_sb_masks(
             &lf.thr,
             &lfl[r << 3..],
             bd,
-            avx2,
         );
         r += row_step;
     }
@@ -609,7 +636,6 @@ fn filter_selectively_vert(
     thr: &[Thresh],
     lfl: &[u8],
     bd: i32,
-    avx2: bool,
 ) {
     // Jump from one set bit to the next, in ascending column order as before.
     // The shift-through form walked every column up to the highest set bit, and
@@ -622,14 +648,14 @@ fn filter_selectively_vert(
         let x = base_x + col * 8;
         let base = y * stride + x;
         if m16 & bit != 0 {
-            apply_edge::<16, true>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, 1, stride, 16, t, bd);
         } else if m8 & bit != 0 {
-            apply_edge::<8, true>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, 1, stride, 8, t, bd);
         } else if m4 & bit != 0 {
-            apply_edge::<4, true>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, 1, stride, 4, t, bd);
         }
         if m4i & bit != 0 {
-            apply_edge::<4, true>(buf, base + 4, stride, t, bd, avx2);
+            filter_edge8(buf, base + 4, 1, stride, 4, t, bd);
         }
         any &= any - 1;
     }
@@ -648,7 +674,6 @@ fn filter_selectively_horiz(
     thr: &[Thresh],
     lfl: &[u8],
     bd: i32,
-    avx2: bool,
 ) {
     let mut any = m16 | m8 | m4 | m4i;
     while any != 0 {
@@ -658,72 +683,33 @@ fn filter_selectively_horiz(
         let x = base_x + col * 8;
         let base = y * stride + x;
         if m16 & bit != 0 {
-            apply_edge::<16, false>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, stride, 1, 16, t, bd);
         } else if m8 & bit != 0 {
-            apply_edge::<8, false>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, stride, 1, 8, t, bd);
             if m4i & bit != 0 {
-                apply_edge::<4, false>(buf, base + 4 * stride, stride, t, bd, avx2);
+                filter_edge8(buf, base + 4 * stride, stride, 1, 4, t, bd);
             }
         } else if m4 & bit != 0 {
-            apply_edge::<4, false>(buf, base, stride, t, bd, avx2);
+            filter_edge8(buf, base, stride, 1, 4, t, bd);
             if m4i & bit != 0 {
-                apply_edge::<4, false>(buf, base + 4 * stride, stride, t, bd, avx2);
+                filter_edge8(buf, base + 4 * stride, stride, 1, 4, t, bd);
             }
         } else if m4i & bit != 0 {
-            apply_edge::<4, false>(buf, base + 4 * stride, stride, t, bd, avx2);
+            filter_edge8(buf, base + 4 * stride, stride, 1, 4, t, bd);
         }
         any &= any - 1;
     }
 }
 
-/// SIMD-friendly edge filter: applies the width-4/8/16 deblock to **all 8 edge
-/// positions at once** in a branchless structure-of-arrays form. Identical
-/// integer math to [`filter_edge`] per lane (so bit-exact), but with no
-/// data-dependent branches in the 8-wide loops — these autovectorize to AVX2.
+/// Edge filter in portable code: applies the width-4/8/16 deblock to **all 8
+/// edge positions at once** in a branchless structure-of-arrays form. Identical
+/// integer math to the scalar reference per lane (so bit-exact), but with no
+/// data-dependent branches in the 8-wide loops.
 ///
 /// `pos_stride` steps across the edge (the filter direction); `lane_stride`
-/// steps between the 8 positions along the edge. The two callers below pick the
-/// orientation. `lane_stride == 1` (horizontal edge) makes the gather/scatter
-/// contiguous; the strided case (vertical edge) still vectorizes the arithmetic.
-///
-/// Test-only since the frame loop calls the kernel monomorphs directly (see
-/// [`apply_edge`]): this is the entry the scalar-oracle test drives.
-#[cfg(test)]
-fn filter_edge8(
-    buf: &mut [u16],
-    i: usize,
-    pos_stride: usize,
-    lane_stride: usize,
-    width: usize,
-    t: &Thresh,
-    bd: i32,
-) {
-    // AVX2: horizontal edges (lane_stride == 1) gather/scatter contiguously;
-    // vertical edges transpose an 8×8 (or 8×16) tile in-register.
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") && (lane_stride == 1 || pos_stride == 1) {
-        let horiz = lane_stride == 1;
-        let stride = if horiz { pos_stride } else { lane_stride };
-        // SAFETY: AVX2 confirmed; the caller's mask guarantees the p7..q7 read
-        // window (along `pos_stride`, 8 lanes along `lane_stride`) is in-bounds.
-        unsafe {
-            match (width >= 16, width >= 8, horiz) {
-                (true, _, true) => filter_edge8_avx2::<16, false>(buf, i, stride, t, bd),
-                (false, true, true) => filter_edge8_avx2::<8, false>(buf, i, stride, t, bd),
-                (false, false, true) => filter_edge8_avx2::<4, false>(buf, i, stride, t, bd),
-                (true, _, false) => filter_edge8_avx2::<16, true>(buf, i, stride, t, bd),
-                (false, true, false) => filter_edge8_avx2::<8, true>(buf, i, stride, t, bd),
-                (false, false, false) => filter_edge8_avx2::<4, true>(buf, i, stride, t, bd),
-            }
-        }
-        return;
-    }
-    filter_edge8_portable(buf, i, pos_stride, lane_stride, width, t, bd);
-}
-
-/// The portable (auto-vectorised) body of [`filter_edge8`].
+/// steps between the 8 positions along the edge.
 #[allow(clippy::needless_range_loop)]
-fn filter_edge8_portable(
+fn filter_edge8(
     buf: &mut [u16],
     i: usize,
     pos_stride: usize,
@@ -1107,585 +1093,22 @@ fn scatter(
     }
 }
 
-/// In-register transpose of an 8×8 `i32` tile (8 `__m256i`, lane = column → lane
-/// = row). Standard unpack/permute network; pure data movement, value-preserving.
+/// The vector kernels' per-level thresholds, where those kernels can run.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn transpose8(r: &mut [std::arch::x86_64::__m256i; 8]) {
-    use std::arch::x86_64::*;
-    let a0 = _mm256_unpacklo_epi32(r[0], r[1]);
-    let a1 = _mm256_unpackhi_epi32(r[0], r[1]);
-    let a2 = _mm256_unpacklo_epi32(r[2], r[3]);
-    let a3 = _mm256_unpackhi_epi32(r[2], r[3]);
-    let a4 = _mm256_unpacklo_epi32(r[4], r[5]);
-    let a5 = _mm256_unpackhi_epi32(r[4], r[5]);
-    let a6 = _mm256_unpacklo_epi32(r[6], r[7]);
-    let a7 = _mm256_unpackhi_epi32(r[6], r[7]);
-    let b0 = _mm256_unpacklo_epi64(a0, a2);
-    let b1 = _mm256_unpackhi_epi64(a0, a2);
-    let b2 = _mm256_unpacklo_epi64(a1, a3);
-    let b3 = _mm256_unpackhi_epi64(a1, a3);
-    let b4 = _mm256_unpacklo_epi64(a4, a6);
-    let b5 = _mm256_unpackhi_epi64(a4, a6);
-    let b6 = _mm256_unpacklo_epi64(a5, a7);
-    let b7 = _mm256_unpackhi_epi64(a5, a7);
-    r[0] = _mm256_permute2x128_si256::<0x20>(b0, b4);
-    r[1] = _mm256_permute2x128_si256::<0x20>(b1, b5);
-    r[2] = _mm256_permute2x128_si256::<0x20>(b2, b6);
-    r[3] = _mm256_permute2x128_si256::<0x20>(b3, b7);
-    r[4] = _mm256_permute2x128_si256::<0x31>(b0, b4);
-    r[5] = _mm256_permute2x128_si256::<0x31>(b1, b5);
-    r[6] = _mm256_permute2x128_si256::<0x31>(b2, b6);
-    r[7] = _mm256_permute2x128_si256::<0x31>(b3, b7);
-}
+type Simd = crate::lf16::Levels;
+#[cfg(not(target_arch = "x86_64"))]
+type Simd = std::convert::Infallible;
 
-/// The 8-wide deblock filter math (filter4/8/16 + masks + width-based blend),
-/// bit-identical to the scalar reference. `p[k]`/`q[k]` are i32x8 vectors (one
-/// edge position each, lane = an independent edge sample). Returns the new
-/// `p0..p6` and `q0..q6`; unmodified positions equal their input.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn lf_core8(
-    p: &[std::arch::x86_64::__m256i; 8],
-    q: &[std::arch::x86_64::__m256i; 8],
-    width: usize,
-    t: &Thresh,
-    bd: i32,
-) -> (
-    [std::arch::x86_64::__m256i; 7],
-    [std::arch::x86_64::__m256i; 7],
-) {
-    use std::arch::x86_64::*;
-    let basei = 1i32 << (bd - 1);
-    let ftv = _mm256_set1_epi32(1i32 << (bd - 8));
-    let one = _mm256_set1_epi32(1);
-    let limv = _mm256_set1_epi32(t.lim);
-    let blv = _mm256_set1_epi32(t.mblim);
-    let hevv = _mm256_set1_epi32(t.hev_thr);
-    let base = _mm256_set1_epi32(basei);
-    let nbase = _mm256_set1_epi32(-basei);
-    let bm1 = _mm256_set1_epi32(basei - 1);
-    let ad = |a, b| _mm256_abs_epi32(_mm256_sub_epi32(a, b));
-    let le = |d, tv| _mm256_cmpgt_epi32(_mm256_add_epi32(tv, one), d);
-    let gt = |d, tv| _mm256_cmpgt_epi32(d, tv);
-    let and = |a, b| _mm256_and_si256(a, b);
-    let sel = |m, a, b| _mm256_or_si256(_mm256_and_si256(m, a), _mm256_andnot_si256(m, b));
-    let scl = |v| _mm256_max_epi32(_mm256_min_epi32(v, bm1), nbase);
-    let add = |a, b| _mm256_add_epi32(a, b);
-    let x2 = |a| _mm256_slli_epi32::<1>(a);
-    let (p0, p1, p2, p3) = (p[0], p[1], p[2], p[3]);
-    let (q0, q1, q2, q3) = (q[0], q[1], q[2], q[3]);
-
-    let mut mask = and(le(ad(p3, p2), limv), le(ad(p2, p1), limv));
-    mask = and(mask, le(ad(p1, p0), limv));
-    mask = and(mask, le(ad(q1, q0), limv));
-    mask = and(mask, le(ad(q2, q1), limv));
-    mask = and(mask, le(ad(q3, q2), limv));
-    let grad = add(x2(ad(p0, q0)), _mm256_srli_epi32::<1>(ad(p1, q1)));
-    mask = and(mask, le(grad, blv));
-
-    let mut flat = and(le(ad(p1, p0), ftv), le(ad(q1, q0), ftv));
-    flat = and(flat, le(ad(p2, p0), ftv));
-    flat = and(flat, le(ad(q2, q0), ftv));
-    flat = and(flat, le(ad(p3, p0), ftv));
-    flat = and(flat, le(ad(q3, q0), ftv));
-
-    let hev = _mm256_or_si256(gt(ad(p1, p0), hevv), gt(ad(q1, q0), hevv));
-
-    let s = |v| _mm256_sub_epi32(v, base);
-    let (ps1, ps0, qs0, qs1) = (s(p1), s(p0), s(q0), s(q1));
-    let f_hev = scl(_mm256_sub_epi32(ps1, qs1));
-    let mut filt = _mm256_and_si256(f_hev, hev);
-    filt = scl(add(
-        filt,
-        _mm256_mullo_epi32(_mm256_set1_epi32(3), _mm256_sub_epi32(qs0, ps0)),
-    ));
-    let filter1 = _mm256_srai_epi32::<3>(scl(add(filt, _mm256_set1_epi32(4))));
-    let filter2 = _mm256_srai_epi32::<3>(scl(add(filt, _mm256_set1_epi32(3))));
-    let frm = |v| add(scl(v), base);
-    let f4q0 = frm(_mm256_sub_epi32(qs0, filter1));
-    let f4p0 = frm(add(ps0, filter2));
-    let ff = _mm256_andnot_si256(hev, _mm256_srai_epi32::<1>(add(filter1, one)));
-    let f4q1 = frm(_mm256_sub_epi32(qs1, ff));
-    let f4p1 = frm(add(ps1, ff));
-
-    let mut np = *p_to_arr(p); // start unmodified
-    let mut nq = *p_to_arr(q);
-    if width < 8 {
-        np[0] = sel(mask, f4p0, p0);
-        np[1] = sel(mask, f4p1, p1);
-        nq[0] = sel(mask, f4q0, q0);
-        nq[1] = sel(mask, f4q1, q1);
-        return (np, nq);
-    }
-
-    let r3 = |x| _mm256_srai_epi32::<3>(add(x, _mm256_set1_epi32(4)));
-    let f8p2 = r3(add(
-        add(
-            add(_mm256_mullo_epi32(_mm256_set1_epi32(3), p3), x2(p2)),
-            add(p1, p0),
-        ),
-        q0,
-    ));
-    let f8p1 = r3(add(add(add(p3, p3), add(p2, x2(p1))), add(add(p0, q0), q1)));
-    let f8p0 = r3(add(add(add(p3, p2), add(p1, x2(p0))), add(add(q0, q1), q2)));
-    let f8q0 = r3(add(add(add(p2, p1), add(p0, x2(q0))), add(add(q1, q2), q3)));
-    let f8q1 = r3(add(add(add(p1, p0), add(q0, x2(q1))), add(add(q2, q3), q3)));
-    let f8q2 = r3(add(add(add(p0, q0), add(q1, x2(q2))), add(add(q3, q3), q3)));
-
-    if width < 16 {
-        let use8 = and(mask, flat);
-        let use4 = _mm256_andnot_si256(flat, mask);
-        np[2] = sel(use8, f8p2, p2);
-        np[1] = sel(use8, f8p1, sel(use4, f4p1, p1));
-        np[0] = sel(use8, f8p0, sel(use4, f4p0, p0));
-        nq[0] = sel(use8, f8q0, sel(use4, f4q0, q0));
-        nq[1] = sel(use8, f8q1, sel(use4, f4q1, q1));
-        nq[2] = sel(use8, f8q2, q2);
-        return (np, nq);
-    }
-
-    let (p4, p5, p6, p7) = (p[4], p[5], p[6], p[7]);
-    let (q4, q5, q6, q7) = (q[4], q[5], q[6], q[7]);
-    let mut flat2 = and(le(ad(p4, p0), ftv), le(ad(q4, q0), ftv));
-    flat2 = and(flat2, le(ad(p5, p0), ftv));
-    flat2 = and(flat2, le(ad(q5, q0), ftv));
-    flat2 = and(flat2, le(ad(p6, p0), ftv));
-    flat2 = and(flat2, le(ad(q6, q0), ftv));
-    flat2 = and(flat2, le(ad(p7, p0), ftv));
-    flat2 = and(flat2, le(ad(q7, q0), ftv));
-    // No lane both flat and flat2 => filter16 is unused and the edge is exactly
-    // the 8-wide result (`mask & flat & !flat2` is all of `mask & flat` then).
-    // Skip the fourteen filter16 sums; an edge that does use them pays one
-    // `vptest`.
-    let use8_any = and(mask, flat);
-    let use16_any = and(use8_any, flat2);
-    if _mm256_testz_si256(use16_any, use16_any) == 1 {
-        let use4 = _mm256_andnot_si256(flat, mask);
-        np[2] = sel(use8_any, f8p2, p2);
-        np[1] = sel(use8_any, f8p1, sel(use4, f4p1, p1));
-        np[0] = sel(use8_any, f8p0, sel(use4, f4p0, p0));
-        nq[0] = sel(use8_any, f8q0, sel(use4, f4q0, q0));
-        nq[1] = sel(use8_any, f8q1, sel(use4, f4q1, q1));
-        nq[2] = sel(use8_any, f8q2, q2);
-        return (np, nq);
-    }
-    let r4 = |x| _mm256_srai_epi32::<4>(add(x, _mm256_set1_epi32(8)));
-    let mk = |k, a| _mm256_mullo_epi32(_mm256_set1_epi32(k), a);
-    let sum = |xs: &[__m256i]| {
-        xs.iter()
-            .copied()
-            .reduce(|a, b| _mm256_add_epi32(a, b))
-            .unwrap()
-    };
-    let f16p6 = r4(sum(&[mk(7, p7), x2(p6), p5, p4, p3, p2, p1, p0, q0]));
-    let f16p5 = r4(sum(&[mk(6, p7), p6, x2(p5), p4, p3, p2, p1, p0, q0, q1]));
-    let f16p4 = r4(sum(&[
-        mk(5, p7),
-        p6,
-        p5,
-        x2(p4),
-        p3,
-        p2,
-        p1,
-        p0,
-        q0,
-        q1,
-        q2,
-    ]));
-    let f16p3 = r4(sum(&[
-        mk(4, p7),
-        p6,
-        p5,
-        p4,
-        x2(p3),
-        p2,
-        p1,
-        p0,
-        q0,
-        q1,
-        q2,
-        q3,
-    ]));
-    let f16p2 = r4(sum(&[
-        mk(3, p7),
-        p6,
-        p5,
-        p4,
-        p3,
-        x2(p2),
-        p1,
-        p0,
-        q0,
-        q1,
-        q2,
-        q3,
-        q4,
-    ]));
-    let f16p1 = r4(sum(&[
-        x2(p7),
-        p6,
-        p5,
-        p4,
-        p3,
-        p2,
-        x2(p1),
-        p0,
-        q0,
-        q1,
-        q2,
-        q3,
-        q4,
-        q5,
-    ]));
-    let f16p0 = r4(sum(&[
-        p7,
-        p6,
-        p5,
-        p4,
-        p3,
-        p2,
-        p1,
-        x2(p0),
-        q0,
-        q1,
-        q2,
-        q3,
-        q4,
-        q5,
-        q6,
-    ]));
-    let f16q0 = r4(sum(&[
-        p6,
-        p5,
-        p4,
-        p3,
-        p2,
-        p1,
-        p0,
-        x2(q0),
-        q1,
-        q2,
-        q3,
-        q4,
-        q5,
-        q6,
-        q7,
-    ]));
-    let f16q1 = r4(sum(&[
-        p5,
-        p4,
-        p3,
-        p2,
-        p1,
-        p0,
-        q0,
-        x2(q1),
-        q2,
-        q3,
-        q4,
-        q5,
-        q6,
-        x2(q7),
-    ]));
-    let f16q2 = r4(sum(&[
-        p4,
-        p3,
-        p2,
-        p1,
-        p0,
-        q0,
-        q1,
-        x2(q2),
-        q3,
-        q4,
-        q5,
-        q6,
-        mk(3, q7),
-    ]));
-    let f16q3 = r4(sum(&[
-        p3,
-        p2,
-        p1,
-        p0,
-        q0,
-        q1,
-        q2,
-        x2(q3),
-        q4,
-        q5,
-        q6,
-        mk(4, q7),
-    ]));
-    let f16q4 = r4(sum(&[
-        p2,
-        p1,
-        p0,
-        q0,
-        q1,
-        q2,
-        q3,
-        x2(q4),
-        q5,
-        q6,
-        mk(5, q7),
-    ]));
-    let f16q5 = r4(sum(&[p1, p0, q0, q1, q2, q3, q4, x2(q5), q6, mk(6, q7)]));
-    let f16q6 = r4(sum(&[p0, q0, q1, q2, q3, q4, q5, x2(q6), mk(7, q7)]));
-
-    let use16 = and(and(mask, flat), flat2);
-    let use8 = and(
-        and(mask, flat),
-        _mm256_andnot_si256(flat2, _mm256_set1_epi32(-1)),
-    );
-    let use4 = _mm256_andnot_si256(flat, mask);
-    np[6] = sel(use16, f16p6, p6);
-    np[5] = sel(use16, f16p5, p5);
-    np[4] = sel(use16, f16p4, p4);
-    np[3] = sel(use16, f16p3, p3);
-    np[2] = sel(use16, f16p2, sel(use8, f8p2, p2));
-    np[1] = sel(use16, f16p1, sel(use8, f8p1, sel(use4, f4p1, p1)));
-    np[0] = sel(use16, f16p0, sel(use8, f8p0, sel(use4, f4p0, p0)));
-    nq[0] = sel(use16, f16q0, sel(use8, f8q0, sel(use4, f4q0, q0)));
-    nq[1] = sel(use16, f16q1, sel(use8, f8q1, sel(use4, f4q1, q1)));
-    nq[2] = sel(use16, f16q2, sel(use8, f8q2, q2));
-    nq[3] = sel(use16, f16q3, q3);
-    nq[4] = sel(use16, f16q4, q4);
-    nq[5] = sel(use16, f16q5, q5);
-    nq[6] = sel(use16, f16q6, q6);
-    (np, nq)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn p_to_arr(p: &[std::arch::x86_64::__m256i; 8]) -> &[std::arch::x86_64::__m256i; 7] {
-    // first 7 of 8; safe reinterpret of the leading array prefix
-    unsafe { &*(p.as_ptr() as *const [std::arch::x86_64::__m256i; 7]) }
-}
-
-/// AVX2 deblock for one edge (8 samples). Horizontal edges (`lane_stride == 1`)
-/// load/store contiguously; vertical edges transpose an 8×8 / 8×16 tile so the
-/// shared [`lf_core8`] always sees lane = edge-sample. Bit-identical to scalar.
-///
-/// # Safety
-/// AVX2 present; the p7..q7 window in-bounds (caller's mask guarantees it).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn filter_edge8_avx2<const W: usize, const VERT: bool>(
-    buf: &mut [u16],
-    i: usize,
-    stride: usize,
-    t: &Thresh,
-    bd: i32,
-) {
-    use std::arch::x86_64::*;
-    // One monomorph per (width class, orientation): the width tests, the tap
-    // count, the store count and the contiguous/transposed choice below are all
-    // compile-time constants in each, instead of branches taken per edge.
-    let width = W;
-    let (pos_stride, lane_stride) = if VERT {
-        (1usize, stride)
-    } else {
-        (stride, 1usize)
-    };
-    let bp = buf.as_mut_ptr();
-    let ls = lane_stride as isize;
-    let ps = pos_stride as isize;
-    let n = if width >= 16 { 8usize } else { 4 }; // taps each side
-    let zero = _mm256_setzero_si256();
-
-    // Gather the 2n edge positions into i32x8 vectors, lane = edge-sample.
-    let mut p = [zero; 8];
-    let mut q = [zero; 8];
-    if lane_stride == 1 {
-        // contiguous lanes: one load per position.
-        let ld = |r: isize| {
-            _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                bp.offset(i as isize + r * ps) as *const __m128i
-            ))
-        };
-        for k in 0..n {
-            p[k] = ld(-(k as isize) - 1);
-            q[k] = ld(k as isize);
-        }
-    } else if n == 4 {
-        // vertical, narrow: one 8-col tile [i-4 .. i+4) = [p3,p2,p1,p0,q0,q1,q2,q3].
-        let mut col = [zero; 8];
-        for l in 0..8 {
-            let row = i as isize + l as isize * ls;
-            col[l] = _mm256_cvtepu16_epi32(_mm_loadu_si128(bp.offset(row - 4) as *const __m128i));
-        }
-        transpose8(&mut col); // col[j] = column (i-4+j) across rows
-        p[0] = col[3];
-        p[1] = col[2];
-        p[2] = col[1];
-        p[3] = col[0];
-        q[0] = col[4];
-        q[1] = col[5];
-        q[2] = col[6];
-        q[3] = col[7];
-    } else {
-        // vertical, wide: two 8-col tiles, p7..p0 and q0..q7.
-        let mut lo = [zero; 8];
-        let mut hi = [zero; 8];
-        for l in 0..8 {
-            let row = i as isize + l as isize * ls;
-            lo[l] = _mm256_cvtepu16_epi32(_mm_loadu_si128(bp.offset(row - 8) as *const __m128i));
-            hi[l] = _mm256_cvtepu16_epi32(_mm_loadu_si128(bp.offset(row) as *const __m128i));
-        }
-        transpose8(&mut lo); // lo[j] = column (i-8+j) = p(7-j)
-        transpose8(&mut hi); // hi[j] = column (i+j) = q(j)
-        for k in 0..8 {
-            p[k] = lo[7 - k];
-            q[k] = hi[k];
-        }
-    }
-
-    let (np, nq) = lf_core8(&p, &q, width, t, bd);
-
-    // number of modified positions each side: 2 / 3 / 7.
-    let m = if width >= 16 {
-        7
-    } else if width >= 8 {
-        3
-    } else {
-        2
-    };
-
-    if lane_stride == 1 {
-        let st = |r: isize, v: __m256i| {
-            let packed = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi32(v, v));
-            _mm_storeu_si128(
-                bp.offset(i as isize + r * ps) as *mut __m128i,
-                _mm256_castsi256_si128(packed),
-            );
-        };
-        for k in 0..m {
-            st(-(k as isize) - 1, np[k]);
-            st(k as isize, nq[k]);
-        }
-    } else if W == 4 {
-        // Narrow vertical edge: only p1, p0, q0 and q1 can change, i.e. the four
-        // samples `[-2, 2)` around the edge in each of the 8 rows. Transpose just
-        // those four vectors back (two unpack levels) and store four samples a
-        // row, instead of rebuilding and re-transposing the whole 8-column tile
-        // to write back four columns that did not change.
-        let t0 = _mm256_unpacklo_epi32(np[1], np[0]);
-        let t1 = _mm256_unpackhi_epi32(np[1], np[0]);
-        let t2 = _mm256_unpacklo_epi32(nq[0], nq[1]);
-        let t3 = _mm256_unpackhi_epi32(nq[0], nq[1]);
-        // Rows (0, 4), (1, 5), (2, 6), (3, 7): low lane / high lane.
-        let rows = [
-            _mm256_unpacklo_epi64(t0, t2),
-            _mm256_unpackhi_epi64(t0, t2),
-            _mm256_unpacklo_epi64(t1, t3),
-            _mm256_unpackhi_epi64(t1, t3),
-        ];
-        for (l, v) in rows.iter().enumerate() {
-            let pk = _mm256_packus_epi32(*v, *v);
-            let ra = i as isize + l as isize * ls;
-            let rb = i as isize + (l as isize + 4) * ls;
-            _mm_storel_epi64(
-                bp.offset(ra - 2) as *mut __m128i,
-                _mm256_castsi256_si128(pk),
-            );
-            _mm_storel_epi64(
-                bp.offset(rb - 2) as *mut __m128i,
-                _mm256_extracti128_si256::<1>(pk),
-            );
-        }
-    } else if n == 4 {
-        // rebuild the 8-col tile [p3,p2,p1,p0,q0,q1,q2,q3] with modified values.
-        let mut col = [zero; 8];
-        col[0] = p[3];
-        col[1] = p[2];
-        col[2] = p[1];
-        col[3] = p[0];
-        col[4] = q[0];
-        col[5] = q[1];
-        col[6] = q[2];
-        col[7] = q[3];
-        for k in 0..m {
-            col[3 - k] = np[k];
-            col[4 + k] = nq[k];
-        }
-        transpose8(&mut col);
-        for l in 0..8 {
-            let row = i as isize + l as isize * ls;
-            let packed = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi32(col[l], col[l]));
-            _mm_storeu_si128(
-                bp.offset(row - 4) as *mut __m128i,
-                _mm256_castsi256_si128(packed),
-            );
-        }
-    } else {
-        // width 16 vertical: rebuild both 8-col tiles, transpose, store.
-        let mut lo = [zero; 8]; // p7..p0
-        let mut hi = [zero; 8]; // q0..q7
-        for k in 0..8 {
-            lo[7 - k] = p[k];
-            hi[k] = q[k];
-        }
-        for k in 0..m {
-            lo[7 - k] = np[k];
-            hi[k] = nq[k];
-        }
-        transpose8(&mut lo);
-        transpose8(&mut hi);
-        for l in 0..8 {
-            let row = i as isize + l as isize * ls;
-            let plo = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi32(lo[l], lo[l]));
-            let phi = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi32(hi[l], hi[l]));
-            _mm_storeu_si128(
-                bp.offset(row - 8) as *mut __m128i,
-                _mm256_castsi256_si128(plo),
-            );
-            _mm_storeu_si128(bp.offset(row) as *mut __m128i, _mm256_castsi256_si128(phi));
-        }
-    }
-}
-
-/// Filter one 8-sample edge of width class `W` (4, 8 or 16). `VERT` is a
-/// vertical edge (filter across columns, samples down the edge); otherwise a
-/// horizontal one.
-///
-/// `avx2` is decided ONCE per frame by the caller. The wrapper this replaces
-/// probed the CPU feature and made an out-of-line call for every edge.
-#[inline(always)]
-fn apply_edge<const W: usize, const VERT: bool>(
-    buf: &mut [u16],
-    base: usize,
-    stride: usize,
-    t: &Thresh,
-    bd: i32,
-    avx2: bool,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: `avx2` is only true when the feature was detected; the
-        // caller's mask guarantees the p7..q7 window is in bounds.
-        unsafe { filter_edge8_avx2::<W, VERT>(buf, base, stride, t, bd) };
-        return;
-    }
-    let _ = avx2;
-    if VERT {
-        filter_edge8_portable(buf, base, 1, stride, W, t, bd);
-    } else {
-        filter_edge8_portable(buf, base, stride, 1, W, t, bd);
-    }
-}
-
-/// Whether the AVX2 edge kernels may be used (checked once per frame).
-#[inline]
-fn lf_avx2() -> bool {
+/// Decided, and built, once per frame.
+fn simd_levels(lf: &LfInfo) -> Option<Simd> {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx2")
+        std::is_x86_feature_detected!("avx2").then(|| Simd::new(&lf.thr))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        false
+        let _ = lf;
+        None
     }
 }
 
@@ -1813,7 +1236,7 @@ pub fn loop_filter_frame(
     }
     let lf = build_lf_info(h);
     let bd = h.bit_depth.max(8) as i32;
-    let avx2 = lf_avx2();
+    let simd = simd_levels(&lf);
     let mut mi_row = 0;
     while mi_row < mi_rows {
         let mut mi_col = 0;
@@ -1839,8 +1262,19 @@ pub fn loop_filter_frame(
                 let base_x = (mi_col * 8) >> *ss_x;
                 let base_y = (mi_row * 8) >> *ss_y;
                 apply_sb_masks(
-                    buf, *stride, base_x, base_y, *ss_y, &lf, masks, &masks.lfl, mi_rows, mi_row,
-                    mi_col, bd, avx2,
+                    buf,
+                    *stride,
+                    base_x,
+                    base_y,
+                    *ss_y,
+                    &lf,
+                    masks,
+                    &masks.lfl,
+                    mi_rows,
+                    mi_row,
+                    mi_col,
+                    bd,
+                    simd.as_ref(),
                 );
             }
             mi_col += MI_BLOCK_SIZE;
@@ -1920,7 +1354,7 @@ pub fn loop_filter_plane_masked(
     };
     let lf = build_lf_info(h);
     let bd = h.bit_depth.max(8) as i32;
-    let avx2 = lf_avx2();
+    let simd = simd_levels(&lf);
     // Every mask bit belongs to a block at the uniform level, so the per-8x8
     // level map the masks were built with is this constant wherever it is read.
     let lfl = [level; MI_BLOCK_SIZE * MI_BLOCK_SIZE];
@@ -1935,8 +1369,19 @@ pub fn loop_filter_plane_masked(
             let base_x = (mi_col * 8) >> masks.ss_x;
             let base_y = (mi_row * 8) >> masks.ss_y;
             apply_sb_masks(
-                buf, stride, base_x, base_y, masks.ss_y, &lf, m, &lfl, mi_rows, mi_row, mi_col, bd,
-                avx2,
+                buf,
+                stride,
+                base_x,
+                base_y,
+                masks.ss_y,
+                &lf,
+                m,
+                &lfl,
+                mi_rows,
+                mi_row,
+                mi_col,
+                bd,
+                simd.as_ref(),
             );
             mi_col += MI_BLOCK_SIZE;
         }

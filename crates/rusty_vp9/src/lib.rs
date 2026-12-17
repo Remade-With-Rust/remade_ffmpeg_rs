@@ -27,6 +27,8 @@ mod geom_tables;
 mod inter;
 #[cfg(target_arch = "x86_64")]
 mod itx16;
+#[cfg(target_arch = "x86_64")]
+mod lf16;
 mod loopfilter;
 #[cfg(target_arch = "x86_64")]
 mod mc8;
