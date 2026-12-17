@@ -85,7 +85,7 @@ Measured on one pinned core with interleaved runs, unless a row says otherwise. 
 |---|---|
 | **AAC encode** | **3.2–7.9× faster**, frame-parallel (FFmpeg's encoder is single-threaded) |
 | **Vorbis decode** | **2.8–6.2× faster** on one core, about 2,600× real time |
-| **Vorbis encode** (vs `libvorbis`) | **about 2× faster** per core at matched quality on music; libvorbis needs fewer bits for that quality |
+| **Vorbis encode** (vs `libvorbis`) | **1.9–3.5× faster** per core at about the same size and quality |
 | **FLAC encode** | **1.7–3.6× faster** on CD stereo, files within 2% of `flac`'s size |
 | **FLAC decode** | **2.6–3.5× faster** on CD stereo, about 2,800–5,500× real time |
 | **PNG decode** | **2.55–2.89× faster** |
