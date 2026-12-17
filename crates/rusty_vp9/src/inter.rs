@@ -3285,10 +3285,8 @@ mod tests {
         }
     }
 
-    /// The fused u8 4x4 scorer must equal the u16 reference path (`predict_block`
-    /// + SAD) exactly, for every filter and every (subpel_x, subpel_y) phase
-    /// pair, at positions that sweep the whole legal window including its edges.
-    #[cfg(target_arch = "x86_64")]
+    /// Nine SADs at once, against one at a time; on other targets, the portable
+    /// path against itself.
     #[test]
     fn sad4x4_row9_matches_scalar() {
         let mut s = 0x2468_1357u32;
@@ -3309,6 +3307,10 @@ mod tests {
         }
     }
 
+    /// The fused u8 4x4 scorer must equal the u16 reference path (`predict_block`
+    /// + SAD) exactly, for every filter and every (subpel_x, subpel_y) phase
+    /// pair, at positions that sweep the whole legal window including its edges.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn score4x4_u8_matches_u16_path() {
         if !has_avx2() {

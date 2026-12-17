@@ -7,8 +7,7 @@
 //! (compressed header, intra/inter prediction, transforms, loop filter) behind
 //! the stateful [`Vp9Decoder`], and the encoder behind [`Vp9Encoder`].
 //!
-//! The decoder is bit-exact against all 315 official libvpx conformance
-//! vectors; the encoder's output is validated pixel-exact against libvpx and
+//! The decoder is bit-exact on all 314 vectors of libvpx's test list; the encoder's output is validated pixel-exact against libvpx and
 //! ffmpeg. The push/pull API mirrors FFmpeg's send/receive convention:
 //! [`Error::Again`] means "feed more input", [`Error::Eof`] means "drained".
 
@@ -16,6 +15,11 @@ use std::collections::VecDeque;
 
 mod error;
 pub use error::{Error, Result};
+
+/// The README's examples, compiled as doctests so they cannot go stale.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+pub struct ReadmeDoctests;
 
 mod adapt;
 mod bits;
