@@ -266,7 +266,8 @@ fn encode_residue2(
     // Above this energy some line is outside every radius, so the peak need not be looked for.
     let widest = bounds.iter().skip(1).fold(0.0f32, |a, b| a.max(b.0));
     let peak_matters = psize as f32 * widest * widest * 1.01;
-    for (p, cl) in classes.iter_mut().enumerate() {
+    let digit_bits = classbook.digit_bits(nclasses_us);
+    for p in 0..partitions {
         let seg = &v[begin + p * psize..begin + (p + 1) * psize];
         let energy: f32 = seg.iter().map(|x| x * x).sum();
         // Class 0 has no books: its RD cost is the distortion of leaving it all out (0 bits).
@@ -282,8 +283,23 @@ fn encode_residue2(
         } else {
             f32::INFINITY
         };
+        // What the class itself costs: for the last partition of a classword that of the word, for
+        // the ones before it that of their digit.
+        let place = p % cpw;
+        let word = |c: usize| {
+            let before = classes[p - place..p].iter();
+            before.fold(0, |word, &c| word * nclasses_us + usize::from(c)) * nclasses_us + c
+        };
+        let class_bits = |c: usize| match place {
+            0 if cpw > 1 => digit_bits[c],
+            place if place + 1 < cpw => 0.0,
+            _ => match classbook.lengths[word(c)] {
+                0 => f32::INFINITY,
+                bits => f32::from(bits),
+            },
+        };
         let mut best_c = 0usize;
-        let mut best_cost = left_out;
+        let mut best_cost = left_out + lambda * class_bits(0);
         // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
         // around the energy-predicted class (the shortlist speed lever).
         let (lo, hi) = if window >= nclasses_us {
@@ -297,20 +313,22 @@ fn encode_residue2(
         };
         let trials = bounds.iter().enumerate().take(hi + 1).skip(lo);
         for (c, &(radius, least_bits)) in trials {
-            if peak < radius || best_cost <= lambda * least_bits as f32 {
+            let class_cost = lambda * class_bits(c);
+            let best = best_cost - class_cost;
+            if peak < radius || best <= lambda * least_bits as f32 {
                 continue;
             }
-            let limits = (least_bits, best_cost);
+            let limits = (least_bits, best);
             let books = &resid.books[c];
             let buffers = (&mut work, &mut trial);
             let cost = cascade_cost(seg, seg_heard, books, codebooks, lambda, limits, buffers);
             if let Some(cost) = cost {
-                best_cost = cost;
+                best_cost = cost + class_cost;
                 best_c = c;
                 std::mem::swap(&mut trial, &mut winner);
             }
         }
-        *cl = best_c as u8;
+        classes[p] = best_c as u8;
         next[p] = chosen.len() as u32;
         if best_c != 0 {
             chosen.extend_from_slice(&winner);

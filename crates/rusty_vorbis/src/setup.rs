@@ -8,6 +8,8 @@
 //! against a real libvorbis blob. Floor/residue/mapping/mode configs are parsed and
 //! kept for later bricks (they must be read anyway to reach the framing bit).
 
+use std::sync::OnceLock;
+
 use crate::{Error, Result};
 
 /// The embedded q4 / stereo / 44.1 kHz setup (packet 3), emitted verbatim + parsed.
@@ -204,6 +206,8 @@ pub struct Codebook {
     grid: Option<Grid>,
     /// The levels of a `lattice` book, if they are evenly spaced.
     levels: Option<Levels>,
+    /// [`Codebook::digit_bits`], from the first time it is asked for.
+    digit_bits: OnceLock<Vec<f32>>,
 }
 
 /// The [`Codebook::zero_radius`] of a book with VQ rows `vq`.
@@ -415,6 +419,19 @@ impl Codebook {
     pub fn encode(&self, e: u32) -> (u32, u8) {
         let i = e as usize;
         (self.codewords[i], self.lengths[i])
+    }
+
+    /// For a classbook, whose words are the classes of [`Self::dimensions`] partitions as digits in
+    /// base `classes`: what it costs to have a class in front, in bits. That is the share of all
+    /// words, each as likely as its length says, that start with it.
+    pub(crate) fn digit_bits(&self, classes: usize) -> &[f32] {
+        self.digit_bits.get_or_init(|| {
+            let rest = (self.lengths.len() / classes).max(1);
+            let share = |&l: &u8| if l > 0 { 0.5f32.powi(l.into()) } else { 0.0 };
+            let shares = self.lengths.chunks(rest);
+            let shares = shares.map(|words| words.iter().map(share).sum::<f32>());
+            shares.map(|share| -share.log2()).collect()
+        })
     }
 
     /// Nearest VQ entry to `vector`. Full lattice books quantize per dimension in `O(dim·levels)`
@@ -765,6 +782,7 @@ fn read_codebook(rdr: &mut BitReader) -> Result<Codebook> {
         used_vq,
         used_entry,
         used_len,
+        digit_bits: OnceLock::new(),
     })
 }
 
