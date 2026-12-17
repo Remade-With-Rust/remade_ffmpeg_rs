@@ -323,3 +323,60 @@ fn opus_damaged_last_full_page() {
     assert_eq!(d.frames(), 48_648);
     assert_rms(&d, &[0.087359089, 0.088309663]);
 }
+
+/// What our own encoder and muxer write decodes to as many samples as went in, with the first ones
+/// in their place, whatever the length.
+#[test]
+fn own_vorbis_files_are_whole() {
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let engine = Engine::new();
+    for channels in [1u16, 2] {
+        for n in [1usize, 500, 1024, 1025, 5000, 60_000] {
+            let tone = |i: usize| 0.4 * (0.05 * (i / usize::from(channels)) as f32 + 1.0).sin();
+            let pcm: Vec<f32> = (0..n * usize::from(channels)).map(tone).collect();
+            let mut enc = engine.codecs.find_encoder(CodecId::Vorbis).unwrap();
+            enc.send_frame(&Frame::Audio(rff::core::AudioFrame {
+                sample_rate: 44_100,
+                channels,
+                format: SampleFormat::F32,
+                planes: vec![pcm.iter().flat_map(|x| x.to_le_bytes()).collect()],
+                samples: n,
+                pts: Some(0),
+            }))
+            .unwrap();
+            enc.flush();
+            let sink = Sink::default();
+            let mut mux = engine
+                .formats
+                .open_muxer("ogg", Box::new(sink.clone()))
+                .unwrap();
+            let mut stream = rff::format::Stream::new(0, CodecId::Vorbis);
+            (stream.channels, stream.sample_rate) = (channels, 44_100);
+            mux.write_header(&[stream]).unwrap();
+            while let Ok(packet) = enc.receive_packet() {
+                mux.write_packet(&packet).unwrap();
+            }
+            mux.write_trailer().unwrap();
+            let back = decode_bytes(sink.0.lock().unwrap().clone());
+            assert_eq!((back.channels, back.frames()), (channels.into(), n));
+            if n >= 1024 {
+                let start = pcm.iter().zip(&back.samples).take(1024);
+                let error = start.map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / 1024.0;
+                assert!(
+                    error < 0.4 * 0.4 / 60.0,
+                    "{channels} channels, {n}: {error}"
+                );
+            }
+        }
+    }
+}

@@ -17,6 +17,9 @@ use crate::{Error, Result};
 /// with codeword lengths of our own. (It kept its name when those changed, in 0.2.0.)
 pub const SETUP_Q4_STEREO: &[u8] = include_bytes!("setup_q4_stereo.bin");
 
+/// The same for mono.
+pub const SETUP_MONO: &[u8] = include_bytes!("setup_mono.bin");
+
 // ---------------------------------------------------------------------------
 // Primitives (mirrors of lewton's decoder helpers)
 // ---------------------------------------------------------------------------

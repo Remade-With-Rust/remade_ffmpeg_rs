@@ -400,8 +400,11 @@ impl Encoder for VorbisEncoder {
     fn receive_packet(&mut self) -> Result<Packet> {
         let ep = self.inner.next_packet().map_err(map_err)?;
         let mut pkt = Packet::from_data(0, ep.data);
-        pkt.pts = Some(ep.pts);
+        // The engine counts to the end of a packet, like Ogg; a timestamp is its start.
+        pkt.pts = Some(ep.pts - ep.duration);
         pkt.duration = ep.duration;
+        pkt.end_position = Some(ep.pts);
+        pkt.discard_padding = ep.padding;
         Ok(pkt)
     }
 
@@ -464,7 +467,9 @@ mod tests {
         .unwrap();
         enc.flush();
         let mut packets = Vec::new();
-        while let Ok(p) = enc.receive_packet() {
+        while let Ok(mut p) = enc.receive_packet() {
+            // The tests say where it ends, as a container would.
+            (p.end_position, p.discard_padding) = (None, 0);
             packets.push(p);
         }
         // The first three packets are the setup headers.

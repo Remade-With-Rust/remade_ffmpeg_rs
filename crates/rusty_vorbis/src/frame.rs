@@ -617,8 +617,8 @@ pub(crate) fn encode_planned(
 
 /// Encode a whole multi-channel signal into Vorbis audio packets **with block switching**: long
 /// blocks, and short ones where the sound starts suddenly. Returns one packet per block; they
-/// overlap-add to the original from sample 1024 on. This is what [`crate::VorbisEncoder`] does, but
-/// one block after the other.
+/// overlap-add to the original from sample 1024 on. [`crate::VorbisEncoder`] does this to its input
+/// with 1024 samples put before it, on all cores.
 pub fn encode_stream_bs(
     setup: &SetupTables,
     channels: &[Vec<f32>],

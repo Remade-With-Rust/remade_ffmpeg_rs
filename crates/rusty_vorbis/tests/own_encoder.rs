@@ -123,7 +123,8 @@ fn block_switching_encoder_output() {
     let audio = frame::encode_stream_bs(&tables, &sig, sr, 0.6).unwrap();
     let enc = VorbisEncoder::default();
     let mut headers = enc.headers();
-    // `headers()` before any push reports 1 channel: rebuild the ident for stereo.
+    // `headers()` before any push are those of a mono stream.
+    headers[2] = setup::SETUP_Q4_STEREO.to_vec();
     headers[0] = rusty_vorbis::write_ident_header(
         2,
         sr,
