@@ -300,19 +300,15 @@ fn encode_residue2(
         };
         let mut best_c = 0usize;
         let mut best_cost = left_out + lambda * class_bits(0);
-        // Which non-zero classes to trial: all of them (byte-identical RD baseline), or a window
-        // around the energy-predicted class (the shortlist speed lever).
-        let (lo, hi) = if window >= nclasses_us {
-            (1, nclasses_us - 1)
-        } else {
-            let center = predict_class(energy, nclasses_us);
-            (
-                center.saturating_sub(window).max(1),
-                (center + window).min(nclasses_us - 1),
-            )
-        };
-        let trials = bounds.iter().enumerate().take(hi + 1).skip(lo);
-        for (c, &(radius, least_bits)) in trials {
+        // Which non-zero classes to trial: those up to `window` away from the energy-predicted one,
+        // the closest first, so that a good one is there early to abandon the others by.
+        let center = predict_class(energy, nclasses_us);
+        let nearest = (0..=2 * window.min(nclasses_us)).filter_map(|i| match i % 2 {
+            0 => Some(center + i / 2),
+            _ => center.checked_sub(i / 2 + 1),
+        });
+        for c in nearest.filter(|c| (1..nclasses_us).contains(c)) {
+            let (radius, least_bits) = bounds[c];
             let class_cost = lambda * class_bits(c);
             let best = best_cost - class_cost;
             if peak < radius || best <= lambda * least_bits as f32 {
