@@ -61,7 +61,7 @@ Media decoders parse untrusted bytes at high speed, which is where memory-safety
 
 | Codec | Conformance |
 |---|---|
-| **VP9** | all 315 libvpx vectors bit-exact, checked in CI |
+| **VP9** | all 314 vectors of libvpx's test list bit-exact; a sample runs in CI |
 | **HEVC** | 147 of 147 JCT-VC streams bit-exact |
 | **H.264** | 35 of 35 openh264 conformance streams bit-exact; our encoder's output decodes bit-exactly in FFmpeg at QP 0–51 |
 | **AV2** | 47 clips byte-identical to AOM's `avmdec` |
@@ -86,12 +86,14 @@ Measured on one pinned core with interleaved runs, unless a row says otherwise. 
 | **AAC encode** | **3.2–7.9× faster**, frame-parallel (FFmpeg's encoder is single-threaded) |
 | **Vorbis decode** | **2.8–6.2× faster** on one core, about 2,600× real time |
 | **Vorbis encode** (vs `libvorbis`) | **about 2× faster** per core at matched quality on music; libvorbis needs fewer bits for that quality |
+| **FLAC encode** | **1.7–3.6× faster** on CD stereo, files within 2% of `flac`'s size |
+| **FLAC decode** | **2.6–3.5× faster** on CD stereo, about 2,800–5,500× real time |
 | **PNG decode** | **2.55–2.89× faster** |
 | **Opus encode** (vs `libopus`) | **1.50×** on CELT speech and **1.60×** on stereo music, per core, at quality parity (−0.015 BD-ODG over 18 classes) |
 | **HEVC decode** | **1.37×** on weighted prediction; parity on deblocking-heavy and 10-bit streams; **0.80–0.86×** on mainstream 8-bit inter |
 | **MP3 decode** | **1.7–2.0× faster** than FFmpeg's native decoder on one core, about 1,100× real time |
 | **MP3 encode** (vs LAME) | **about 2× faster** than `libmp3lame`, about 150× real time; LAME still leads on PEAQ quality |
-| **VP9** | younger, still being optimized: decode about 0.2×, encode about 0.3× at about +36% bitrate (both measured on 0.1) |
+| **VP9** | decode at **0.8–1.1×** the speed of FFmpeg's assembly on most streams, about 0.55× at very low bitrates; encode at 0.73× libvpx's speed and +41% bitrate |
 | **GPU encode** (NVENC: H.264, HEVC, AV1 vs FFmpeg's `*_nvenc`) | **1.27–1.41× faster** at 1080p with **34–45% less CPU**, byte-identical output. See [GPU encoding](#gpu-encoding-with-nvenc). |
 
 ## GPU encoding with NVENC

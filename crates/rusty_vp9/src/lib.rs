@@ -7,8 +7,7 @@
 //! (compressed header, intra/inter prediction, transforms, loop filter) behind
 //! the stateful [`Vp9Decoder`], and the encoder behind [`Vp9Encoder`].
 //!
-//! The decoder is bit-exact against all 315 official libvpx conformance
-//! vectors; the encoder's output is validated pixel-exact against libvpx and
+//! The decoder is bit-exact on all 314 vectors of libvpx's test list; the encoder's output is validated pixel-exact against libvpx and
 //! ffmpeg. The push/pull API mirrors FFmpeg's send/receive convention:
 //! [`Error::Again`] means "feed more input", [`Error::Eof`] means "drained".
 
@@ -16,6 +15,11 @@ use std::collections::VecDeque;
 
 mod error;
 pub use error::{Error, Result};
+
+/// The README's examples, compiled as doctests so they cannot go stale.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+pub struct ReadmeDoctests;
 
 mod adapt;
 mod bits;
@@ -25,9 +29,17 @@ mod decode;
 mod encode;
 mod geom_tables;
 mod inter;
+#[cfg(target_arch = "x86_64")]
+mod itx16;
+#[cfg(target_arch = "x86_64")]
+mod lf16;
 mod loopfilter;
+#[cfg(target_arch = "x86_64")]
+mod mc8;
 mod mv;
 mod predict;
+#[cfg(test)]
+mod predict_ref;
 mod prob;
 mod prob_tables;
 /// Function-level decode profiler (`VP9_DPROF`). Public so the `video-tests`
@@ -613,9 +625,22 @@ impl Vp9Decoder {
     }
 
     /// Decode and return the next displayable frame. [`Error::Again`] means
-    /// more input is needed (or the just-decoded frame was hidden);
-    /// [`Error::Eof`] means the stream is drained after [`flush`](Vp9Decoder::flush).
+    /// more input is needed: every packet pushed so far has been decoded, hidden
+    /// frames included. [`Error::Eof`] means the stream is drained after
+    /// [`flush`](Vp9Decoder::flush).
     pub fn next_frame(&mut self) -> Result<DecodedFrame> {
+        loop {
+            match self.decode_queued() {
+                // A hidden frame: the one it was coded for is behind it.
+                Err(Error::Again) if !self.queue.is_empty() => {}
+                done => return done,
+            }
+        }
+    }
+
+    /// Decode the frame at the head of the queue. [`Error::Again`] if there is
+    /// none, or it is not shown.
+    fn decode_queued(&mut self) -> Result<DecodedFrame> {
         let Some((data, pts, display)) = self.queue.pop_front() else {
             return if self.eof {
                 Err(Error::Eof)
@@ -977,6 +1002,22 @@ unsafe fn narrow_plane_avx2(src: *const u16, stride: usize, w: usize, h: usize, 
     }
 }
 
+/// Append samples as little-endian `u16` bytes: a row copy where that is
+/// already how they lie in memory.
+fn extend_le_u16(out: &mut Vec<u8>, row: &[u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: any initialised `u16` slice is `2 * len` initialised bytes,
+        // and `u8` has no alignment requirement.
+        let bytes = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len() * 2) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &px in row {
+        out.extend_from_slice(&px.to_le_bytes());
+    }
+}
+
 /// Crop a decoded reference frame to its visible planes and wrap it as a
 /// [`DecodedFrame`]. 8-bit planes are emitted as bytes; 10/12-bit planes as
 /// little-endian `u16`.
@@ -990,9 +1031,7 @@ fn crop_frame(rf: &decode::RefFrame, ss_x: u32, ss_y: u32, pts: Option<i64>) -> 
         if hbd {
             for y in 0..hh {
                 let row = &rf.planes[p][y * stride..y * stride + w];
-                for &px in row {
-                    v.extend_from_slice(&px.to_le_bytes());
-                }
+                extend_le_u16(&mut v, row);
             }
         } else {
             narrow_plane(&rf.planes[p], stride, w, hh, &mut v);

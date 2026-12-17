@@ -824,10 +824,24 @@ pub fn inverse_transform_dc_add(dc: i32, n: usize, dest: &mut [u16], stride: usi
     // the closed form libvpx's `idct*_1_add` uses. `dc_offset_reference` below is
     // the old derivation, kept as the oracle that proves the identity.
     let add = round_pow2(dc_offset(dc), shift);
-    for r in 0..n {
-        let row = &mut dest[r * stride..r * stride + n];
+    match n {
+        4 => add_flat::<4>(dest, stride, add, max),
+        8 => add_flat::<8>(dest, stride, add, max),
+        16 => add_flat::<16>(dest, stride, add, max),
+        _ => add_flat::<32>(dest, stride, add, max),
+    }
+}
+
+/// Add one offset to an `N x N` block, clamped to `0..=max`.
+fn add_flat<const N: usize>(dest: &mut [u16], stride: usize, add: i32, max: i32) {
+    // Samples are at most 4095, so an offset past ±8191 clamps every one of
+    // them whatever its size, and the sum fits `i16`: 8 to an SSE2 register.
+    let add = add.clamp(-8191, 8191) as i16;
+    let max = max as i16;
+    for r in 0..N {
+        let row: &mut [u16; N] = (&mut dest[r * stride..][..N]).try_into().unwrap();
         for v in row {
-            *v = (*v as i32 + add).clamp(0, max) as u16;
+            *v = (*v as i16).wrapping_add(add).max(0).min(max) as u16;
         }
     }
 }
@@ -843,20 +857,12 @@ pub fn inverse_transform_add(
     inverse_transform_add_rows(coeffs, n, tx_type, dest, stride, max, n)
 }
 
-/// Whether the `VP9_GATEPROBE` measurement tap is enabled. Read once per
-/// process: the tap sits on the 16x16 inverse-transform path, and looking the
-/// variable up there meant an environment scan on every such block.
-#[cfg(target_arch = "x86_64")]
-fn gateprobe() -> bool {
-    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| crate::tune::var_os("VP9_GATEPROBE").is_some())
-}
-
 /// Like [`inverse_transform_add`] but only the first `nz_rows` coefficient rows
 /// are known to be non-zero (the sparse-EOB fast path) — the remaining rows are
 /// all-zero, so their 1-D transform is zero and the row pass skips them. Output
 /// is bit-identical to processing all `n` rows.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn inverse_transform_add_rows(
     coeffs: &[i32],
     n: usize,
@@ -866,22 +872,35 @@ pub fn inverse_transform_add_rows(
     max: i32,
     nz_rows: usize,
 ) {
-    // tx_type names the (column, row) transforms: ADST_DCT = ADST down columns,
-    // DCT across rows. Verified bit-exact against FFmpeg in stage H.
-    let (_row_adst, _col_adst) = match tx_type {
-        TxType::DctDct => (false, false),
-        TxType::AdstDct => (false, true), // rows=DCT, cols=ADST
-        TxType::DctAdst => (true, false), // rows=ADST, cols=DCT
-        TxType::AdstAdst => (true, true),
-    };
-    let _shift = match n {
-        4 => 4,
-        8 => 5,
-        _ => 6, // 16 and 32
-    };
-    // Reusable per-thread scratch — the row pass fully overwrites `tmp[..n²]`
-    // before the column pass reads it, so no re-zeroing is needed.
     let nz_rows = nz_rows.clamp(1, n);
+    // Nearly every block of a real stream fits 16-bit lanes; see `itx16`.
+    #[cfg(target_arch = "x86_64")]
+    if matches!(n, 4 | 8 | 16 | 32)
+        && (n != 32 || tx_type == TxType::DctDct)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2, the size and the type were just checked; the lengths
+        // are checked inside.
+        if unsafe { crate::itx16::inverse_add(coeffs, n, tx_type, dest, stride, max, nz_rows) } {
+            return;
+        }
+    }
+    inverse_transform_add_rows_wide(coeffs, n, tx_type, dest, stride, max, nz_rows)
+}
+
+/// [`inverse_transform_add_rows`] in 32-bit lanes: for coefficients too large
+/// for 16, and for targets without the 16-bit kernels.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn inverse_transform_add_rows_wide(
+    coeffs: &[i32],
+    n: usize,
+    tx_type: TxType,
+    dest: &mut [u16],
+    stride: usize,
+    max: i32,
+    nz_rows: usize,
+) {
     // tx_type names the (column, row) transforms: ADST_DCT = ADST down columns,
     // DCT across rows. Verified bit-exact against FFmpeg in stage H.
     let (row_adst, col_adst) = match tx_type {
@@ -898,48 +917,6 @@ pub fn inverse_transform_add_rows(
     // Reusable per-thread scratch — the row pass fully overwrites `tmp[..n²]`
     // before the column pass reads it, so no re-zeroing is needed.
     let nz_rows = nz_rows.clamp(1, n);
-    // TEMP measurement: how often would each candidate 16x16 gate reject?
-    #[cfg(target_arch = "x86_64")]
-    if n == 16 && !col_adst && gateprobe() {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        pub static G: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let cmax = coeffs[..16 * nz_rows]
-            .iter()
-            .map(|v| v.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        G[0].fetch_add(1, Relaxed);
-        if cmax > 1024 {
-            G[1].fetch_add(1, Relaxed);
-        }
-        if cmax > 4096 {
-            G[2].fetch_add(1, Relaxed);
-        }
-        // row-pass-output gate needs the row pass first; approximate with the
-        // real thing by running it into a scratch.
-        let mut t = [0i32; 256];
-        for r in 0..nz_rows {
-            idct_1d(&coeffs[r * 16..r * 16 + 16], &mut t[r * 16..r * 16 + 16]);
-        }
-        let tmax = t[..16 * nz_rows]
-            .iter()
-            .map(|v| v.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        if tmax > 12288 {
-            G[3].fetch_add(1, Relaxed);
-        }
-        let tot = G[0].load(Relaxed);
-        if tot % 200 == 0 {
-            eprintln!(
-                "GATEPROBE n=16 blocks={} coef>1024={:.1}% coef>4096={:.1}% rowout>12288={:.1}%",
-                tot,
-                100.0 * G[1].load(Relaxed) as f64 / tot as f64,
-                100.0 * G[2].load(Relaxed) as f64 / tot as f64,
-                100.0 * G[3].load(Relaxed) as f64 / tot as f64
-            );
-        }
-    }
     // AVX2 fast path for the dominant 8×8 DCT_DCT, gated on the proven
     // no-overflow coefficient bound; anything larger (only possible on hostile
     // streams — conformant/encoder data sits far below) uses the scalar path.
@@ -1226,11 +1203,6 @@ mod idct_avx2 {
         ]
     }
 
-    /// AVX2 8×8 DCT_DCT inverse + add: `dest += round_pow2(idct²(coeffs), 5)`,
-    /// clamped to `[0, max]`. Rows ≥ `nz_rows` are treated as zero (matching the
-    /// scalar contract). Byte-identical to the scalar for inputs within
-    /// [`IDCT8_AVX2_MAX_COEF`](super::IDCT8_AVX2_MAX_COEF).
-    #[target_feature(enable = "avx2")]
     /// The 4-lane 1-D `idct16` butterfly — mirrors the scalar `idct16` stage for
     /// stage, with each lane an independent COLUMN.
     #[target_feature(enable = "avx2")]
@@ -1625,6 +1597,10 @@ mod idct_avx2 {
         }
     }
 
+    /// AVX2 8×8 DCT_DCT inverse + add: `dest += round_pow2(idct²(coeffs), 5)`,
+    /// clamped to `[0, max]`. Rows ≥ `nz_rows` are treated as zero (matching the
+    /// scalar contract). Byte-identical to the scalar for inputs within
+    /// [`IDCT8_AVX2_MAX_COEF`](super::IDCT8_AVX2_MAX_COEF).
     // `target_feature` matters here: without it this function is compiled for
     // the baseline, the SSE4.1/AVX2 intrinsics below cannot inline into it, and
     // every one of them becomes a real call with its vectors passed in memory.

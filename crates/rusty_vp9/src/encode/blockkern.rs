@@ -222,6 +222,46 @@ unsafe fn block_sse_sse2(
     _mm_cvtsi128_si64(_mm_add_epi64(acc64, hi)) as u64
 }
 
+/// `Σ (dq[p] - coeffs[p])² · norm[p]`, summed in position order: the
+/// coefficient-domain distortion of a transform block.
+///
+/// Floating-point addition does not commute with itself across a sum, so only
+/// the terms are computed side by side; they are added one after another, and
+/// the result is the scalar loop's to the bit. `dq` holds a multiple of 4.
+#[inline]
+pub(crate) fn weighted_sse(dq: &[i32], coeffs: &[i32], norm: &[f64]) -> f64 {
+    let n = dq.len();
+    let (coeffs, norm) = (&coeffs[..n], &norm[..n]);
+    #[cfg(target_arch = "x86_64")]
+    if n % 4 == 0 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86_64; `p + 4 <= n`, the length of all
+        // three slices.
+        unsafe {
+            let mut sum = _mm_setzero_pd();
+            for p in (0..n).step_by(4) {
+                let load = |s: &[i32]| _mm_loadu_si128(s.as_ptr().add(p) as *const __m128i);
+                let e = _mm_sub_epi32(load(dq), load(coeffs));
+                let term = |e: __m128i, at: usize| {
+                    let e = _mm_cvtepi32_pd(e);
+                    _mm_mul_pd(_mm_mul_pd(e, e), _mm_loadu_pd(norm.as_ptr().add(at)))
+                };
+                for t in [term(e, p), term(_mm_unpackhi_epi64(e, e), p + 2)] {
+                    sum = _mm_add_sd(sum, t);
+                    sum = _mm_add_sd(sum, _mm_unpackhi_pd(t, t));
+                }
+            }
+            return _mm_cvtsd_f64(sum);
+        }
+    }
+    let mut d = 0.0f64;
+    for p in 0..n {
+        let e = (dq[p] - coeffs[p]) as f64;
+        d += e * e * norm[p];
+    }
+    d
+}
+
 #[cfg(test)]
 mod blockkern_tests {
     use super::*;
@@ -280,6 +320,26 @@ mod blockkern_tests {
                 block_sse_scalar(&a, w, &b, w, w, h)
             );
             assert_eq!(block_sse(&a, w, &b, w, w, h), (max * max) * (w * h) as u64);
+        }
+    }
+
+    /// Bit for bit, not within a tolerance.
+    #[test]
+    fn weighted_sse_is_the_scalar_sum() {
+        let mut s = 0x5a5a_1234_9999_0001u64;
+        for n in [16usize, 64, 256, 1024] {
+            for _ in 0..200 {
+                let mut int = |top: u64| (xs(&mut s) % (2 * top + 1)) as i32 - top as i32;
+                let dq: Vec<i32> = (0..n).map(|_| int(40_000)).collect();
+                let co: Vec<i32> = (0..n).map(|_| int(40_000)).collect();
+                let norm: Vec<f64> = (0..n).map(|_| int(1 << 20) as f64 / 3e7).collect();
+                let mut want = 0.0f64;
+                for p in 0..n {
+                    let e = (dq[p] - co[p]) as f64;
+                    want += e * e * norm[p];
+                }
+                assert_eq!(weighted_sse(&dq, &co, &norm).to_bits(), want.to_bits());
+            }
         }
     }
 }

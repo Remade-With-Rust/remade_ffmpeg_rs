@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.10](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-heif-v0.9.9...rff-format-heif-v0.9.10) - 2026-12-17
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.9.8](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-heif-v0.9.7...rff-format-heif-v0.9.8) - 2026-11-28
 
 ### Added
