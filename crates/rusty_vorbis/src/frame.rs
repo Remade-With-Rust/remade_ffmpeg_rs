@@ -493,7 +493,7 @@ fn encode_block_from(
     #[cfg(test)]
     let _tm = std::time::Instant::now();
     let mut spectra = Vec::with_capacity(channels);
-    let mut windowed = vec![0.0f32; n];
+    let mut windowed = kernels::zeros(n);
     for block in ch_blocks {
         kernels::multiply(block, &window, &mut windowed);
         spectra.push(mdct_forward(&windowed));

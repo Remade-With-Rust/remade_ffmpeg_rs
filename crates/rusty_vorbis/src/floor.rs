@@ -472,7 +472,7 @@ fn synthesize_curve(
         points[used] = (fl.x_list[i], final_y[i] * mult);
         used += 1;
     }
-    let mut curve = vec![0.0f32; n + curve::PAD];
+    let mut curve = crate::kernels::zeros(n + curve::PAD);
     curve::render(&points[..used], n, &mut curve);
     curve.truncate(n);
     curve

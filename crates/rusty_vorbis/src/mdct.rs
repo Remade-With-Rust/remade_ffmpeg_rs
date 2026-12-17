@@ -211,7 +211,7 @@ pub fn mdct_forward(xw: &[f32]) -> Vec<f32> {
             &owned
         }
     };
-    let mut out = vec![0.0; l];
+    let mut out = crate::kernels::zeros(l);
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.resize(2 * m, 0.0);
         let (re, im) = scratch.split_at_mut(m);
