@@ -42,7 +42,7 @@ pub(crate) fn tune() -> &'static PsyTune {
         spread_dn: envf("VORBIS_SPREAD_DN", -27.0),
         q_scale: envf("VORBIS_Q_SCALE", 30.0),
         ceil: envf("VORBIS_CEIL", 0.5),
-        nfloor: envf("VORBIS_NFLOOR", 1.0e-4),
+        nfloor: envf("VORBIS_NFLOOR", 1.0e-5),
         ath_tilt: envf("VORBIS_ATH_TILT", 60.0),
         ps_gate: envf("VORBIS_PS_GATE", 0.55),
         ps_hz: envf("VORBIS_PS_HZ", 5500.0),
