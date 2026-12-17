@@ -157,6 +157,8 @@ pub(crate) fn threshold(
     quality: f32,
     coarser: f32,
 ) -> Vec<f32> {
+    /// Decibels in a factor of e.
+    const DB: f32 = 10.0 * std::f32::consts::LOG10_E;
     let m = spectrum.len();
     let bands = Bands::get(m, sample_rate, quality);
     let band_start = &bands.start;
@@ -168,11 +170,9 @@ pub(crate) fn threshold(
     let tonal = |b: usize| {
         let (sum, logsum) = powers[b];
         let cnt = (band_start[b + 1] - band_start[b]) as f32;
-        // Spectral flatness (geo/arith mean): ~1 = noise-like, ~0 = tonal.
-        let geo = (logsum / cnt).exp();
-        let arith = sum / cnt + 1e-20;
-        let sfm_db = 10.0 * (geo / arith).clamp(1e-10, 1.0).log10();
-        (sfm_db / -60.0).clamp(0.0, 1.0)
+        // Spectral flatness in dB (geo/arith mean): ~0 = noise-like, -60 and less = tonal.
+        let flatness = logsum / cnt - (sum / cnt + 1e-20).ln();
+        (flatness * (DB / -60.0)).clamp(0.0, 1.0)
     };
 
     // Spread + threshold per band. Tonal bands get a deeper mask (coded more precisely);
@@ -201,13 +201,11 @@ pub(crate) fn threshold(
     let peak = crate::kernels::peak(spectrum);
     let noise_floor = peak * t.nfloor;
     let ceiling = peak * t.ceil;
-    let mut out = vec![noise_floor; m];
+    let mut out = Vec::with_capacity(m);
     for b in 0..nb {
         let nf_b = noise_floor * bands.ath[b];
         let tv = thr[b].max(0.0).sqrt().clamp(nf_b, ceiling.max(nf_b));
-        for o in out[band_start[b]..band_start[b + 1]].iter_mut() {
-            *o = tv;
-        }
+        out.resize(band_start[b + 1], tv);
     }
     out
 }
