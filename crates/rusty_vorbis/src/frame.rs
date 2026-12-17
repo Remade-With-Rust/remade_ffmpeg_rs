@@ -164,6 +164,7 @@ fn cascade_cost(
 
 /// Encode a residue-2 submap: interleave the channel vectors, partition, classify each
 /// partition by rate-distortion, then emit classifications + cascade VQ in lewton's exact order.
+/// Returns whether anything but zeros was coded.
 fn encode_residue2(
     bw: &mut BitWriter,
     resid: &Residue,
@@ -171,7 +172,7 @@ fn encode_residue2(
     channels: &[Vec<f32>],
     m: usize,
     lambda: f32,
-) -> Result<()> {
+) -> Result<bool> {
     let ch = channels.len();
     let begin = (resid.begin as usize).min(ch * m);
     let end = (resid.end as usize).min(ch * m);
@@ -189,7 +190,7 @@ fn encode_residue2(
     let n_to_read = end - begin;
     let partitions = n_to_read / psize;
     if partitions == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let classbook = &codebooks[resid.classbook as usize];
     let cpw = classbook.dimensions as usize;
@@ -329,7 +330,7 @@ fn encode_residue2(
         _te.elapsed().as_nanos() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
-    Ok(())
+    Ok(classes.iter().any(|&c| c != 0))
 }
 
 /// Test-only phase counters for profiling the residue coder (the encode hot path).
@@ -430,14 +431,18 @@ fn encode_block_from(
     );
 
     // Bitstream header.
-    let mut bw = BitWriter::new();
-    bw.write(0, 1); // audio packet
-    let mode_bits = ilog(setup.modes.len() as u32 - 1);
-    bw.write(mode_idx as u32, mode_bits);
-    if mode.blockflag {
-        bw.write(prev_long as u32, 1); // previous window flag (1 = prev is long)
-        bw.write(next_long as u32, 1); // next window flag (1 = next is long)
-    }
+    let header = || {
+        let mut bw = BitWriter::new();
+        bw.write(0, 1); // audio packet
+        let mode_bits = ilog(setup.modes.len() as u32 - 1);
+        bw.write(mode_idx as u32, mode_bits);
+        if mode.blockflag {
+            bw.write(prev_long as u32, 1); // previous window flag (1 = prev is long)
+            bw.write(next_long as u32, 1); // next window flag (1 = next is long)
+        }
+        bw
+    };
+    let mut bw = header();
 
     // Per-channel floor-1: fit the floor to the masking threshold, emit its bits, then
     // residue = spectrum / floor curve.
@@ -484,8 +489,13 @@ fn encode_block_from(
     // Residue per submap (q4 has a single submap covering all channels).
     let resid = &setup.residues[mapping.submap_residues[0] as usize];
     let lambda = psy::lambda_for_quality(quality);
-    encode_residue2(&mut bw, resid, &setup.codebooks, &residue, m, lambda)?;
-
+    if !encode_residue2(&mut bw, resid, &setup.codebooks, &residue, m, lambda)? {
+        // Nothing but zeros, whatever the floors: say so with a clear bit in place of each.
+        bw = header();
+        for _ in 0..channels {
+            bw.write(0, 1);
+        }
+    }
     Ok(bw.into_bytes())
 }
 
@@ -785,6 +795,14 @@ mod tests {
         merge_faint(&mut left, &mut right, 2.6);
         assert_eq!(left, [0.4, -0.3, -0.4, -2.25, 3.0, 0.0]);
         assert_eq!(right, [0.4, -0.3, -0.4, -2.25, 0.1, 0.0]);
+    }
+
+    /// Silence takes no floors: one byte a packet, and the decoder agrees that it is silent.
+    #[test]
+    fn silent_blocks_are_a_byte() {
+        let setup = parse_setup(SETUP_Q4_STEREO, 2).unwrap();
+        let packets = encode_stream_bs(&setup, &[vec![0.0; 9000], vec![0.0; 9000]], 44_100, 0.6);
+        assert!(packets.unwrap().iter().all(|p| p.len() == 1));
     }
 
     /// Minimal WAV reader (PCM s16) → (sample_rate, channels, interleaved f32).
