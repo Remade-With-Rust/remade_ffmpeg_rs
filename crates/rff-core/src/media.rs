@@ -238,7 +238,7 @@ impl CodecId {
             "webp" => Some(CodecId::Webp),
             "pcm" | "pcm_u8" | "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le"
             | "pcm_f64le" => Some(CodecId::Pcm),
-            "vorbis" => Some(CodecId::Vorbis),
+            "vorbis" | "libvorbis" => Some(CodecId::Vorbis),
             "flac" => Some(CodecId::Flac),
             "jpegxl" | "jxl" => Some(CodecId::Jxl),
             "aac" => Some(CodecId::Aac),

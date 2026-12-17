@@ -104,6 +104,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut audio_rate: Option<u32> = None;
     let mut audio_channels: Option<u16> = None;
     let mut metadata = Dictionary::new();
+    let mut copy_audio = false;
     let mut format_options = Dictionary::new();
 
     let mut i = 0;
@@ -163,6 +164,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             // -vcodec / -acodec aliases.
             "c" | "codec" => {
                 let name = take_value(args, &mut i, arg)?;
+                if spec.is_none_or(|s| s.starts_with('a')) {
+                    copy_audio = name == "copy";
+                }
                 apply_codec(
                     spec,
                     &name,
@@ -187,6 +191,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "acodec" => {
                 let name = take_value(args, &mut i, arg)?;
+                copy_audio = name == "copy";
                 apply_codec(
                     Some("a"),
                     &name,
@@ -310,6 +315,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 let value = take_value(args, &mut i, arg)?;
                 format_options.set("map_chapters", value);
             }
+            // Whose tags go into the output (-1: none of an input's).
+            "map_metadata" => {
+                let value = take_value(args, &mut i, arg)?;
+                format_options.set("map_metadata", value);
+            }
             "hls_list_size" => {
                 let _ = take_value(args, &mut i, arg)?;
                 warnings.push("-hls_list_size: HLS output is a VOD playlist; ignored".into());
@@ -420,6 +430,24 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         });
     }
 
+    // Options for the audio with no codec named: they are for the one the output calls for.
+    let asks = !audio_opts.is_empty()
+        || audio_filters.is_some()
+        || audio_rate.is_some()
+        || audio_channels.is_some();
+    if asks && audio_codec.is_none() && !copy_audio {
+        let path = output_path.clone().unwrap_or_default();
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let format = out_format.as_deref().unwrap_or(match extension {
+            "oga" | "opus" => "ogg",
+            other => other,
+        });
+        if let Some(default) = rff::transcode::default_audio_codec(format, &path) {
+            audio_codec = Some(default.codec);
+            audio_sample_format = default.sample_format;
+        }
+    }
+
     // Attach the unscoped shared options to whichever codecs are actually
     // present. An explicit `:v`/`:a` value already set above wins over these.
     for (key, value) in shared_opts.iter() {
@@ -488,6 +516,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             options: audio_opts,
             sample_format: audio_sample_format,
         }),
+        copy_audio,
         subtitle_codec,
         video_filters,
         filter_complex,
@@ -655,6 +684,31 @@ mod tests {
         let (out, _) = output(&["-i", "src.mp4", "-c:v", "h264", "-an", "out.mp4"]);
         assert_eq!(out.disabled, vec![MediaType::Audio]);
         assert_eq!(out.path, PathBuf::from("out.mp4"));
+    }
+
+    #[test]
+    fn audio_options_go_to_the_codec_the_file_calls_for() {
+        let codec = |args: &[&str]| {
+            let (out, warnings) = output(args);
+            let options = out.audio_codec.map(|c| (c.codec, c.options));
+            (options, out.copy_audio, warnings.len())
+        };
+        let (got, copy, warnings) = codec(&["-i", "a.wav", "-b:a", "96k", "out.ogg"]);
+        let (id, options) = got.unwrap();
+        assert_eq!((id, options.get("b")), (CodecId::Vorbis, Some("96k")));
+        assert!(!copy && warnings == 0);
+        let opus = codec(&["-i", "a.wav", "-ac", "1", "out.opus"]).0.unwrap();
+        assert_eq!(opus.0, CodecId::Opus);
+        let named = codec(&["-i", "a.wav", "-c:a", "libvorbis", "-q:a", "3.5", "o.mkv"]);
+        assert_eq!(named.0.unwrap().0, CodecId::Vorbis);
+        // Nothing asked for: the engine decides, knowing the input.
+        assert_eq!(codec(&["-i", "a.wav", "out.ogg"]), (None, false, 0));
+        // A copy stays one, with a warning about what cannot be applied to it.
+        let (got, copy, warnings) = codec(&["-i", "a.ogg", "-c", "copy", "-ar", "8000", "b.ogg"]);
+        assert!(got.is_none() && copy && warnings == 1);
+        // Files that hold many codecs have no one default.
+        let (got, _, warnings) = codec(&["-i", "a.wav", "-b:a", "96k", "out.mkv"]);
+        assert!(got.is_none() && warnings == 1);
     }
 
     #[test]

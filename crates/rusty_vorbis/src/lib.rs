@@ -160,11 +160,11 @@ pub fn write_comment_header(vendor: &str, comments: &[(&str, &str)]) -> Vec<u8> 
 /// The three header packets (ident, comment, setup) for a stream. The Ogg muxer
 /// takes these as the stream's `extradata` (length-prefixed) or as the first three
 /// packets.
-fn header_packets(channels: u8, rate: u32) -> Vec<Vec<u8>> {
+fn header_packets(channels: u8, rate: u32, nominal: i32) -> Vec<Vec<u8>> {
     let sizes = BlockSizes::for_rate(rate);
     let [short, long] = [sizes.short, sizes.long].map(|n| n.ilog2() as u8);
     vec![
-        write_ident_header(channels, rate, short, long, BITRATE_NOMINAL),
+        write_ident_header(channels, rate, short, long, nominal),
         write_comment_header("remade_ffmpeg_rs (rff-codec-vorbis)", &[]),
         profile::setup_header(channels, rate),
     ]
@@ -200,9 +200,9 @@ pub struct EncodedPacket {
 /// Encoder configuration. `Default` is `-q 3`, the default of `oggenc` and FFmpeg.
 #[derive(Debug, Clone, Copy)]
 pub struct VorbisEncoderConfig {
-    /// Nominal-bitrate hint (bps). Informational for now — the identification
-    /// header carries the embedded profile's nominal rate ([`BITRATE_NOMINAL`]).
-    pub bitrate_bps: i32,
+    /// The average bitrate to aim for, in bits per second of audio packets. The encoder then
+    /// finds the quality that gives it, and `quality` is not used.
+    pub bitrate_bps: Option<u32>,
     /// How fine the coding noise is kept, on the encoder's own scale: 0.59 is `-q -1` and 1.36 is
     /// `-q 10`. Take it from a Vorbis-style `-q` with [`quality01_from_vorbis_q`].
     pub quality: f32,
@@ -211,7 +211,7 @@ pub struct VorbisEncoderConfig {
 impl Default for VorbisEncoderConfig {
     fn default() -> Self {
         VorbisEncoderConfig {
-            bitrate_bps: BITRATE_NOMINAL,
+            bitrate_bps: None,
             quality: quality01_from_vorbis_q(3.0),
         }
     }
@@ -238,7 +238,8 @@ pub fn quality01_from_vorbis_q(q: f64) -> f32 {
 pub struct VorbisEncoder {
     sample_rate: u32,
     channels: usize,
-    bitrate: i32,
+    /// See [`VorbisEncoderConfig::bitrate_bps`].
+    bitrate: Option<u32>,
     /// See [`VorbisEncoderConfig::quality`].
     quality: f32,
     /// The input, after `lead` samples of silence.
@@ -272,18 +273,22 @@ impl VorbisEncoder {
     /// produced — production happens at [`VorbisEncoder::finish`]).
     pub fn set_quality(&mut self, quality: f32) {
         self.quality = quality;
+        self.bitrate = None;
     }
 
-    /// Set the nominal-bitrate hint (bps). Informational for now — see
-    /// [`VorbisEncoderConfig::bitrate_bps`].
-    pub fn set_bitrate_bps(&mut self, bps: i32) {
-        self.bitrate = bps;
+    /// Aim for an average bitrate instead of a quality: [`VorbisEncoderConfig::bitrate_bps`].
+    /// It goes into the headers too, so set it before the first push.
+    pub fn set_bitrate_bps(&mut self, bps: u32) {
+        self.bitrate = Some(bps);
     }
 
     /// The three Vorbis setup headers for the stream. They depend on the channels and the sample
     /// rate, so ask after the first push.
     pub fn headers(&self) -> Vec<Vec<u8>> {
-        header_packets(self.channels.max(1) as u8, self.sample_rate)
+        let nominal = self
+            .bitrate
+            .map_or(BITRATE_NOMINAL, |bps| bps.min(i32::MAX as u32) as i32);
+        header_packets(self.channels.max(1) as u8, self.sample_rate, nominal)
     }
 
     /// The three setup headers packed as length-prefixed `extradata` (`u32 LE len + bytes`
@@ -420,42 +425,144 @@ impl VorbisEncoder {
         }
         let sizes = BlockSizes::for_rate(self.sample_rate);
         let blocks = plan::plan(&self.chans, sizes, self.sample_rate);
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(blocks.len());
-        let mut out: Vec<Result<Vec<u8>>> = blocks.iter().map(|_| Ok(Vec::new())).collect();
-        {
-            let Some(setup) = self.setup.as_ref() else {
-                return Ok(());
-            };
-            let chans = &self.chans;
-            let (sr, q) = (self.sample_rate, self.quality);
-            let q = if q.is_nan() { 0.0 } else { q.clamp(0.0, 2.0) };
-            let q = q - profile::coarser(chans.len(), sr);
-            let chunk = blocks.len().div_ceil(threads);
-            std::thread::scope(|s| {
-                for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
-                    s.spawn(move || {
-                        for (slot, block) in slots.iter_mut().zip(blocks) {
-                            *slot = frame::encode_planned(setup, chans, block, sr, q);
-                        }
-                    });
-                }
-            });
-        }
+        let out = match self.bitrate {
+            Some(bps) => self.encode_at_bitrate(&blocks, f64::from(bps))?,
+            None => self.encode(&blocks, self.quality)?,
+        };
 
         let (mut middle, mut granule) = (0, 0);
-        for (res, block) in out.into_iter().zip(&blocks) {
+        for (data, block) in out.into_iter().zip(&blocks) {
             middle += block.samples;
             let before = std::mem::replace(&mut granule, middle.min(end) - self.lead);
             self.queue.push_back(EncodedPacket {
-                data: res?,
+                data,
                 pts: granule as i64,
                 duration: (granule - before) as i64,
                 padding: middle.saturating_sub(end) as u32,
             });
         }
         Ok(())
+    }
+}
+
+impl VorbisEncoder {
+    /// The packets of `blocks` at a quality, encoded on all cores.
+    fn encode(&self, blocks: &[plan::Block], quality: f32) -> Result<Vec<Vec<u8>>> {
+        let Some(setup) = self.setup.as_ref() else {
+            return Err(Error::invalid("vorbis encode: no stream"));
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(blocks.len());
+        let mut out: Vec<Result<Vec<u8>>> = blocks.iter().map(|_| Ok(Vec::new())).collect();
+        let (chans, sr) = (&self.chans, self.sample_rate);
+        let q = if quality.is_nan() {
+            0.0
+        } else {
+            quality.clamp(0.0, 2.0)
+        };
+        let q = q - profile::coarser(chans.len(), sr);
+        let chunk = blocks.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
+                s.spawn(move || {
+                    for (slot, block) in slots.iter_mut().zip(blocks) {
+                        *slot = frame::encode_planned(setup, chans, block, sr, q);
+                    }
+                });
+            }
+        });
+        out.into_iter().collect()
+    }
+
+    /// The packets of `blocks` at the quality that gives them `bps` on average, or the end of the
+    /// scale that comes closest. The quality is searched for on some of the blocks, spread over the
+    /// stream, and corrected by what all of them come to.
+    fn encode_at_bitrate(&self, blocks: &[plan::Block], bps: f64) -> Result<Vec<Vec<u8>>> {
+        /// Blocks to search on, if there are as many.
+        const SAMPLE: usize = 400;
+        /// How far off the size may be, and how many times to encode everything.
+        const CLOSE: f64 = 0.015;
+        const TRIES: usize = 3;
+
+        let total: usize = blocks.iter().map(|b| b.samples).sum();
+        let seconds = total as f64 / f64::from(self.sample_rate.max(1));
+        let wanted = (bps * seconds / 8.0).max(1.0);
+        let size = |packets: &[Vec<u8>]| packets.iter().map(Vec::len).sum::<usize>() as f64;
+
+        let step = (blocks.len() / SAMPLE).max(1);
+        let some: Vec<plan::Block> = blocks.iter().step_by(step).copied().collect();
+        // What all of the blocks take for every byte of the sample, as far as is known.
+        let mut scale = blocks.len() as f64 / some.len() as f64;
+        let mut quality = VorbisEncoderConfig::default().quality;
+        let mut best: Option<(f64, Vec<Vec<u8>>)> = None;
+        for _ in 0..TRIES {
+            let (found, bytes) = self.search(&some, wanted / scale, quality, &size)?;
+            quality = found;
+            let packets = self.encode(blocks, quality)?;
+            let all = size(&packets);
+            let off = (all / wanted).ln().abs();
+            let better = best.as_ref().is_none_or(|(least, _)| off < *least);
+            if better {
+                best = Some((off, packets));
+            }
+            // The sample was everything, or it is close, or a correction has not helped.
+            if step == 1 || off < CLOSE || !better {
+                break;
+            }
+            scale = all / bytes.max(1.0);
+        }
+        Ok(best.map(|(_, packets)| packets).unwrap_or_default())
+    }
+
+    /// The quality at which `blocks` come to `wanted` bytes, from `quality` on, and what they do
+    /// come to there.
+    fn search(
+        &self,
+        blocks: &[plan::Block],
+        wanted: f64,
+        mut quality: f32,
+        size: &impl Fn(&[Vec<u8>]) -> f64,
+    ) -> Result<(f32, f64)> {
+        // The logarithm of the size grows about evenly with the quality.
+        const GROWTH: f64 = 3.2;
+        let (mut low, mut high) = (0.1f32, quality01_from_vorbis_q(10.0));
+        let mut growth = GROWTH;
+        let mut before: Option<(f32, f64)> = None;
+        let mut best = (quality, 0.0, f64::INFINITY);
+        for _ in 0..10 {
+            let bytes = size(&self.encode(blocks, quality)?).max(1.0);
+            let off = (wanted / bytes).ln();
+            if off.abs() < best.2 {
+                best = (quality, bytes, off.abs());
+            }
+            if off.abs() < 0.005 || high - low < 1e-3 {
+                break;
+            }
+            if off > 0.0 {
+                low = quality;
+            } else {
+                high = quality;
+            }
+            if let Some((q, b)) = before.replace((quality, bytes)) {
+                let seen = (bytes / b).ln() / f64::from(quality - q);
+                if seen.is_finite() && seen > 0.5 {
+                    growth = seen.min(20.0);
+                }
+            }
+            let next = quality + (off / growth) as f32;
+            // Into the range that is left, but not onto its ends, where the search would stand still.
+            let margin = (high - low) * 0.02;
+            let next = if (low..=high).contains(&next) {
+                next.clamp(low + margin, high - margin)
+            } else if off > 0.0 {
+                high - margin
+            } else {
+                low + margin
+            };
+            quality = next;
+        }
+        Ok((best.0, best.1))
     }
 }
 
@@ -660,6 +767,46 @@ mod tests {
         }
         let refused = VorbisEncoder::default().push_pcm_f32(&[0.0; 12], 6, 48_000);
         assert!(matches!(refused, Err(Error::Unsupported(_))));
+    }
+
+    /// The average comes out as asked, and what cannot be had ends in the nearest there is.
+    #[test]
+    fn bitrate_is_met() {
+        let mut seed = 5u32;
+        let mut level = 0.0f32;
+        let pcm: Vec<f32> = (0..2 * 44_100 * 12)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Louder and softer noise under a tone.
+                level = 0.02 + 0.2 * (i as f32 * 1e-5).sin().abs();
+                (seed as i32 >> 8) as f32 / (1 << 23) as f32 * level
+                    + 0.2 * (0.03 * (i / 2) as f32).sin()
+            })
+            .collect();
+        let bitrate = |target: u32| {
+            let mut enc = VorbisEncoder::default();
+            enc.set_bitrate_bps(target);
+            enc.push_pcm_f32(&pcm, 2, 44_100).unwrap();
+            assert_eq!(enc.headers()[0][20..24], (target as i32).to_le_bytes());
+            enc.finish();
+            let mut bytes = 0;
+            while let Ok(p) = enc.next_packet() {
+                bytes += if p.duration > 0 { p.data.len() } else { 0 };
+            }
+            bytes as f64 * 8.0 / 12.0
+        };
+        for target in [64_000, 96_000, 160_000, 256_000] {
+            let got = bitrate(target);
+            let off = got / f64::from(target) - 1.0;
+            assert!(off.abs() < 0.03, "{target}: {got}");
+        }
+        assert!(bitrate(1) > 1.0);
+        assert!(bitrate(i32::MAX as u32) > 256_000.0);
+        // A quality set later is what counts.
+        let mut enc = VorbisEncoder::default();
+        enc.set_bitrate_bps(64_000);
+        enc.set_quality(0.8);
+        assert!(enc.bitrate.is_none());
     }
 
     /// LSB-first packing: the first bit written is bit 0 of byte 0.

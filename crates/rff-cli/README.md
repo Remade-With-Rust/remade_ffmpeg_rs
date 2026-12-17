@@ -29,7 +29,7 @@ rffprobe input.mp4
 # Encode audio with an in-house, pure-Rust encoder:
 rff -i input.wav -c:a aac -b:a 128k -y output.m4a
 rff -i input.wav -c:a flac -y output.flac
-rff -i input.wav -c:a vorbis -q:a 4 -y output.ogg
+rff -i input.wav -q:a 4 -metadata title="My song" -y output.ogg   # Vorbis, by the extension
 
 # Transcode video:
 rff -i input.mp4 -c:v vp9 -crf 32 -y output.webm

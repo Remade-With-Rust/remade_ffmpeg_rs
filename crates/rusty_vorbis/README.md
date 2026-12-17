@@ -47,7 +47,8 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`-q` means about what it does in libvorbis. Files decode to exactly the samples that went in.
+`-q` means about what it does in libvorbis; `bitrate_bps` aims for an average bitrate instead. Files
+decode to exactly the samples that went in.
 Surround is not encoded yet.
 
 ## Decode
