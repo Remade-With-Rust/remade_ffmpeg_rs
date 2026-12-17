@@ -42,7 +42,7 @@ device support) but defensible.
 | 2 | **AAC** | audio | ✅ in-house decoder, bit-exact vs FFmpeg (decode-only) |
 | 3 | **H.265 / HEVC** | video | ✅ **decode** — in-house [`rusty_h265`](https://crates.io/crates/rusty_h265), **147/147 JCT-VC HEVC_v1 streams bit-exact** (every picture also matches its decoded-picture-hash SEI), Main / Main 10 / Main Still Picture; `#![forbid(unsafe_code)]`, zero dependencies. Software encode not yet; hardware encode via [`rusty_nvenc`](https://crates.io/crates/rusty_nvenc) (below) |
 | 4 | **MP3** | audio | ✅ in-house **decoder + encoder** — decode **bit-exact vs FFmpeg**; encode MPEG-1/2/2.5, CBR/VBR, joint stereo, block switching (`rusty_mp3`, standalone crate) |
-| 5 | **VP9** | video | ✅ in-house **decoder + encoder** — decode 315/315 libvpx conformance; encode **pixel-exact vs libvpx & ffmpeg** (RDO, golden/ALT-REF, two-pass) |
+| 5 | **VP9** | video | ✅ in-house **decoder + encoder** — decode 314/314 libvpx test-list vectors; encode **pixel-exact vs libvpx & ffmpeg** (RDO, golden/ALT-REF, two-pass) |
 | 6 | **JPEG** | image | ✅ decode + encode |
 | 7 | **AV1** | video | ✅ decode + encode (rav1d/rav1e) |
 | 8 | **Opus** | audio | ✅ decode + encode |

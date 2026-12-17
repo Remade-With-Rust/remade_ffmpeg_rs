@@ -91,11 +91,15 @@ impl BoolEncoder {
     /// [`read_tree`](crate::token::read_tree): walk the path to the leaf
     /// `-symbol`, emitting each branch bit at `probs[node >> 1]`.
     pub fn write_tree(&mut self, tree: &[i8], probs: &[u8], symbol: i32) {
-        let mut path: Vec<(usize, u32)> = Vec::new();
-        let found = find_tree_path(tree, 0, symbol, &mut path);
-        debug_assert!(found, "vp9 write_tree: symbol {symbol} not in tree");
-        for (node, bit) in path {
-            self.write_bool(bit, probs[node >> 1]);
+        // Found leaf first, written root first.
+        let mut path = [0u8; 16];
+        let mut n = 0;
+        tree_path_up(tree, symbol, |at| {
+            path[n] = at as u8;
+            n += 1;
+        });
+        for &at in path[..n].iter().rev() {
+            self.write_bool(at as u32 & 1, probs[at as usize >> 1]);
         }
     }
 
@@ -115,28 +119,24 @@ impl Default for BoolEncoder {
     }
 }
 
-/// Depth-first search for the path from `node` to the leaf encoding `symbol`,
-/// recording `(node_index, bit)` for each branch taken. Returns whether the
-/// symbol was found (it always is for a well-formed tree).
-pub(crate) fn find_tree_path(
-    tree: &[i8],
-    node: usize,
-    symbol: i32,
-    path: &mut Vec<(usize, u32)>,
-) -> bool {
-    for bit in 0..2u32 {
-        let next = tree[node + bit as usize];
-        path.push((node, bit));
-        if next <= 0 {
-            if -(next as i32) == symbol {
-                return true;
-            }
-        } else if find_tree_path(tree, next as usize, symbol, path) {
-            return true;
+/// Visit the branches that lead to `symbol` in a token tree, from its leaf up to
+/// the root, as indices into `tree`: the low bit is the bit coded, the rest the
+/// node.
+///
+/// A tree is an array of child pairs, a leaf holding its symbol negated and a
+/// branch the index of its own pair, so the way up is a search for whoever
+/// points here. That needs no stack, where the way down did.
+pub(crate) fn tree_path_up(tree: &[i8], symbol: i32, mut visit: impl FnMut(usize)) {
+    let find = |v: i8| tree.iter().position(|&t| t == v).expect("symbol in tree");
+    let mut at = find(-symbol as i8);
+    loop {
+        visit(at);
+        let node = at & !1;
+        if node == 0 {
+            return;
         }
-        path.pop();
+        at = find(node as i8);
     }
-    false
 }
 
 /// MSB-first bit writer for the VP9 uncompressed header — the inverse of

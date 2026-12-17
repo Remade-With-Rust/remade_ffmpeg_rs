@@ -1,12 +1,12 @@
 [package]
 name = "rusty_vp9"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
 authors = ["Mata Network <https://www.mata.network>"]
 homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
-description = "Pure-Rust VP9 video decoder + encoder, no C/FFI. Decoder bit-exact against all 315 official libvpx conformance vectors."
+description = "Pure-Rust VP9 video decoder + encoder, no C/FFI. Decoder bit-exact against all 314 vectors of the libvpx test list."
 readme = "README.md"
 keywords = ["vp9", "video", "codec", "decoder", "encoder"]
 categories = ["multimedia::video", "multimedia::encoding"]

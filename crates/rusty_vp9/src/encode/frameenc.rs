@@ -86,7 +86,7 @@ use crate::mv::{find_mv_refs, get_mode_context, lower_mv_precision, use_mv_hp, M
 use crate::predict::{build_intra_edges, predict};
 use crate::prob_tables::{DEFAULT_COEF_PROBS, KF_PARTITION_PROBS};
 use crate::quant::{ac_quant, dc_quant};
-use crate::token::get_scan;
+use crate::token::{get_scan, get_scan_steps};
 use crate::transform::{
     inv_basis_normsq_1d, inverse_transform_add_rows, inverse_transform_dc_add, TxType,
     INTRA_MODE_TO_TX_TYPE,
@@ -318,6 +318,73 @@ pub fn ref_hist_take() -> [u64; 4] {
     std::array::from_fn(|i| REF_HIST[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The 9x9 whole-sample candidates around a motion vector for one 4x4 block;
+/// see [`FrameEncoder::sub4x4_square`], which checks that they are all readable.
+struct Square4x4<'a> {
+    /// The reference from the square's first candidate on.
+    refs: &'a [u8],
+    stride: usize,
+    src: [[u8; 4]; 4],
+}
+
+impl Square4x4<'_> {
+    /// The SADs of the nine candidates `dr` rows from the centre, in column order.
+    fn row(&self, dr: i32) -> [u16; 9] {
+        let top = (dr + 4) as usize * self.stride;
+        let rows = std::array::from_fn(|k| {
+            let at = top + k * self.stride;
+            self.refs[at..at + 16].try_into().unwrap()
+        });
+        crate::inter::sad4x4_row9(&rows, &self.src)
+    }
+}
+
+/// Append `h` rows of `w` samples of a strided plane; [`copy_rows`] undoes it.
+fn save_rows(out: &mut Vec<u16>, src: &[u16], stride: usize, w: usize, h: usize) {
+    let rows = src.chunks(stride).take(h);
+    macro_rules! fixed {
+        ($w:literal) => {
+            for row in rows {
+                let row: &[u16; $w] = row[..$w].try_into().unwrap();
+                out.extend_from_slice(row);
+            }
+        };
+    }
+    match w {
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => rows.for_each(|row| out.extend_from_slice(&row[..w])),
+    }
+}
+
+/// Copy `h` rows of `w` samples between strided planes. The block widths go as
+/// fixed-size moves, where a run-time length is a `memcpy` call a row.
+fn copy_rows(dst: &mut [u16], ds: usize, src: &[u16], ss: usize, w: usize, h: usize) {
+    let rows = dst.chunks_mut(ds).zip(src.chunks(ss)).take(h);
+    macro_rules! fixed {
+        ($w:literal) => {
+            for (d, s) in rows {
+                let (d, s): (&mut [u16; $w], &[u16; $w]) = (
+                    (&mut d[..$w]).try_into().unwrap(),
+                    s[..$w].try_into().unwrap(),
+                );
+                *d = *s;
+            }
+        };
+    }
+    match w {
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => rows.for_each(|(d, s)| d[..w].copy_from_slice(&s[..w])),
+    }
+}
+
 /// Cap the free-lists: the partition recursion holds at most ~3 snapshots per level
 /// over 4 levels, so a couple of dozen buffers covers every live snapshot with room
 /// to spare. Unbounded lists would hoard the largest capacity ever seen, per thread.
@@ -415,10 +482,12 @@ pub struct FrameEncoder {
     mi_rows: usize,
     mi_cols: usize,
     qindex: u32,
-    src: [Plane; 3],
+    /// Read-only once built, like `src8` and `refs`: shared, so a tile worker's
+    /// clone of the encoder does not copy them.
+    src: std::sync::Arc<[Plane; 3]>,
     /// u8 mirror of the luma source (8-bit content only) — the search domain:
     /// half the load traffic of u16 and `psadbw` SADs, bit-identical values.
-    src8: Vec<u8>,
+    src8: std::sync::Arc<[u8]>,
     /// Lazily-built u8 mirrors of the reference lumas, one per ref slot.
     refs8: std::cell::RefCell<[Option<std::sync::Arc<[u8]>>; 3]>,
     rec: [Plane; 3],
@@ -448,7 +517,7 @@ pub struct FrameEncoder {
     // Inter-frame state (no references ⇒ key frame). Slots are [LAST, GOLDEN,
     // ALTREF]; `active_ref` selects which one the motion search / MC currently read.
     is_inter: bool,
-    refs: [Option<[Plane; 3]>; 3],
+    refs: [Option<std::sync::Arc<[Plane; 3]>>; 3],
     active_ref: usize,
     /// Which reference slots this frame writes (bit i ⇒ slot i). Default `1` (refresh
     /// LAST only); a hidden ALT-REF frame sets bit 2 instead.
@@ -815,6 +884,9 @@ pub struct FrameEncoder {
     /// The current superblock's variance tree (built at the 64×64 root, read by the
     /// recursion). Transient per-SB scratch; `None` outside the variance path.
     vt: Option<VarTree>,
+    /// The frame's trees in superblock order, when the dispatch threshold pass
+    /// has built them: the same source and reference the search then asks about.
+    vts: std::sync::Arc<Vec<VarTree>>,
     /// Content-adaptive DISPATCH: per-SB, choose the variance partition when the SB's
     /// root residual variance is below `dispatch_thresh` (RD wins nothing there — it
     /// over-splits flat blocks), else the full RD search (where RD's finer partitions
@@ -1062,10 +1134,12 @@ impl FrameEncoder {
         // last in-frame row into the vertical padding (libvpx `extend_frame`), so the
         // forward transform of an overhang tx block sees a valid (edge-extended) source.
         let pad_v = |p: Vec<u16>, w: usize, h: usize, hp: usize| -> Vec<u16> {
-            let mut out = vec![0u16; w * hp];
-            out[..w * h].copy_from_slice(&p[..w * h]);
+            let mut out = p;
+            out.truncate(w * h);
+            out.reserve_exact(w * (hp - h));
             for y in h..hp {
-                out.copy_within((h - 1) * w..h * w, y * w);
+                debug_assert_eq!(out.len(), y * w);
+                out.extend_from_within((h - 1) * w..h * w);
             }
             out
         };
@@ -1112,7 +1186,7 @@ impl FrameEncoder {
             mi_rows,
             mi_cols,
             qindex,
-            src,
+            src: std::sync::Arc::new(src),
             rec,
             mi: vec![ModeInfo::default(); mi_rows * mi_cols],
             above_seg: vec![0u8; mi_cols],
@@ -1138,8 +1212,8 @@ impl FrameEncoder {
             aq_lambda: [0.0; 2],
             max_px: 255,
             is_inter,
-            refs: [ref_planes, None, None],
-            src8: Vec::new(), // built below once `src` is in place
+            refs: [ref_planes.map(std::sync::Arc::new), None, None],
+            src8: [].into(),
             refs8: std::cell::RefCell::new([None, None, None]),
             active_ref: 0,
             refresh_frame_flags: 1, // refresh LAST (slot 0) by default
@@ -1386,6 +1460,7 @@ impl FrameEncoder {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(24.0),
             vt: None,
+            vts: Default::default(),
             dispatch: crate::tune::var("VP9_DISPATCH").is_ok(),
             dispatch_thresh: crate::tune::var("VP9_DISPATCH_T")
                 .ok()
@@ -1483,13 +1558,13 @@ impl FrameEncoder {
     /// Install the GOLDEN reference (slot 1) — a long-term frame (typically the last
     /// key frame) the per-block RD may choose instead of LAST. Same size as the frame.
     pub fn set_golden(&mut self, recon: [Vec<u16>; 3]) {
-        self.refs[1] = Some(self.ref_planes_from(recon));
+        self.refs[1] = Some(std::sync::Arc::new(self.ref_planes_from(recon)));
         self.refs8.borrow_mut()[1] = None;
     }
 
     /// Install the ALTREF reference (slot 2) — a (usually hidden, future) frame.
     pub fn set_altref(&mut self, recon: [Vec<u16>; 3]) {
-        self.refs[2] = Some(self.ref_planes_from(recon));
+        self.refs[2] = Some(std::sync::Arc::new(self.ref_planes_from(recon)));
         self.refs8.borrow_mut()[2] = None;
         self.altref_future = true; // ARF = a future reference (true bi-prediction)
     }
@@ -1815,10 +1890,7 @@ impl FrameEncoder {
         // Vec + row memcpys: the fixed [u16; 4096] zero-initialized 8 KB per
         // snapshot (GBs of memset per encode) and copied per-pixel.
         let mut y = Vec::with_capacity(bw * bh);
-        for r in 0..bh {
-            let row = (y0 + r) * cw + x0;
-            y.extend_from_slice(&self.rec[0].buf[row..row + bw]);
-        }
+        save_rows(&mut y, &self.rec[0].buf[y0 * cw + x0..], cw, bw, bh);
         let mut above = [0u8; 16];
         let aw = bw / 4; // in-frame 4×4-columns the block spans
         above[..aw].copy_from_slice(&self.above_ctx[0][mi_col * 2..mi_col * 2 + aw]);
@@ -1829,10 +1901,14 @@ impl FrameEncoder {
         let _s = prof::Scope::new(prof::S::SnapRestore);
         let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, 0);
         let cw = self.rec[0].stride;
-        for r in 0..bh {
-            let row = (y0 + r) * cw + x0;
-            self.rec[0].buf[row..row + bw].copy_from_slice(&snap.0[r * bw..r * bw + bw]);
-        }
+        copy_rows(
+            &mut self.rec[0].buf[y0 * cw + x0..],
+            cw,
+            &snap.0,
+            bw,
+            bw,
+            bh,
+        );
         let aw = bw / 4;
         self.above_ctx[0][mi_col * 2..mi_col * 2 + aw].copy_from_slice(&snap.1[..aw]);
         self.left_ctx[0] = snap.2;
@@ -2892,11 +2968,7 @@ impl FrameEncoder {
                 let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, p);
                 let st = self.rec[p].stride;
                 let mut v = take_u16(bw * bh);
-                for r in 0..bh {
-                    v.extend_from_slice(
-                        &self.rec[p].buf[(y0 + r) * st + x0..(y0 + r) * st + x0 + bw],
-                    );
-                }
+                save_rows(&mut v, &self.rec[p].buf[y0 * st + x0..], st, bw, bh);
                 v
             })
         } else {
@@ -2956,11 +3028,14 @@ impl FrameEncoder {
             for p in 0..3 {
                 let (x0, y0, bw, bh) = self.block_px(mi_row, mi_col, bwl, bhl, p);
                 let st = self.rec[p].stride;
-                for r in 0..bh {
-                    let src = &s.rec[p][r * bw..r * bw + bw];
-                    self.rec[p].buf[(y0 + r) * st + x0..(y0 + r) * st + x0 + bw]
-                        .copy_from_slice(src);
-                }
+                copy_rows(
+                    &mut self.rec[p].buf[y0 * st + x0..],
+                    st,
+                    &s.rec[p],
+                    bw,
+                    bw,
+                    bh,
+                );
             }
         }
         for pl in 0..3 {
@@ -2974,12 +3049,9 @@ impl FrameEncoder {
         let send = (sc0 + s.seg_len as usize).min(self.above_seg.len());
         self.above_seg[sc0..send].copy_from_slice(&s.above_seg[..send - sc0]);
         self.left_seg = s.left_seg;
-        let mut k = 0;
-        for y in 0..s.y_mis {
-            for x in 0..s.x_mis {
-                self.mi[(mi_row + y) * self.mi_cols + mi_col + x] = s.mi[k];
-                k += 1;
-            }
+        let rows = self.mi[mi_row * self.mi_cols + mi_col..].chunks_mut(self.mi_cols);
+        for (row, saved) in rows.zip(s.mi.chunks_exact(s.x_mis)) {
+            row[..s.x_mis].copy_from_slice(saved);
         }
     }
 
@@ -3236,6 +3308,11 @@ impl FrameEncoder {
     /// difficulty signal), source variance on key frames (no reference).
     fn build_vt(&mut self, mi_row: usize, mi_col: usize) {
         let _vt = prof::Scope::new(prof::S::VarTree);
+        let sb = mi_row / 8 * self.mi_cols.div_ceil(8) + mi_col / 8;
+        if let Some(tree) = self.vts.get(sb) {
+            self.vt = Some(tree.clone());
+            return;
+        }
         let (x0, y0) = (mi_col * 8, mi_row * 8);
         let (sw, sh, sstride) = (self.src[0].w, self.src[0].h, self.src[0].stride);
         let tree = {
@@ -3262,14 +3339,16 @@ impl FrameEncoder {
         }
         let sb_rows = self.mi_rows.div_ceil(8);
         let sb_cols = self.mi_cols.div_ceil(8);
-        let mut vars: Vec<i64> = Vec::with_capacity(sb_rows * sb_cols);
+        self.vts = Default::default();
+        let mut trees = Vec::with_capacity(sb_rows * sb_cols);
         for sbr in 0..sb_rows {
             for sbc in 0..sb_cols {
                 self.build_vt(sbr * 8, sbc * 8);
-                vars.push(self.vt.as_ref().unwrap().variance(3, 0, 0));
+                trees.extend(self.vt.take());
             }
         }
-        self.vt = None;
+        let mut vars: Vec<i64> = trees.iter().map(|t| t.variance(3, 0, 0)).collect();
+        self.vts = std::sync::Arc::new(trees);
         if vars.is_empty() {
             return;
         }
@@ -6019,6 +6098,45 @@ impl FrameEncoder {
         sad
     }
 
+    /// The whole-sample candidates within `radius` (4) of the motion `centre`
+    /// (rows, columns) for the 4x4 block at sample (`x`, `y`), if every one of
+    /// them lies inside the reference and within the vector range.
+    fn sub4x4_square<'a>(
+        &'a self,
+        (x, y): (usize, usize),
+        (r, c): (i32, i32),
+        radius: i32,
+        (bw, bh): (i32, i32),
+        edges: (i32, i32, i32, i32),
+        ref8: Option<&'a [u8]>,
+    ) -> Option<Square4x4<'a>> {
+        debug_assert_eq!(radius, 4);
+        let r8 = ref8?;
+        let (rp, sp) = (self.aref(0), &self.src[0]);
+        let (x0, y0) = (x as i32 + c - radius, y as i32 + r - radius);
+        // The clamp moves neither extreme of the square, so it moves nothing in
+        // it.
+        let keeps = |d: i32| {
+            let mv = ((r + d) * 8, (c + d) * 8);
+            clamp_mv_umv(mv, bw, bh, 0, 0, edges) == (mv.0 * 2, mv.1 * 2)
+        };
+        // Nine columns of 4-wide blocks, read 16 bytes at a time.
+        let inside = x0 >= 0
+            && y0 >= 0
+            && x0 + 16 <= rp.w as i32
+            && y0 + 2 * radius + 4 <= rp.h as i32
+            && (rp.h - 1) * rp.stride + rp.w <= r8.len()
+            && (y + 3) * sp.stride + x + 4 <= self.src8.len();
+        (inside && keeps(-radius) && keeps(radius)).then(|| Square4x4 {
+            refs: &r8[y0 as usize * rp.stride + x0 as usize..],
+            stride: rp.stride,
+            src: std::array::from_fn(|k| {
+                let at = (y + k) * sp.stride + x;
+                self.src8[at..at + 4].try_into().unwrap()
+            }),
+        })
+    }
+
     /// SAD of one 4×4 luma sub-block vs the AVERAGED compound prediction
     /// `(slot0@mv0 + slot1@mv1 + 1)>>1` — the sub-8×8 compound scorer.
     #[allow(clippy::too_many_arguments)]
@@ -6144,21 +6262,36 @@ impl FrameEncoder {
             // Reference exhaustive ±4 (oracle for the diamond, `VP9_FULL_MSEARCH`).
             let centres = [(0i32, 0i32), (predictor.0 / 8, predictor.1 / 8)];
             for (ci, &(cr, cc)) in centres.iter().enumerate() {
+                // The predictor's square overlaps the zero-centred one whenever
+                // the predictor is within 2R of zero (all 81 positions when it
+                // rounds to zero). A repeated position has the SAD it had the
+                // first time, which cannot beat itself under the strict `<`
+                // below, so skipping it is exact.
+                let fresh = |r: i32, c: i32| ci == 0 || r.abs() > R || c.abs() > R;
+                let square = self.sub4x4_square(
+                    (mi_col * 8 + sub_x * 4, mi_row * 8 + sub_y * 4),
+                    (cr, cc),
+                    R,
+                    (bw, bh),
+                    edges,
+                    ref8,
+                );
                 for dr in -R..=R {
+                    // A row of the square in one call, where all of it can be
+                    // read as it lies; the candidates are then taken in the same
+                    // order either way.
+                    let row = square.as_ref().map(|sq| sq.row(dr));
                     for dc in -R..=R {
                         let (r, c) = (cr + dr, cc + dc);
-                        // The predictor's square overlaps the zero-centred one
-                        // whenever the predictor is within 2R of zero (all 81
-                        // positions when it rounds to zero). A repeated position
-                        // has the SAD it had the first time, which cannot beat
-                        // itself under the strict `<` below, so skipping it is
-                        // exact.
-                        if ci == 1 && r.abs() <= R && c.abs() <= R {
+                        if !fresh(r, c) {
                             continue;
                         }
                         let mv = (r * 8, c * 8);
-                        let sad =
-                            self.sub4x4_sad(mi_row, mi_col, sub_x, sub_y, mv, bw, bh, edges, ref8);
+                        let sad = match &row {
+                            Some(row) => row[(dc + R) as usize] as i64,
+                            None => self
+                                .sub4x4_sad(mi_row, mi_col, sub_x, sub_y, mv, bw, bh, edges, ref8),
+                        };
                         if sad < best_sad {
                             best_sad = sad;
                             best = mv;
@@ -6972,8 +7105,7 @@ impl FrameEncoder {
             let _s = prof::Scope::new(prof::S::CoefCost);
             coef_cost(
                 &levels[..n],
-                scan,
-                nb,
+                get_scan_steps(tx_size, tx_type),
                 eob,
                 default_probs,
                 tx_size,
@@ -7004,11 +7136,7 @@ impl FrameEncoder {
         // `VP9_TRIAL_RECON=1` restores the exact path.
         if !is_emit && !self.skip_trial && mi.is_inter && !self.trial_recon {
             let norm = basis_normsq(tx_size, tx_type);
-            let mut d = 0.0f64;
-            for p in 0..n {
-                let e = (dqcoeff[p] - coeffs[p]) as f64;
-                d += e * e * norm[p];
-            }
+            let d = super::blockkern::weighted_sse(&dqcoeff[..n], &coeffs[..n], &norm[..]);
             self.tx_scratch = Some(scratch); // restore before the early exit
             return (bits, d as u64);
         }
@@ -7131,7 +7259,16 @@ impl FrameEncoder {
                         d += ((s - r) * (s - r)) as u64;
                     }
                 }
-                let r = coef_cost(&lv[..n], scan, nb, e, probs, tx_size, ctx0, &mut tc[..n], 8);
+                let r = coef_cost(
+                    &lv[..n],
+                    get_scan_steps(tx_size, tx_type),
+                    e,
+                    probs,
+                    tx_size,
+                    ctx0,
+                    &mut tc[..n],
+                    8,
+                );
                 d as f64 + lambda * (r as f64 / 256.0)
             };
             let mut eob = eob;
@@ -7209,18 +7346,7 @@ impl FrameEncoder {
             let mut g = s.borrow_mut();
             let (cbuf, pbuf, bbuf) = &mut *g;
             let mut tr = RateTracker::new(
-                levels,
-                scan,
-                nb,
-                eob,
-                probs,
-                tx_size,
-                tx_type as u8,
-                ctx0,
-                8,
-                cbuf,
-                pbuf,
-                bbuf,
+                levels, nb, eob, probs, tx_size, tx_type, ctx0, 8, cbuf, pbuf, bbuf,
             );
             let rj = |q8: u64| lambda * (q8 as f64 / 256.0);
             let mut eob = eob;
@@ -7272,8 +7398,7 @@ impl FrameEncoder {
                 let new_dq = sign * ((mag * step) >> dq_shift) as i32;
                 let d_new = dist - dist_of(pos, od) + dist_of(pos, new_dq);
                 if frozen && aval >= 2 && i + 1 != eob {
-                    let (band, fctx) = tr.frozen(i);
-                    let p2 = tr.probs()[band][fctx][2];
+                    let p2 = tr.frozen_pivot(i);
                     if let (Some(cn), Some(co)) = (
                         crate::encode::tokens::mag_cost_q8(p2, aval - 1),
                         crate::encode::tokens::mag_cost_q8(p2, aval),
@@ -8732,6 +8857,44 @@ mod tests {
                     }
                 }
                 std::fs::write(&rp, &raw).unwrap();
+            }
+        }
+    }
+
+    /// A frame an odd number of 8x8 blocks wide has chroma planes 4 samples short
+    /// of a filter step, and the deblocker used to wrap its last step into the
+    /// next row: the reconstruction, and every frame predicted from it, drifted
+    /// from what a decoder shows. All three planes, over several frames.
+    #[test]
+    fn odd_block_widths_do_not_drift() {
+        for (cw, ch) in [(24usize, 40usize), (40, 24), (72, 56), (88, 72), (136, 8)] {
+            for qindex in [40u32, 120, 200] {
+                let px = |x: usize, y: usize, t: usize, p: usize| {
+                    let (x, y) = (x + 2 * t, y + t);
+                    (128 + (x * (3 + p) + y * 5) % 64 + ((x / 5 * 7) ^ (y / 3 * 11)) % 23) as u16
+                };
+                let frame = |t: usize| -> [Vec<u16>; 3] {
+                    std::array::from_fn(|p| {
+                        let ss = (p > 0) as usize;
+                        let (w, h) = (cw >> ss, ch >> ss);
+                        (0..w * h).map(|i| px(i % w, i / w, t, p)).collect()
+                    })
+                };
+                let mut refr = None;
+                let mut dec = crate::Vp9Decoder::new();
+                for t in 0..5 {
+                    let (w, h) = (cw as u32, ch as u32);
+                    let mut enc = FrameEncoder::new(w, h, qindex as _, frame(t), refr.take());
+                    let bytes = enc.encode_frame();
+                    let recon = enc.recon_owned();
+                    dec.push(&bytes, None).unwrap();
+                    let got = dec.next_frame().unwrap();
+                    for (p, (plane, want)) in got.planes.iter().zip(&recon).enumerate() {
+                        let want: Vec<u8> = want.iter().map(|&v| v as u8).collect();
+                        assert!(*plane == want, "{cw}x{ch} q {qindex} frame {t} plane {p}");
+                    }
+                    refr = Some(recon);
+                }
             }
         }
     }

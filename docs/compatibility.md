@@ -19,7 +19,7 @@ licensed (CI-enforced by `cargo-deny`).
 
 | Codec | Decode | Encode | Implementation | Verification |
 |-------|:------:|:------:|----------------|--------------|
-| VP9 | ✅ | ✅ | in-house | decode **bit-exact** (315/315 libvpx vectors); encode **pixel-exact vs libvpx & ffmpeg** (RDO, golden/ALT-REF, two-pass) |
+| VP9 | ✅ | ✅ | in-house | decode **bit-exact** (314/314 libvpx test-list vectors); encode **pixel-exact vs libvpx & ffmpeg** (RDO, golden/ALT-REF, two-pass) |
 | MP3 (MPEG-1/2 Layer III) | ✅ | ✅ | in-house | decode **bit-exact** vs FFmpeg; encode (CBR/VBR, joint stereo, block switching) |
 | AAC (LC, Main, LTP, HE-AAC v1/v2, ER LD/ELD; encode LC) | ✅ | ✅ (LC) | in-house (`rusty_aac`) | decode: all 83 non-USAC ISO/IEC 14496-26 streams within 1 LSB of FFmpeg; encode validated (ffmpeg decodes our `.m4a` at unity) · ⚖ |
 | PCM | ✅ | ✅ | in-house | validated |

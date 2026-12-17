@@ -3,117 +3,63 @@
 Reproducible numbers, reported honestly — including when they aren't flattering.
 The README's headline table states *targets*; this page is the *measurements*.
 
-## How to reproduce
+## VP9
 
-Single machine, single-thread, wall-clock:
+Measured December 2026 under WSL 2 on an Intel Core i7-14650HX: `rusty_vp9` 0.4
+against FFmpeg 8.0.1, one pinned core, the programs interleaved, minimum of 7
+rounds.
+
+### Decode
+
+Milliseconds per frame. The streams were made by libvpx; FFmpeg's times are its own
+CPU time over a looped stream, so its start-up does not count.
+
+| Stream | rusty_vp9 0.4 | 0.3 | FFmpeg native | libvpx | vs FFmpeg |
+|---|---:|---:|---:|---:|---:|
+| foreman, CIF | 0.479 | 0.661 | 0.487 | 0.462 | 1.02× |
+| akiyo, CIF | 0.180 | 0.221 | 0.151 | 0.141 | 0.84× |
+| mobile, CIF, CRF 8 | 2.53 | 2.89 | 2.81 | 2.81 | 1.11× |
+| crew, 4CIF | 1.63 | 2.29 | 1.45 | 1.31 | 0.89× |
+| city, 4CIF, keyframes only | 9.57 | 11.0 | 9.80 | 9.58 | 1.02× |
+| shields, 720p | 4.62 | 6.32 | 3.95 | 3.61 | 0.86× |
+| this repository's 720p test clip | 0.898 | 1.22 | 0.492 | 0.447 | 0.55× |
+| park_joy, 1080p | 18.0 | 22.8 | 15.1 | 14.5 | 0.84× |
+| park_joy, 1080p, four tiles | 18.9 | 23.4 | 15.9 | 15.5 | 0.84× |
+| park_joy, 1080p, 10-bit | 23.7 | 28.1 | 19.3 | 20.6 | 0.82× |
+| blue_sky, 1080p, CRF 45 | 6.47 | 8.58 | 3.49 | 3.20 | 0.54× |
+
+Where most blocks are predicted whole and little is coded, the work is moving samples.
+Our decoder holds 8-bit video in 16-bit samples and pays twice for each move, which is
+the gap in the two slowest rows.
+
+### Encode
+
+Both encoders ran single-threaded at constant quality with a 16-frame lookahead, at four
+quality points. Bitrate is BD-rate on luma PSNR: how much more ours needs for the same
+PSNR.
+
+| Clip | Speed 3 vs `-cpu-used 2` | Bitrate | Speed 6 vs `-cpu-used 4` | Bitrate |
+|---|---:|---:|---:|---:|
+| foreman, CIF | 0.93× | +73% | 1.70× | +79% |
+| mobile, CIF | 0.56× | +28% | 0.76× | +62% |
+| bus, CIF | 0.61× | +43% | 0.71× | +57% |
+| football, CIF | 0.72× | +32% | 0.89× | +40% |
+| akiyo, CIF | 1.23× | +80% | 2.82× | +55% |
+| crew, 4CIF | 1.28× | +45% | 2.13× | +89% |
+| city, 4CIF | 0.55× | +15% | 0.58× | +63% |
+| shields, 720p | 0.40× | +13% | 0.53× | +99% |
+| **mean** | **0.73×** | **+41%** | **1.05×** | **+68%** |
+
+libvpx is tuned for how video looks rather than for PSNR, so this measure does not
+flatter it. On these clips 0.4 encodes 1.11–1.27× as fast as 0.3.
+
+### Reproduce
 
 ```sh
-# ours
 cargo bench -p rff-codec-vp9
-
-# ffmpeg's native VP9 decoder, same clip, same frame count (60 × 50 = 3000)
 ffmpeg -threads 1 -benchmark -stream_loop 49 \
        -i crates/rff-codec-vp9/benches/data/vp9_720p.ivf -f null -
 ```
-
-Clip: 1280×720 4:2:0 VP9, 60 frames (libvpx-vp9 `-crf 32`), committed at
-`crates/rff-codec-vp9/benches/data/vp9_720p.ivf`. Machine: Intel Core
-i7-14650HX. Throughput = frames × pixels ÷ time; absolute numbers are
-machine-specific — the **ratio** is the point.
-
-## VP9 decode
-
-| Decoder | fps | Mpixels/s | vs ffmpeg (1T) |
-|---------|----:|----------:|---------------:|
-| **remade_ffmpeg_rs** — default release | 342 | 315 | **0.16×** |
-| **remade_ffmpeg_rs** — `-C target-cpu=native` | 445 | 410 | 0.21× |
-| ffmpeg native vp9, 1 thread *(reference)* | 2132 | 1965 | 1.0× |
-| ffmpeg native vp9, multi-thread | 6186 | 5701 | — |
-
-**The honest read:** our VP9 decoder is **bit-exact** (315/315 official libvpx
-conformance vectors) and **memory-safe**, but **~5–6× slower** than ffmpeg's
-decades-tuned native decoder, single-thread. That's a respectable *starting*
-point for a young pure-Rust decoder — not parity, and we don't claim it.
-
-**Where the time goes (profiled, this clip):**
-
-| Phase | Share | Already SIMD? |
-|-------|------:|---------------|
-| Inter prediction (sub-pixel motion comp) | **~53%** | yes (AVX2) |
-| Loop filter (deblocking) | **~41%** | yes (AVX2) |
-| Inverse transform | ~2% | no (scalar) — *0.2 found AVX2 kernels here, missing `#[target_feature]`* |
-| Intra prediction | ~2% | no (scalar) |
-| Entropy / token decode | ~2% | no (scalar) |
-
-The surprising, measured result: **motion compensation and the loop filter are
-~94% of decode** — and both already use hand-written AVX2. The scalar paths
-(transform / intra / entropy) are a rounding error.
-
-### Optimization attempts — and what they revealed
-
-Four bit-exact attempts (each gated by the conformance suite), and what each
-measured:
-
-| Attempt | Result | Kept? |
-|---------|--------|-------|
-| Tile-column threading (clone, then no-clone fork) | **~1.7–3× *slower*** — per-worker buffer + merge is ~2× the memory traffic | no |
-| Compound (averaged) inter SIMD | **~1.8%** (closed a 100%-scalar gap) | yes |
-| `madd_epi16` core convolution | **~0%** (best-of-N tied with `mullo`) | no |
-| `target-cpu=native` / `-v2` / `-v3` build flags | **~0%** (interleaved best-of-N tied with default; `native` if anything slightly *slower*) | no |
-
-The pattern is the lesson: **VP9 decode here is memory-bandwidth-bound, not
-compute-bound.** Inter prediction is dominated by *copying reference pixels*
-(integer-MV blocks) and the loop filter by *moving pixels* — so SIMD-ing the
-*arithmetic* (madd, compound) barely moves the needle, telling the compiler to
-use newer instructions (`target-cpu`) does nothing, and adding threads just adds
-memory traffic. The ~5–6× gap to FFmpeg is mostly structural (memory
-layout/prefetch + decades of tuning), not a missing multiply trick.
-
-> **Correction.** An earlier draft of this doc claimed `target-cpu=native` buys
-> "a free ~30%." That was wrong — an artifact of a single cold-build-vs-warm-build
-> comparison. Careful *interleaved* best-of-N puts native within noise of the
-> default (often slower). A compute-codegen flag can't speed up a memory-bound
-> workload; the phantom win was thermal drift. Lesson recorded in Caveats.
-
-**Conclusion (0.1, superseded — see below):** the decoder is at its practical
-single-thread ceiling for a safe pure-Rust implementation. There is no free
-build-flag or compute-SIMD lever left; the only real levers are algorithmic
-memory-traffic reduction (hard) — or accepting the gap, since *bit-exact +
-memory-safe* is the honest story.
-
-### 0.2 — the ceiling was not the ceiling
-
-> **Correction.** The conclusion above was wrong. A later campaign
-> (`rusty_vp9` 0.2) measured on **instruction counts** (callgrind, deterministic)
-> instead of the wall clock. It found **17.6–34.4% of decode instructions**
-> removable, with the decoded frames unchanged. Most of it was overhead around
-> kernels the table above lists as already SIMD or as negligible:
->
-> - Motion compensation called a row kernel once per row, 26 calls per block. It now filters the whole block per call, 16 samples a step.
-> - Frame-edge tiles were gathered one clamped sample at a time.
-> - Four inverse-transform kernels had no `#[target_feature]`, so every intrinsic inside them was an out-of-line call.
->
-> The wall clock ran into the same thermal noise the 0.1 attempts did, but the
-> instruction count gave a stable verdict on each change.
-
-Wall clock, 0.1 sources vs 0.2, single thread, pinned, ABBA-interleaved, minima
-(i7-14650HX, WSL2, both built with rusty_alloc and thin LTO):
-
-| workload | 0.1 | 0.2 | speed-up | pairs won |
-|---|---:|---:|---:|---|
-| decode park_joy 1080p (libvpx stream), ×3 | 1,186 ms | 1,064 ms | **1.11×** | 16/16 |
-| decode this page's 720p clip, ×4 | 962 ms | 885 ms | **1.09×** | 16/16 |
-| decode mobile CIF, high-rate, ×8 | 722 ms | 588 ms | **1.23×** | 16/16 |
-| encode foreman CIF, crf 32, speed 3 | 708 ms | 417 ms | **1.70×** | 12/12 |
-| encode akiyo CIF, crf 32, speed 3 | 351 ms | 174 ms | **2.02×** | 12/12 |
-| encode mobile CIF, crf 32, speed 0 | 1,292 ms | 727 ms | **1.78×** | 8/8 |
-| encode bus CIF, crf 32, speed 5 | 650 ms | 438 ms | **1.48×** | 12/12 |
-
-Decode wall clock improves less than its instruction count. The 1080p frames are
-memory-bound, and the benchmark binary hashes every output byte to prove the
-output is unchanged, which adds the same fixed cost to both arms. The
-FFmpeg comparison table above is from 0.1 and has **not** been re-measured
-against 0.2.
 
 ## Vorbis
 
@@ -177,17 +123,12 @@ The PEAQ tools are in `tools/quality/` (`setup_peaq.py`, `peaq_align.py`).
 
 ## Caveats
 
-- One machine, one synthetic clip, single-thread, wall-clock medians.
-- Compared against ffmpeg's **native** VP9 decoder (faster than libvpx) — the
-  decoder users actually run.
-- **Cross-build comparisons need *interleaved* best-of-N.** Separate process
-  invocations drift ±5–10% with thermal/scheduling state; a single
-  before-vs-after run will manufacture phantom "wins" (we cited a phantom +30%
-  from `target-cpu=native` before measuring properly). Alternate the two builds
-  round-by-round and take the min — only a gap that survives that is real.
+- One machine. Absolute times are specific to it; the ratios travel better.
+- Separate runs of one program drift by 5–10% with temperature and load, so every
+  comparison here alternates the programs and takes the minimum.
 - Re-captured per release and as the decoder is optimized.
 
 ## Not yet benchmarked
 
 MP3 / AAC / AVIF decode, and the remaining encode paths — same methodology, added as
-they are tuned. (VP9 decode and Vorbis are measured above.)
+they are tuned. (VP9 and Vorbis are measured above.)

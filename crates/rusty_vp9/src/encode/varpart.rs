@@ -55,9 +55,13 @@ impl Var {
 /// at level L is `(8 >> L)` on a side.
 #[derive(Clone)]
 pub struct VarTree {
-    /// `level[L]` holds the `(8>>L)²` node stats in raster order within the SB.
-    level: [Vec<Var>; 4],
+    /// The `(8>>L)²` nodes of each level `L` in raster order within the SB, level
+    /// after level.
+    nodes: [Var; 64 + 16 + 4 + 1],
 }
+
+/// Where each level starts in [`VarTree`]'s nodes.
+const LEVEL_AT: [usize; 4] = [0, 64, 80, 84];
 
 const LOG2_COUNT: [u32; 4] = [6, 8, 10, 12]; // log2(64/256/1024/4096)
 
@@ -82,53 +86,42 @@ impl VarTree {
         w: usize,
         h: usize,
     ) -> VarTree {
-        let mut leaves = vec![Var::default(); 64]; // 8×8 grid of 8×8 blocks
+        let mut nodes = [Var::default(); 85];
+        let inside = x0 + 64 <= w && y0 + 64 <= h;
         for by in 0..8 {
             for bx in 0..8 {
-                let (mut sum, mut sum_sq) = (0i64, 0u64);
-                for iy in 0..8 {
-                    let sy = (y0 + by * 8 + iy).min(h - 1);
-                    for ix in 0..8 {
-                        let sx = (x0 + bx * 8 + ix).min(w - 1);
-                        let s = src[sy * s_stride + sx] as i64;
-                        let d = match refp {
-                            Some((rp, rs)) => rp[sy * rs + sx] as i64,
-                            None => 0,
-                        };
-                        let v = s - d;
-                        sum += v;
-                        sum_sq += (v * v) as u64;
-                    }
-                }
-                leaves[by * 8 + bx] = Var { sum, sum_sq };
+                let (x, y) = (x0 + bx * 8, y0 + by * 8);
+                nodes[by * 8 + bx] = if inside {
+                    let at = |p| (p, y, x);
+                    block_var(at((src, s_stride)), refp.map(at))
+                } else {
+                    block_var_clamped(src, s_stride, refp, x, y, w, h)
+                };
             }
         }
 
         // Aggregate each level from four children of the level below.
-        let mut level: [Vec<Var>; 4] = [leaves, Vec::new(), Vec::new(), Vec::new()];
         for l in 1..4 {
-            let g = Self::grid(l);
-            let cg = Self::grid(l - 1);
-            let mut nodes = vec![Var::default(); g * g];
+            let (g, cg) = (Self::grid(l), Self::grid(l - 1));
+            let (below, above) = nodes.split_at_mut(LEVEL_AT[l]);
+            let below = &below[LEVEL_AT[l - 1]..];
             for r in 0..g {
                 for c in 0..g {
-                    let (r2, c2) = (r * 2, c * 2);
-                    let tl = level[l - 1][r2 * cg + c2];
-                    let tr = level[l - 1][r2 * cg + c2 + 1];
-                    let bl = level[l - 1][(r2 + 1) * cg + c2];
-                    let br = level[l - 1][(r2 + 1) * cg + c2 + 1];
-                    nodes[r * g + c] = tl.add(tr).add(bl).add(br);
+                    let k = r * 2 * cg + c * 2;
+                    above[r * g + c] = below[k]
+                        .add(below[k + 1])
+                        .add(below[k + cg])
+                        .add(below[k + cg + 1]);
                 }
             }
-            level[l] = nodes;
         }
-        VarTree { level }
+        VarTree { nodes }
     }
 
     /// Node `none` variance at `level` (0..3) and node grid position (`r`,`c`).
     #[inline]
     pub fn variance(&self, level: usize, r: usize, c: usize) -> i64 {
-        self.level[level][r * Self::grid(level) + c].variance(LOG2_COUNT[level])
+        self.nodes[LEVEL_AT[level] + r * Self::grid(level) + c].variance(LOG2_COUNT[level])
     }
 
     /// The four children `(TL, TR, BL, BR)` of node (`level`,`r`,`c`) — for the
@@ -139,10 +132,10 @@ impl VarTree {
         let cg = Self::grid(cl);
         let (r2, c2) = (r * 2, c * 2);
         [
-            self.level[cl][r2 * cg + c2],
-            self.level[cl][r2 * cg + c2 + 1],
-            self.level[cl][(r2 + 1) * cg + c2],
-            self.level[cl][(r2 + 1) * cg + c2 + 1],
+            self.nodes[LEVEL_AT[cl] + r2 * cg + c2],
+            self.nodes[LEVEL_AT[cl] + r2 * cg + c2 + 1],
+            self.nodes[LEVEL_AT[cl] + (r2 + 1) * cg + c2],
+            self.nodes[LEVEL_AT[cl] + (r2 + 1) * cg + c2 + 1],
         ]
     }
 
@@ -160,6 +153,79 @@ impl VarTree {
         let ch = self.children(level, r, c);
         let lc = LOG2_COUNT[level] - 1;
         (ch[0].add(ch[2]).variance(lc), ch[1].add(ch[3]).variance(lc))
+    }
+}
+
+/// A plane and its stride.
+type Samples<'a> = (&'a [u16], usize);
+
+/// [`Var`] of the 8x8 block at (`x`, `y`), samples past the `w x h` frame
+/// repeating its last row and column.
+fn block_var_clamped(
+    src: &[u16],
+    s_stride: usize,
+    refp: Option<Samples>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> Var {
+    let mut var = Var::default();
+    for sy in (y..y + 8).map(|v| v.min(h - 1)) {
+        for sx in (x..x + 8).map(|v| v.min(w - 1)) {
+            let s = src[sy * s_stride + sx] as i64;
+            let v = s - refp.map_or(0, |(rp, rs)| rp[sy * rs + sx] as i64);
+            var.sum += v;
+            var.sum_sq += (v * v) as u64;
+        }
+    }
+    var
+}
+
+/// [`Var`] of an 8x8 block wholly inside the frame: `(plane, y, x)` of the
+/// source, and of the reference if there is one.
+#[inline]
+fn block_var(src: (Samples, usize, usize), refp: Option<(Samples, usize, usize)>) -> Var {
+    let line = |((p, stride), y, x): (Samples, usize, usize), r: usize| -> [i16; 8] {
+        let row: &[u16; 8] = p[(y + r) * stride + x..][..8].try_into().unwrap();
+        // Samples are at most 4095.
+        row.map(|v| v as i16)
+    };
+    let (mut sum, mut sum_sq) = ([0i32; 4], [0i32; 4]);
+    for r in 0..8 {
+        let s = line(src, r);
+        let d = refp.map_or([0; 8], |q| line(q, r));
+        add_row(&s, &d, &mut sum, &mut sum_sq);
+    }
+    Var {
+        sum: sum.iter().map(|&v| v as i64).sum(),
+        sum_sq: sum_sq.iter().map(|&v| v as u64).sum(),
+    }
+}
+
+/// Add the differences of 8 samples, and their squares, into four lanes each:
+/// at most `16 * 4095^2` to a lane over a block, inside `i32`.
+#[inline(always)]
+fn add_row(s: &[i16; 8], d: &[i16; 8], sum: &mut [i32; 4], sum_sq: &mut [i32; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86_64, and every load and store is 16 bytes of an
+    // array of 16.
+    unsafe {
+        use std::arch::x86_64::*;
+        let load = |p: *const i16| _mm_loadu_si128(p as *const __m128i);
+        let add = |acc: &mut [i32; 4], v: __m128i| {
+            let p = acc.as_mut_ptr() as *mut __m128i;
+            _mm_storeu_si128(p, _mm_add_epi32(_mm_loadu_si128(p), v));
+        };
+        let v = _mm_sub_epi16(load(s.as_ptr()), load(d.as_ptr()));
+        add(sum, _mm_madd_epi16(v, _mm_set1_epi16(1)));
+        add(sum_sq, _mm_madd_epi16(v, v));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for k in 0..8 {
+        let v = (s[k] - d[k]) as i32;
+        sum[k / 2] += v;
+        sum_sq[k / 2] += v * v;
     }
 }
 
@@ -246,5 +312,37 @@ mod tests {
         // A leaf fully inside the clamped (constant) region has zero variance.
         let v = vt.variance(0, 7, 7); // bottom-right 8×8, entirely past the frame
         assert_eq!(v, 0);
+    }
+
+    /// Blocks inside the frame take the vector path: same sums as the clamped
+    /// one, at the extremes of 12-bit content too.
+    #[test]
+    fn inside_blocks_match_clamped() {
+        let mut s = 0x1111_2222_3333_4445u64;
+        let mut rnd = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 9) % n
+        };
+        for it in 0..500 {
+            let mut px = || -> Vec<u16> {
+                let top = [256, 4096][it % 2];
+                (0..24 * 20)
+                    .map(|_| match it % 5 {
+                        0 => ((top - 1) * rnd(2)) as u16,
+                        _ => rnd(top) as u16,
+                    })
+                    .collect()
+            };
+            let (src, refp) = (px(), px());
+            let (src, refp) = ((&src[..], 24), (&refp[..], 24));
+            for r in [None, Some(refp)] {
+                let (x, y) = (it % 13, it % 11);
+                let a = block_var((src, y, x), r.map(|r| (r, y, x)));
+                let b = block_var_clamped(src.0, src.1, r, x, y, 24, 20);
+                assert_eq!((a.sum, a.sum_sq), (b.sum, b.sum_sq));
+            }
+        }
     }
 }

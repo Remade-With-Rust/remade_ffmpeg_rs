@@ -33,8 +33,6 @@ pub fn quantize(
     dqcoeff: &mut [i32],
 ) -> usize {
     let n = coeffs.len();
-    levels[..n].fill(0);
-    dqcoeff[..n].fill(0);
     // Early-out threshold: `level = (|c|·2^dq_shift + round) / step ≥ 1` iff
     // `|c| ≥ ceil((step − round) / 2^dq_shift)` — any coefficient below it
     // provably quantizes to 0, so the (expensive) i64 division is skipped for
@@ -42,22 +40,28 @@ pub fn quantize(
     // written level 0, which the upfront fill already did.
     let ac_thresh = ((ac_step as i64 - ac_round + ((1i64 << dq_shift) - 1)) >> dq_shift).max(0);
 
-    // AVX2 mask-scan: one vector pass flags the above-threshold positions in
-    // natural order (u64 mask per 64 positions), then only the set bits are
-    // visited via the inverse scan — versus walking all `n` scan positions.
-    // Identical output: the threshold is exact (see above), per-position writes
-    // are order-independent, and `eob = max(iscan[pos]) + 1` equals the last
-    // nonzero in scan order. The scalar loop below stays as the oracle/fallback.
+    // Eight at a time, in natural order; see `quantize_avx2`. The scan-order
+    // loop below stays as the oracle and the fallback.
     #[cfg(target_arch = "x86_64")]
-    if n >= 16 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 confirmed; n is a multiple of 16 (4×4 .. 32×32 blocks).
-        return unsafe {
-            quantize_masked_avx2(
-                coeffs, scan, dc_step, ac_step, ac_round, dq_shift, ac_thresh, levels, dqcoeff,
-            )
+    if n >= 16 && n % 8 == 0 && std::is_x86_feature_detected!("avx2") {
+        let iscan = iscan_for(scan);
+        let q = Quantizer {
+            dc_step,
+            ac_step,
+            ac_round: ac_round as i32,
+            dq_shift,
+            ac_thresh: ac_thresh as i32,
         };
+        // SAFETY: AVX2 confirmed; the slices are cut to the one length.
+        let eob =
+            unsafe { quantize_avx2(coeffs, &iscan[..n], &q, &mut levels[..n], &mut dqcoeff[..n]) };
+        if let Some(eob) = eob {
+            return eob;
+        }
     }
 
+    levels[..n].fill(0);
+    dqcoeff[..n].fill(0);
     quantize_scan_loop(
         coeffs, scan, dc_step, ac_step, ac_round, dq_shift, ac_thresh, levels, dqcoeff,
     )
@@ -129,79 +133,94 @@ fn iscan_for(scan: &[i16]) -> std::rc::Rc<[u16]> {
     })
 }
 
-/// AVX2 mask-scan quantize: flag above-threshold positions, visit only those.
-/// Bit-identical to [`quantize_scan_loop`] (gated by
-/// `quantize_masked_matches_scan_loop`).
-///
-/// # Safety
-/// AVX2 must be present; `n` a multiple of 8.
+/// What [`quantize_avx2`] divides by and rounds with; [`quantize`]'s arguments.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn quantize_masked_avx2(
-    coeffs: &[i32],
-    scan: &[i16],
+struct Quantizer {
     dc_step: i32,
     ac_step: i32,
-    ac_round: i64,
+    ac_round: i32,
     dq_shift: u32,
-    ac_thresh: i64,
+    /// Magnitudes below this quantize to 0.
+    ac_thresh: i32,
+}
+
+/// [`quantize_scan_loop`], eight coefficients at a time in natural order. A
+/// group with no magnitude at the threshold is two stores of zero; any other is
+/// one division of eight, whatever its density. The EOB is the largest scan
+/// index of a non-zero level.
+///
+/// The quotient is a single-precision division truncated. For integers
+/// `a < 2^24` and `b >= 1` it is exact: `a / b` falls short of the next integer
+/// by at least `1 / b`, more than half a unit in the last place of any quotient
+/// below `2^24 / b`, so rounding cannot reach it. A block with a larger
+/// numerator returns `None`, with nothing promised about the outputs.
+///
+/// # Safety
+/// AVX2 present. All four slices have the same length, a multiple of 8. (No
+/// coefficient is `i32::MIN`, whose magnitude reads as 0; a transform of
+/// 16-bit residuals cannot produce one.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_avx2(
+    coeffs: &[i32],
+    iscan: &[u16],
+    q: &Quantizer,
     levels: &mut [i32],
     dqcoeff: &mut [i32],
-) -> usize {
+) -> Option<usize> {
     use std::arch::x86_64::*;
     let n = coeffs.len();
-    let iscan = iscan_for(scan);
-    let mut eob = 0usize;
+    let zero = _mm256_setzero_si256();
+    let shift = _mm_cvtsi32_si128(q.dq_shift as i32);
+    // Every magnitude whose numerator could reach 2^24 is above this.
+    let limit = _mm256_set1_epi32(((1 << 24) - 1 - q.ac_round.max(q.dc_step / 2)) >> q.dq_shift);
 
-    // DC (scan index 0 == position 0 in every VP9 scan): always evaluated, with
-    // its own round-to-nearest offset.
-    let dc = coeffs[0] as i64;
-    if dc != 0 {
-        let level =
-            (((dc.unsigned_abs() << dq_shift) as i64 + dc_step as i64 / 2) / dc_step as i64) as i32;
-        if level != 0 {
-            let mag = ((level as i64 * dc_step as i64) >> dq_shift) as i32;
-            levels[0] = if dc < 0 { -level } else { level };
-            dqcoeff[0] = if dc < 0 { -mag } else { mag };
-            eob = 1;
+    let ac_step = _mm256_set1_epi32(q.ac_step);
+    let ac_round = _mm256_set1_epi32(q.ac_round);
+    let ac_under = _mm256_set1_epi32(q.ac_thresh - 1);
+    // Position 0 is the DC in every scan: its own step, rounded to nearest.
+    let mut step = _mm256_insert_epi32::<0>(ac_step, q.dc_step);
+    let mut round = _mm256_insert_epi32::<0>(ac_round, q.dc_step / 2);
+    let mut under = _mm256_insert_epi32::<0>(ac_under, 0);
+    let mut over = zero;
+    let mut last = zero;
+    for p in (0..n).step_by(8) {
+        let c = _mm256_loadu_si256(coeffs.as_ptr().add(p) as *const __m256i);
+        let a = _mm256_abs_epi32(c);
+        let lp = levels.as_mut_ptr().add(p) as *mut __m256i;
+        let dp = dqcoeff.as_mut_ptr().add(p) as *mut __m256i;
+        let live = _mm256_cmpgt_epi32(a, under);
+        if _mm256_testz_si256(live, live) != 0 {
+            _mm256_storeu_si256(lp, zero);
+            _mm256_storeu_si256(dp, zero);
+        } else {
+            over = _mm256_or_si256(over, _mm256_xor_si256(_mm256_max_epu32(a, limit), limit));
+            let num = _mm256_add_epi32(_mm256_sll_epi32(a, shift), round);
+            let quot = _mm256_div_ps(_mm256_cvtepi32_ps(num), _mm256_cvtepi32_ps(step));
+            let level = _mm256_cvttps_epi32(quot);
+            let mag = _mm256_srl_epi32(_mm256_mullo_epi32(level, step), shift);
+            _mm256_storeu_si256(lp, _mm256_sign_epi32(level, c));
+            _mm256_storeu_si256(dp, _mm256_sign_epi32(mag, c));
+            let at = _mm_loadu_si128(iscan.as_ptr().add(p) as *const __m128i);
+            // Scan index + 1 where the level is non-zero.
+            let at = _mm256_sub_epi32(_mm256_cvtepu16_epi32(at), _mm256_set1_epi32(-1));
+            last = _mm256_max_epi32(
+                last,
+                _mm256_andnot_si256(_mm256_cmpeq_epi32(level, zero), at),
+            );
         }
+        (step, round, under) = (ac_step, ac_round, ac_under);
     }
-
-    // AC: chunked 64-bit masks of |c| ≥ ac_thresh, natural position order.
-    let cmp_bound = _mm256_set1_epi32((ac_thresh as i32).saturating_sub(1));
-    let mut base = 0usize;
-    while base < n {
-        let mut mask = 0u64;
-        let lanes = (n - base).min(64);
-        let mut off = 0usize;
-        while off < lanes {
-            let v = _mm256_loadu_si256(coeffs.as_ptr().add(base + off) as *const __m256i);
-            let a = _mm256_abs_epi32(v);
-            let m = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(a, cmp_bound)));
-            mask |= (m as u32 as u64) << off;
-            off += 8;
-        }
-        if base == 0 {
-            mask &= !1u64; // DC handled above
-        }
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let pos = base + bit;
-            let coeff = coeffs[pos] as i64;
-            let acoef = (coeff.unsigned_abs() << dq_shift) as i64;
-            let level = ((acoef + ac_round) / ac_step as i64) as i32;
-            if level != 0 {
-                let mag = ((level as i64 * ac_step as i64) >> dq_shift) as i32;
-                levels[pos] = if coeff < 0 { -level } else { level };
-                dqcoeff[pos] = if coeff < 0 { -mag } else { mag };
-                eob = eob.max(iscan[pos] as usize + 1);
-            }
-        }
-        base += 64;
+    if _mm256_testz_si256(over, over) == 0 {
+        return None;
     }
-    eob
+    let m = _mm_max_epi32(
+        _mm256_castsi256_si128(last),
+        _mm256_extracti128_si256::<1>(last),
+    );
+    let m = _mm_max_epi32(m, _mm_unpackhi_epi64(m, m));
+    let m = _mm_max_epi32(m, _mm_shuffle_epi32::<0x55>(m));
+    Some(_mm_cvtsi128_si32(m) as usize)
 }
 
 #[cfg(test)]
@@ -218,12 +237,38 @@ mod tests {
         *s
     }
 
-    /// The AVX2 mask-scan must produce identical (levels, dqcoeff, eob) to the
+    /// The single-precision quotient, where it is tightest: numerators one
+    /// below, at and above a multiple of the step, up to the 2^24 limit; and the
+    /// fallback past it.
+    #[test]
+    fn quotients_are_exact_to_the_limit() {
+        let (scan, _) = get_scan(0, TxType::DctDct);
+        let (mut l1, mut d1) = ([0i32; 16], [0i32; 16]);
+        let (mut l2, mut d2) = ([0i32; 16], [0i32; 16]);
+        for step in [4i32, 7, 33, 255, 1001, 1828, 21387] {
+            let top = (1 << 24) / step;
+            for k in (1..64).chain(top - 64..top + 8) {
+                let coeffs: [i32; 16] =
+                    std::array::from_fn(|i| (k + i as i32 / 3) * step + i as i32 % 3 - 1);
+                for round in [0i64, step as i64 / 2] {
+                    let thresh = (step as i64 - round).max(0);
+                    let e1 = quantize_scan_loop(
+                        &coeffs, scan, step, step, round, 0, thresh, &mut l1, &mut d1,
+                    );
+                    let e2 = quantize(&coeffs, scan, step, step, round, 0, &mut l2, &mut d2);
+                    assert_eq!((e1, l1, d1), (e2, l2, d2), "step {step} k {k}");
+                    (l1, d1) = ([0; 16], [0; 16]);
+                }
+            }
+        }
+    }
+
+    /// The AVX2 quantizer must produce identical (levels, dqcoeff, eob) to the
     /// scan-order reference loop across sizes, qindexes (thresholds), deadzone
     /// roundings, densities, and the dq_shift=1 (32×32) path.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn quantize_masked_matches_scan_loop() {
+    fn quantize_avx2_matches_scan_loop() {
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
@@ -246,29 +291,26 @@ mod tests {
                     let ac_round = ac as i64 / round_div; // nearest + deadzone
                     let ac_thresh =
                         ((ac as i64 - ac_round + ((1i64 << dq_shift) - 1)) >> dq_shift).max(0);
-                    for density in [1u64, 4, 16] {
+                    for (density, top) in [(1u64, 2000), (4, 2000), (16, 2000), (64, 65_000)] {
                         let coeffs: Vec<i32> = (0..n * n)
                             .map(|_| {
                                 if xs(&mut s) % density != 0 {
                                     0
                                 } else {
-                                    (xs(&mut s) % 4001) as i32 - 2000
+                                    (xs(&mut s) % (2 * top + 1)) as i32 - top as i32
                                 }
                             })
                             .collect();
                         let mut l1 = vec![0i32; n * n];
                         let mut d1 = vec![0i32; n * n];
-                        let mut l2 = vec![0i32; n * n];
-                        let mut d2 = vec![0i32; n * n];
+                        // Every output is written, zeroes included.
+                        let mut l2 = vec![77i32; n * n];
+                        let mut d2 = vec![77i32; n * n];
                         let e1 = quantize_scan_loop(
                             &coeffs, scan, dc, ac, ac_round, dq_shift, ac_thresh, &mut l1, &mut d1,
                         );
-                        let e2 = unsafe {
-                            quantize_masked_avx2(
-                                &coeffs, scan, dc, ac, ac_round, dq_shift, ac_thresh, &mut l2,
-                                &mut d2,
-                            )
-                        };
+                        let e2 =
+                            quantize(&coeffs, scan, dc, ac, ac_round, dq_shift, &mut l2, &mut d2);
                         assert_eq!(e1, e2, "eob {n}x{n} q{qindex} rd{round_div}");
                         assert_eq!(l1, l2, "levels {n}x{n} q{qindex}");
                         assert_eq!(d1, d2, "dqcoeff {n}x{n} q{qindex}");

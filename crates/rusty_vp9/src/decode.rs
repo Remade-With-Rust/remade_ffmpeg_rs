@@ -21,7 +21,7 @@ use crate::block::{
 use crate::geom_tables::{
     B_HEIGHT_LOG2, B_WIDTH_LOG2, MAX_TXSIZE, SIZE_GROUP, TX_MODE_TO_BIGGEST_TX,
 };
-use crate::inter::{predict_block, scaled_predict_block, RefPlane};
+use crate::inter::{predict_block_inline, scaled_predict_block, RefPlane};
 use crate::mv::{find_mv_refs, get_mode_context, lower_mv_precision, read_mv, MvRef};
 
 /// `vp9_inter_mode_tree` — leaves are `-INTER_OFFSET(mode)`; result + NEARESTMV.
@@ -36,7 +36,7 @@ use crate::prob_tables::{
 };
 use crate::prof::{dprof, S as DS};
 use crate::quant::Dequant;
-use crate::token::{decode_coefs, get_scan};
+use crate::token::{decode_coefs, get_scan_steps};
 use crate::transform::{
     inverse_transform_add_rows, inverse_transform_dc_add, inverse_wht_add, TxType,
     INTRA_MODE_TO_TX_TYPE,
@@ -417,8 +417,20 @@ pub(crate) fn clamp_mv_umv(
     let spel_bottom = spel_top - 16;
     let sx = 1 << (1 - ss_x);
     let sy = 1 << (1 - ss_y);
-    let row = (mv.0 * sy).clamp(edges.2 * sy - spel_top, edges.3 * sy + spel_bottom);
-    let col = (mv.1 * sx).clamp(edges.0 * sx - spel_left, edges.1 * sx + spel_right);
+    // Not `clamp`, which panics on crossed bounds: the encoder scores 8x8 parts of
+    // a block against the block's own edges, and those cross when it hangs far
+    // below a short frame. The upper bound then wins, as in libvpx.
+    let within = |v: i32, lo: i32, hi: i32| v.max(lo).min(hi);
+    let row = within(
+        mv.0 * sy,
+        edges.2 * sy - spel_top,
+        edges.3 * sy + spel_bottom,
+    );
+    let col = within(
+        mv.1 * sx,
+        edges.0 * sx - spel_left,
+        edges.1 * sx + spel_right,
+    );
     (row, col)
 }
 
@@ -1240,10 +1252,8 @@ pub struct RefFrame {
     /// Per-plane visible width/height in pixels.
     pub w: [usize; 3],
     pub h: [usize; 3],
-    // Used by inter motion compensation (chroma MV scaling).
-    #[allow(dead_code)]
+    /// Chroma subsampling shifts.
     pub ss_x: usize,
-    #[allow(dead_code)]
     pub ss_y: usize,
     /// Bit depth (8/10/12) — drives the output sample width.
     pub bit_depth: u32,
@@ -1321,7 +1331,17 @@ pub fn decode_frame(
         DS::Header,
         parse_compressed_header(&data[start..end], h, pre_fc)
     )?;
-    let _ = refs;
+    // A reference in another sample format cannot be predicted from (libvpx:
+    // "Referenced frame has incompatible color format").
+    if refs.iter().flatten().any(|r| {
+        r.bit_depth != h.bit_depth.max(8)
+            || r.ss_x != h.subsampling_x as usize
+            || r.ss_y != h.subsampling_y as usize
+    }) {
+        return Err(crate::Error::invalid(
+            "vp9: reference frame has an incompatible colour format",
+        ));
+    }
 
     let seg = Seg::from_header(h);
     // Per-segment dequantizers (the segment's quantizer index drives dc/ac).
@@ -1668,10 +1688,9 @@ impl Reconstructor {
         // Store the mode info across all covered mi cells (for neighbour lookup).
         let x_mis = bw.min(self.mi_cols - mi_col);
         let y_mis = bh.min(self.mi_rows - mi_row);
-        for y in 0..y_mis {
-            for x in 0..x_mis {
-                self.mi[(mi_row + y) * self.mi_cols + mi_col + x] = mi;
-            }
+        let first = mi_row * self.mi_cols + mi_col;
+        for row in self.mi[first..].chunks_mut(self.mi_cols).take(y_mis) {
+            row[..x_mis].fill(mi);
         }
 
         for plane in 0..3 {
@@ -2247,39 +2266,21 @@ impl Reconstructor {
                 for y in 0..n4_h {
                     for x in 0..n4_w {
                         let mv = average_split_mvs(mi, r, i, ss_x, ss_y);
-                        self.mc_one(
-                            plane,
-                            frame,
-                            mv,
-                            base_x + x * 4,
-                            base_y + y * 4,
-                            4,
-                            4,
-                            bw,
-                            bh,
-                            ss_x,
-                            ss_y,
-                            edges,
-                            mi.interp_filter,
-                            avg,
-                        );
+                        let mv_q4 = clamp_mv_umv(mv, bw, bh, ss_x, ss_y, edges);
+                        let at = (base_x + x * 4, base_y + y * 4);
+                        self.mc_one(plane, frame, mv_q4, at, (4, 4), mi.interp_filter, avg);
                         i += 1;
                     }
                 }
             } else {
+                let mv_q4 = clamp_mv_umv(mi.mv[r], bw, bh, ss_x, ss_y, edges);
+                let size = (n4_w * 4, n4_h * 4);
                 self.mc_one(
                     plane,
                     frame,
-                    mi.mv[r],
-                    base_x,
-                    base_y,
-                    n4_w * 4,
-                    n4_h * 4,
-                    bw,
-                    bh,
-                    ss_x,
-                    ss_y,
-                    edges,
+                    mv_q4,
+                    (base_x, base_y),
+                    size,
                     mi.interp_filter,
                     avg,
                 );
@@ -2287,29 +2288,24 @@ impl Reconstructor {
         }
     }
 
+    /// Predict one block of `plane` from one reference, by a motion vector
+    /// already clamped and in 1/16 sample units.
     #[allow(clippy::too_many_arguments)]
     fn mc_one(
         &mut self,
         plane: usize,
         frame: i8,
-        mv: Mv,
-        dst_x: usize,
-        dst_y: usize,
-        w: usize,
-        h: usize,
-        bw: i32,
-        bh: i32,
-        ss_x: usize,
-        ss_y: usize,
-        edges: (i32, i32, i32, i32),
+        mv_q4: (i32, i32),
+        (dst_x, dst_y): (usize, usize),
+        (w, h): (usize, usize),
         filter: u8,
         avg: bool,
     ) {
-        let rf = match self.refs[(frame - LAST_FRAME) as usize].clone() {
-            Some(rf) => rf,
-            None => return, // missing reference (corrupt stream)
+        // Borrowed, not cloned: the reference count is an atomic, twice a block.
+        let Some(rf) = self.refs[(frame - LAST_FRAME) as usize].as_deref() else {
+            return; // missing reference (corrupt stream)
         };
-        let mv_q4 = clamp_mv_umv(mv, bw, bh, ss_x, ss_y, edges);
+        let (ss_x, ss_y) = (self.planes[plane].ss_x, self.planes[plane].ss_y);
         let stride = self.planes[plane].stride;
         let refp = RefPlane {
             buf: &rf.planes[plane],
@@ -2366,7 +2362,7 @@ impl Reconstructor {
             let by = dst_y as i32 + (mv_q4.0 >> 4);
             let subpel_x = (mv_q4.1 & 15) as usize;
             let subpel_y = (mv_q4.0 & 15) as usize;
-            predict_block(
+            predict_block_inline(
                 &refp,
                 bx,
                 by,
@@ -2406,13 +2402,23 @@ impl Reconstructor {
         // set_plane_n4) — for sub-8×8 this differs from num_4x4[bsize].
         let n4_w = (1usize << bwl) >> ss_x;
         let n4_h = (1usize << bhl) >> ss_y;
+        let above0 = (mi_col * 2) >> ss_x; // 4×4 column in the above-context array
+        let left0 = ((mi_row * 2) & 15) >> ss_y;
+        if mi.skip {
+            // No residual: clear the block's entropy context in one go. (Units
+            // past the frame edge are zero already, and stay so.)
+            self.above_ctx[plane][above0..above0 + n4_w].fill(0);
+            self.left_ctx[plane][left0..left0 + n4_h].fill(0);
+            if mi.is_inter {
+                return Ok(());
+            }
+        }
+
         let tx_size = if plane == 0 {
             mi.tx_size as usize
         } else {
             uv_tx_size(bsize, mi.tx_size as usize, ss_x, ss_y)
         };
-        let step = 1usize << tx_size;
-
         // Frame-edge clipping of the transform-block grid (libvpx max_blocks_*).
         let bw_mi = 1usize << (bwl - 1); // mi-unit width of the block
         let bh_mi = 1usize << (bhl - 1);
@@ -2430,39 +2436,53 @@ impl Reconstructor {
         } else {
             (n4_h as i32 + (mb_to_bottom >> (5 + ss_y))).max(0) as usize
         };
+        let sid = mi.segment_id as usize;
+        let grid = TxGrid {
+            plane,
+            tx_size,
+            n4_w,
+            max_w,
+            max_h,
+            base_x: (mi_col * MI_SIZE) >> ss_x,
+            base_y: (mi_row * MI_SIZE) >> ss_y,
+            above0,
+            left0,
+            has_above: mi_row > 0,
+            has_left: mi_col > self.tile_col_start,
+            mb_to_right,
+            mb_to_bottom,
+            is_inter: mi.is_inter,
+            dq: if plane == 0 {
+                self.dq_y[sid]
+            } else {
+                self.dq_uv[sid]
+            },
+        };
 
-        let above_some = self.above_mi(mi_row, mi_col).is_some();
-        let left_some = self.left_mi(mi_row, mi_col).is_some();
-
-        // Plane pixel origin of this coding block.
-        let base_x = (mi_col * MI_SIZE) >> ss_x;
-        let base_y = (mi_row * MI_SIZE) >> ss_y;
-        let above_col0 = (mi_col * 2) >> ss_x; // 4×4 column in the above-context array
-        let left_row0 = ((mi_row * 2) & 15) >> ss_y;
-
+        let step = 1usize << tx_size;
+        // Only ≤16×16 intra luma uses the mode-derived hybrid transform.
+        let hybrid = !(mi.is_inter || self.lossless || plane != 0 || tx_size == 3);
         let mut row = 0;
         while row < max_h {
             let mut col = 0;
             while col < max_w {
-                self.reconstruct_tx_block(
-                    b,
-                    mi,
-                    plane,
-                    tx_size,
-                    n4_w,
-                    row,
-                    col,
-                    base_x,
-                    base_y,
-                    above_col0,
-                    left_row0,
-                    above_some,
-                    left_some,
-                    max_w,
-                    max_h,
-                    mb_to_right,
-                    mb_to_bottom,
-                )?;
+                let mut tx_type = TxType::DctDct;
+                if !mi.is_inter {
+                    let mode = if plane != 0 {
+                        mi.uv_mode
+                    } else if (mi.sb_type as usize) < BLOCK_8X8 {
+                        mi.bmi[(row << 1) + col]
+                    } else {
+                        mi.mode
+                    };
+                    self.intra_tx_block(&grid, mode, row, col);
+                    if hybrid {
+                        tx_type = INTRA_MODE_TO_TX_TYPE[mode as usize];
+                    }
+                }
+                if !mi.skip {
+                    self.residual_tx_block(b, &grid, tx_type, row, col);
+                }
                 col += step;
             }
             row += step;
@@ -2470,30 +2490,12 @@ impl Reconstructor {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn reconstruct_tx_block(
-        &mut self,
-        b: &mut BoolDecoder,
-        mi: &ModeInfo,
-        plane: usize,
-        tx_size: usize,
-        n4_w: usize,
-        row: usize,
-        col: usize,
-        base_x: usize,
-        base_y: usize,
-        above_col0: usize,
-        left_row0: usize,
-        above_some: bool,
-        left_some: bool,
-        max_w: usize,
-        max_h: usize,
-        mb_to_right: i32,
-        mb_to_bottom: i32,
-    ) -> crate::Result<()> {
-        let txw = 1usize << tx_size; // 4×4 units
-        let bs = 4usize << tx_size; // pixels
-        let stride = self.planes[plane].stride;
+    /// Intra-predict the transform block at (`row`, `col`), in 4×4 units.
+    fn intra_tx_block(&mut self, g: &TxGrid, mode: u8, row: usize, col: usize) {
+        let _p = crate::prof::Scope::new(DS::IntraPred);
+        let bs = 4usize << g.tx_size;
+        let plane = &mut self.planes[g.plane];
+        let stride = plane.stride;
         // Intra edge construction must see the *coded* plane extent — the mi grid
         // rounded up to 8 px, subsampled — not the display size. libvpx reads
         // reconstructed neighbour pixels up to mi_cols*8 / mi_rows*8, and the
@@ -2501,102 +2503,63 @@ impl Reconstructor {
         // display height here replicated the bottom coded rows (e.g. rows 230-231
         // of a 230-tall frame) instead of reading the reconstructed left/above
         // neighbours, corrupting intra blocks in the last (partial) mi row.
-        let fw = ((self.mi_cols * 8) >> self.planes[plane].ss_x) as i32;
-        let fh = ((self.mi_rows * 8) >> self.planes[plane].ss_y) as i32;
+        let fw = ((self.mi_cols * 8) >> plane.ss_x) as i32;
+        let fh = ((self.mi_rows * 8) >> plane.ss_y) as i32;
+        let (x0, y0) = (g.base_x + col * 4, g.base_y + row * 4);
+        let up_avail = row > 0 || g.has_above;
+        let left_avail = col > 0 || g.has_left;
+        let mut above_buf = [0u16; 1 + 64];
+        let mut left_buf = [0u16; 32];
+        build_intra_edges(
+            mode,
+            bs,
+            up_avail,
+            left_avail,
+            col + (1 << g.tx_size) < g.n4_w,
+            &plane.buf,
+            stride,
+            fw,
+            fh,
+            x0 as i32,
+            y0 as i32,
+            g.mb_to_right,
+            g.mb_to_bottom,
+            &mut above_buf,
+            &mut left_buf,
+            self.max_px,
+        );
+        predict(
+            &mut plane.buf[y0 * stride + x0..],
+            stride,
+            mode,
+            bs,
+            &above_buf,
+            &left_buf,
+            left_avail,
+            up_avail,
+            self.max_px,
+        );
+    }
 
-        let x0 = base_x + col * 4;
-        let y0 = base_y + row * 4;
-        let dst_off = y0 * stride + x0;
-
-        // Intra prediction (inter blocks are already motion-compensated).
-        let mut intra_mode = 0u8;
-        if !mi.is_inter {
-            let mode = if plane == 0 {
-                if (mi.sb_type as usize) < BLOCK_8X8 {
-                    mi.bmi[(row << 1) + col]
-                } else {
-                    mi.mode
-                }
-            } else {
-                mi.uv_mode
-            };
-            intra_mode = mode;
-            let up_avail = row > 0 || above_some;
-            let left_avail = col > 0 || left_some;
-            let right_avail = (col + txw) < n4_w;
-            let mut above_buf = [0u16; 1 + 64];
-            let mut left_buf = [0u16; 32];
-            let _p = crate::prof::Scope::new(DS::IntraPred);
-            build_intra_edges(
-                mode,
-                bs,
-                up_avail,
-                left_avail,
-                right_avail,
-                &self.planes[plane].buf,
-                stride,
-                fw,
-                fh,
-                x0 as i32,
-                y0 as i32,
-                mb_to_right,
-                mb_to_bottom,
-                &mut above_buf,
-                &mut left_buf,
-                self.max_px,
-            );
-            predict(
-                &mut self.planes[plane].buf[dst_off..],
-                stride,
-                mode,
-                bs,
-                &above_buf,
-                &left_buf,
-                left_avail,
-                up_avail,
-                self.max_px,
-            );
-        }
-
-        let inframe_w = (max_w - col).min(txw);
-        let inframe_h = (max_h - row).min(txw);
-
-        if mi.skip {
-            // Skipped: no residual; clear the entropy context for this block.
-            self.set_ctx(
-                plane,
-                above_col0 + col,
-                left_row0 + row,
-                txw,
-                txw,
-                inframe_w,
-                inframe_h,
-                false,
-            );
-            return Ok(());
-        }
-
-        // Token decode + dequant. Inter / lossless / chroma / 32×32 use DCT_DCT;
-        // only ≤16×16 intra luma uses the mode-derived hybrid transform.
-        let tx_type = if mi.is_inter || self.lossless || plane != 0 || tx_size == 3 {
-            TxType::DctDct
-        } else {
-            INTRA_MODE_TO_TX_TYPE[intra_mode as usize]
-        };
-        let (scan, nb) = get_scan(tx_size, tx_type);
-        let sid = mi.segment_id as usize;
-        let dq = if plane == 0 {
-            self.dq_y[sid]
-        } else {
-            self.dq_uv[sid]
-        };
-
-        let act = self.above_ctx_val(plane, above_col0 + col, txw);
-        let lct = self.left_ctx_val(plane, left_row0 + row, txw);
-        let ctx0 = (act + lct) as usize;
+    /// Decode the coefficients of the transform block at (`row`, `col`) and add
+    /// its residual to the prediction.
+    fn residual_tx_block(
+        &mut self,
+        b: &mut BoolDecoder,
+        g: &TxGrid,
+        tx_type: TxType,
+        row: usize,
+        col: usize,
+    ) {
+        let (plane, tx_size) = (g.plane, g.tx_size);
+        let txw = 1usize << tx_size; // 4×4 units
+        let bs = 4usize << tx_size; // pixels
+        let above = &mut self.above_ctx[plane][g.above0 + col..][..txw];
+        let left = &mut self.left_ctx[plane][g.left0 + row..][..txw];
+        let ctx0 = ctx_any(above) + ctx_any(left);
 
         let pt = plane.min(1);
-        let rt = mi.is_inter as usize;
+        let rt = g.is_inter as usize;
         let bd_bits = (self.max_px as u32 + 1).trailing_zeros();
         let (eob, max_row) = dprof!(
             DS::Detokenize,
@@ -2604,9 +2567,8 @@ impl Reconstructor {
                 b,
                 &self.fc.coef_probs[tx_size][pt][rt],
                 tx_size,
-                scan,
-                nb,
-                dq,
+                get_scan_steps(tx_size, tx_type),
+                g.dq,
                 ctx0,
                 &mut self.dqcoeff,
                 &mut self.token_cache,
@@ -2615,77 +2577,94 @@ impl Reconstructor {
                 bd_bits,
             )
         );
-
-        self.set_ctx(
-            plane,
-            above_col0 + col,
-            left_row0 + row,
-            txw,
-            txw,
-            inframe_w,
-            inframe_h,
-            eob > 0,
-        );
-
-        if eob > 0 {
-            let _p = crate::prof::Scope::new(DS::InvTxAdd);
-            let dst = &mut self.planes[plane].buf[dst_off..];
-            if self.lossless {
-                inverse_wht_add(&self.dqcoeff, dst, stride, self.max_px);
-            } else if eob == 1 && tx_type == TxType::DctDct {
-                // DC-only: a single flat offset (bit-exact O(1) path).
-                inverse_transform_dc_add(self.dqcoeff[0], bs, dst, stride, self.max_px);
-            } else {
-                // Sparse-EOB: only rows 0..=max_row hold non-zero coefficients.
-                inverse_transform_add_rows(
-                    &self.dqcoeff,
-                    bs,
-                    tx_type,
-                    dst,
-                    stride,
-                    self.max_px,
-                    max_row + 1,
-                );
-            }
-            // Restore the all-zero buffer `decode_coefs` expects, touching only
-            // the rows that can hold a coefficient. A block with EOB 0 — most
-            // blocks at ordinary bitrates — skips this entirely.
-            self.dqcoeff[..bs * (max_row + 1)].fill(0);
+        // The entropy context for the neighbours: trimmed to the units inside
+        // the frame (libvpx ctx_shift), so those outside stay zero.
+        ctx_set(above, g.max_w - col, eob > 0);
+        ctx_set(left, g.max_h - row, eob > 0);
+        if eob == 0 {
+            return;
         }
-        Ok(())
-    }
 
-    fn above_ctx_val(&self, plane: usize, idx: usize, txw: usize) -> u8 {
-        self.above_ctx[plane][idx..idx + txw]
-            .iter()
-            .any(|&v| v != 0) as u8
+        let _p = crate::prof::Scope::new(DS::InvTxAdd);
+        let stride = self.planes[plane].stride;
+        let dst_off = (g.base_y + row * 4) * stride + g.base_x + col * 4;
+        let dst = &mut self.planes[plane].buf[dst_off..];
+        if self.lossless {
+            inverse_wht_add(&self.dqcoeff, dst, stride, self.max_px);
+        } else if eob == 1 && tx_type == TxType::DctDct {
+            // DC-only: a single flat offset (bit-exact O(1) path).
+            inverse_transform_dc_add(self.dqcoeff[0], bs, dst, stride, self.max_px);
+            self.dqcoeff[0] = 0;
+            return;
+        } else {
+            // Sparse-EOB: only rows 0..=max_row hold non-zero coefficients.
+            inverse_transform_add_rows(
+                &self.dqcoeff,
+                bs,
+                tx_type,
+                dst,
+                stride,
+                self.max_px,
+                max_row + 1,
+            );
+        }
+        // Restore the all-zero buffer `decode_coefs` expects, touching only
+        // the rows that can hold a coefficient. A block with EOB 0 — most
+        // blocks at ordinary bitrates — skips this entirely.
+        self.dqcoeff[..bs * (max_row + 1)].fill(0);
     }
-    fn left_ctx_val(&self, plane: usize, idx: usize, txh: usize) -> u8 {
-        self.left_ctx[plane][idx..idx + txh].iter().any(|&v| v != 0) as u8
-    }
+}
 
-    /// Write the above/left entropy context for a decoded transform block.
-    /// The above row is trimmed to the in-frame columns and the left column to
-    /// the in-frame rows (libvpx ctx_shift) so out-of-frame units stay zero.
-    #[allow(clippy::too_many_arguments)]
-    fn set_ctx(
-        &mut self,
-        plane: usize,
-        above_idx: usize,
-        left_idx: usize,
-        txw: usize,
-        txh: usize,
-        inframe_w: usize,
-        inframe_h: usize,
-        nonzero: bool,
-    ) {
-        let v = nonzero as u8;
-        for i in 0..txw {
-            self.above_ctx[plane][above_idx + i] = if i < inframe_w { v } else { 0 };
-        }
-        for i in 0..txh {
-            self.left_ctx[plane][left_idx + i] = if i < inframe_h { v } else { 0 };
-        }
+/// What the transform blocks of one plane of a coding block have in common.
+struct TxGrid {
+    plane: usize,
+    tx_size: usize,
+    /// Width of the block, and the part of it inside the frame, in 4×4 units.
+    n4_w: usize,
+    max_w: usize,
+    max_h: usize,
+    /// Plane pixel origin.
+    base_x: usize,
+    base_y: usize,
+    /// Origin in the above / left entropy contexts.
+    above0: usize,
+    left0: usize,
+    has_above: bool,
+    has_left: bool,
+    mb_to_right: i32,
+    mb_to_bottom: i32,
+    is_inter: bool,
+    /// DC and AC dequantizers.
+    dq: (i32, i32),
+}
+
+/// 1 if any unit of a transform block's context is set. One load for each of
+/// the four sizes (1, 2, 4 or 8 units).
+#[inline(always)]
+fn ctx_any(c: &[u8]) -> usize {
+    let any = match *c {
+        [a] => a != 0,
+        [a, b] => u16::from_ne_bytes([a, b]) != 0,
+        [a, b, c, d] => u32::from_ne_bytes([a, b, c, d]) != 0,
+        _ => c.iter().any(|&v| v != 0),
+    };
+    any as usize
+}
+
+/// Set a transform block's context, of which `inside` units are in the frame.
+#[inline(always)]
+fn ctx_set(c: &mut [u8], inside: usize, nonzero: bool) {
+    let v = nonzero as u8;
+    if inside < c.len() {
+        c[..inside].fill(v);
+        c[inside..].fill(0);
+        return;
+    }
+    match c {
+        [a] => *a = v,
+        [a, b] => [*a, *b] = [v; 2],
+        [a, b, c, d] => [*a, *b, *c, *d] = [v; 4],
+        _ => c.fill(v),
     }
 }
 

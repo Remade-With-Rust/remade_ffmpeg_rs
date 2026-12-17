@@ -504,6 +504,62 @@ fn to_coded(plane: &[u8], stride: usize, dw: usize, dh: usize, cw: usize, ch: us
 
 #[cfg(test)]
 mod to_coded_tests {
+    /// Lookahead over frames of every small size: an ALT-REF group filters
+    /// and searches whole superblocks, and must not read past a short frame.
+    #[test]
+    fn lookahead_takes_every_small_size() {
+        for (w, h) in (8..=136usize)
+            .step_by(12)
+            .flat_map(|w| (8..=136).step_by(8).map(move |h| (w, h)))
+        {
+            let mut enc = super::Vp9Encoder::default();
+            enc.configure(&super::Vp9EncoderConfig {
+                crf: Some(40),
+                speed: Some([0, 3, 6][(w + h) / 4 % 3]),
+                lag: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+            let px = |x: usize, y: usize, t: usize| {
+                let (x, y) = ((x + 5 * t) as f64, (y + 3 * t) as f64);
+                (128.0 + 60.0 * (x / 9.0).sin() + 50.0 * (y / 7.0).cos()) as u8
+            };
+            let mut packets = Vec::new();
+            for t in 0..4 {
+                let y: Vec<u8> = (0..w * h).map(|i| px(i % w, i / w, t)).collect();
+                let c = vec![128u8; w.div_ceil(2) * h.div_ceil(2)];
+                let strides = [w, w.div_ceil(2), w.div_ceil(2)];
+                enc.push_frame([&y, &c, &c], strides, w as u32, h as u32)
+                    .unwrap();
+            }
+            enc.flush();
+            while let Ok(p) = enc.next_packet() {
+                packets.push(p.data);
+            }
+            let mut dec = crate::Vp9Decoder::new();
+            let mut shown = 0;
+            for p in &packets {
+                dec.push(p, None).unwrap();
+                while let Ok(f) = dec.next_frame() {
+                    // Close to the source: what was coded is what was meant.
+                    let err: u64 = (0..w * h)
+                        .map(|i| {
+                            f.planes[0][i / w * f.strides[0] + i % w].abs_diff(px(
+                                i % w,
+                                i / w,
+                                shown,
+                            ))
+                        })
+                        .map(|d| d as u64 * d as u64)
+                        .sum();
+                    assert!(err < 60 * (w * h) as u64, "{w}x{h} frame {shown} err {err}");
+                    shown += 1;
+                }
+            }
+            assert_eq!(shown, 4, "{w}x{h}");
+        }
+    }
+
     use super::to_coded;
 
     /// Against the per-sample definition, with and without padding on each axis.
