@@ -36,25 +36,22 @@ pub fn vorbis_window(blocksize: usize) -> Vec<f32> {
     w
 }
 
-/// The short blocksize used for the long-block transition ramps (Vorbis mode-0 / `blocksize_0`).
-pub const BS0: usize = 256;
-
 /// Block-switching Vorbis window of size `n`, matched to lewton's decode windowing. A long block
-/// (`n = 2048`) adjacent to a short one gets a *narrow* (`BS0/2`) transition ramp on that side
-/// instead of the full `n/2` ramp; short blocks (`n = 256`) are always symmetric. `prev_long` /
+/// adjacent to a short one gets a *narrow* (`short/2`) transition ramp on that side
+/// instead of the full `n/2` ramp; short blocks (`n = short`) are always symmetric. `prev_long` /
 /// `next_long` are the neighbour block sizes. The ramp regions are lewton's `left/right_win_*`:
-/// full side → `[0, n/2)` / `[n/2, n)`; transition side → `[(n∓BS0)/4, (n±BS0)/4)` centred on
+/// full side → `[0, n/2)` / `[n/2, n)`; transition side → `[(n∓short)/4, (n±short)/4)` centred on
 /// `n/4` / `3n/4`. The analysis window here is the same as the synthesis window (Princen–Bradley).
-pub fn vorbis_window_bs(n: usize, prev_long: bool, next_long: bool) -> Vec<f32> {
+pub fn vorbis_window_bs(n: usize, short: usize, prev_long: bool, next_long: bool) -> Vec<f32> {
     let (lws, lwe) = if prev_long {
         (0, n / 2)
     } else {
-        ((n - BS0) / 4, (n + BS0) / 4)
+        ((n - short) / 4, (n + short) / 4)
     };
     let (rws, rwe) = if next_long {
         (n / 2, n)
     } else {
-        ((3 * n - BS0) / 4, (3 * n + BS0) / 4)
+        ((3 * n - short) / 4, (3 * n + short) / 4)
     };
     let lslope = window_slope(lwe - lws);
     let rslope = window_slope(rwe - rws);
@@ -71,26 +68,42 @@ pub fn vorbis_window_bs(n: usize, prev_long: bool, next_long: bool) -> Vec<f32> 
     w
 }
 
+/// The place of a block size in a table of what is computed once for each that the encoder uses.
+fn kept_at(n: usize) -> Option<usize> {
+    [256, 512, 1024, 2048].iter().position(|&kept| kept == n)
+}
+
 /// [`vorbis_window_bs`], computed once per shape for the block sizes the encoder uses.
-pub(crate) fn window_for(n: usize, prev_long: bool, next_long: bool) -> Cow<'static, [f32]> {
-    static LONG: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
-    static SHORT: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
-    let kept = match n {
-        2048 => &LONG,
-        BS0 => &SHORT,
-        _ => return Cow::Owned(vorbis_window_bs(n, prev_long, next_long)),
-    };
-    let shape = usize::from(prev_long) * 2 + usize::from(next_long);
-    Cow::Borrowed(kept[shape].get_or_init(|| vorbis_window_bs(n, prev_long, next_long)))
+pub(crate) fn window_for(
+    n: usize,
+    short: usize,
+    prev_long: bool,
+    next_long: bool,
+) -> Cow<'static, [f32]> {
+    static KEPT: [[OnceLock<Vec<f32>>; 4]; 4] = [const { [const { OnceLock::new() }; 4] }; 4];
+    let window = || vorbis_window_bs(n, short, prev_long, next_long);
+    // Blocks of 2048 go with ones of 256, and all the others with ones of 512 or their own size.
+    let usual = short == if n == 2048 { 256 } else { n.min(512) };
+    match kept_at(n).filter(|_| usual) {
+        Some(size) => {
+            let shape = usize::from(prev_long) * 2 + usize::from(next_long);
+            Cow::Borrowed(KEPT[size][shape].get_or_init(window))
+        }
+        None => Cow::Owned(window()),
+    }
 }
 
 /// Lewton's per-block window regions `(left_win_start, right_win_start)` for size `n`. The decoder
 /// emits `right_win_start − left_win_start` PCM samples per block, so these drive the encoder's
 /// output cursor + read position (block reads `n` samples starting `left_win_start` before its
 /// first output sample).
-pub fn window_bounds(n: usize, prev_long: bool, next_long: bool) -> (usize, usize) {
-    let lws = if prev_long { 0 } else { (n - BS0) / 4 };
-    let rws = if next_long { n / 2 } else { (3 * n - BS0) / 4 };
+pub fn window_bounds(n: usize, short: usize, prev_long: bool, next_long: bool) -> (usize, usize) {
+    let lws = if prev_long { 0 } else { (n - short) / 4 };
+    let rws = if next_long {
+        n / 2
+    } else {
+        (3 * n - short) / 4
+    };
     (lws, rws)
 }
 
@@ -179,16 +192,11 @@ impl MdctTwiddles {
     }
 }
 
-/// The Vorbis block sizes (2048 long, 256 short) get cached twiddles; any other size (tests)
-/// builds a fresh set on demand.
+/// The block sizes the encoder uses get cached twiddles; any other size (tests) builds a fresh set
+/// on demand.
 fn mdct_twiddles(n: usize) -> Option<&'static MdctTwiddles> {
-    static LONG: OnceLock<MdctTwiddles> = OnceLock::new();
-    static SHORT: OnceLock<MdctTwiddles> = OnceLock::new();
-    match n {
-        2048 => Some(LONG.get_or_init(|| MdctTwiddles::build(2048))),
-        256 => Some(SHORT.get_or_init(|| MdctTwiddles::build(256))),
-        _ => None,
-    }
+    static KEPT: [OnceLock<MdctTwiddles>; 4] = [const { OnceLock::new() }; 4];
+    kept_at(n).map(|size| KEPT[size].get_or_init(|| MdctTwiddles::build(n)))
 }
 
 /// Forward MDCT (O(N log N)): `blocksize` windowed samples → `blocksize/2` coefficients, matched
@@ -604,7 +612,7 @@ mod tests {
     /// The four-lane transform against the plain one, bit for bit, zeros of both signs included.
     #[test]
     fn transform_matches_plain() {
-        for n in [64usize, 128, 256, 1024, 2048, 4096] {
+        for n in [64usize, 128, 256, 512, 1024, 2048, 4096] {
             for coded in [n, n / 3, 1, 0] {
                 let xw: Vec<f32> = (0..n)
                     .map(|i| match (i * 7919 + 13) % 1009 {
@@ -664,7 +672,7 @@ mod tests {
         let mut out = vec![0.0f32; total + 4096];
         let mut cursor: i64 = 0;
         for &(n, pl, nl) in &seq {
-            let (lws, rws) = window_bounds(n, pl, nl);
+            let (lws, rws) = window_bounds(n, 256, pl, nl);
             let pos = cursor - lws as i64;
             let mut block = vec![0.0f32; n];
             for (i, b) in block.iter_mut().enumerate() {
@@ -673,7 +681,7 @@ mod tests {
                     *b = signal[s as usize];
                 }
             }
-            let w = vorbis_window_bs(n, pl, nl);
+            let w = vorbis_window_bs(n, 256, pl, nl);
             apply_window(&mut block, &w);
             let coeffs = mdct_forward(&block);
             let mut y = imdct_lewton(&coeffs);

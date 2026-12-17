@@ -30,7 +30,7 @@ impl Packet<'_> {
     }
 }
 
-/// Every `(book, entry)` in `packets`, which are a stream's with blocks of 256 and 2048.
+/// Every `(book, entry)` in `packets`, a stream's.
 pub fn entries(setup: &SetupTables, packets: &[Vec<u8>]) -> Vec<(usize, usize)> {
     let codes: Vec<HashMap<(u8, u32), usize>> = setup
         .codebooks
@@ -49,10 +49,15 @@ pub fn entries(setup: &SetupTables, packets: &[Vec<u8>]) -> Vec<(usize, usize)> 
             entry
         };
         packet.read(1);
-        let mode = &setup.modes[packet.read((setup.modes.len() - 1).ilog2() + 1) as usize];
+        let mode =
+            &setup.modes[packet.read(setup.modes.len().next_power_of_two().ilog2()) as usize];
         packet.read(if mode.blockflag { 2 } else { 0 });
         let mapping = &setup.mappings[usize::from(mode.mapping)];
-        let lines = if mode.blockflag { 1024 } else { 128 } * mapping.mux.len();
+        let size = match mode.blockflag {
+            true => setup.sizes.long,
+            false => setup.sizes.short,
+        };
+        let lines = size / 2 * mapping.mux.len();
         let mut silent = true;
         for &submap in &mapping.mux {
             let floor = usize::from(mapping.submap_floors[usize::from(submap)]);

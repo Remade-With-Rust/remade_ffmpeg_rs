@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.3.0...rusty_vorbis-v0.4.0) - 2026-12-17
+
+### Improved
+
+- **Every sample rate has settings that suit it.** For the PEAQ score libvorbis has at `-q 3`,
+  the encoder needs this multiple of its bitrate, before and now (mono, stereo):
+  - 8 kHz: 1.17, 0.99; now 0.98, 0.97
+  - 16 kHz: 1.31, 1.48; now 1.03, 1.05
+  - 32 kHz: 1.13, 1.27; now 1.00, 1.11
+  - 96 kHz: 1.29, 1.71; now 0.98, 1.17
+- Below 20 kHz there are shorter blocks, and codebooks for them.
+- At 48 kHz and above, sound over 20 kHz is not coded. At 32 kHz and below, nothing is cut off;
+  everything over 86% of the range was.
+- At low `-q`, high speech sounds are kept at low sample rates. They were treated as if they were
+  as hard to hear as 22 kHz.
+
+Files at 44.1 kHz are the same as before, byte for byte.
+
+### Changed
+
+- At 8 to 20 kHz and above 64 kHz, `-q` gives about the bitrate it does in libvorbis.
+- `mdct::vorbis_window_bs` and `mdct::window_bounds` take the size of a short block; `mdct::BS0`
+  is gone. `setup::SetupTables` has a new field, `sizes`, and `BlockSizes` is new.
+
 ## [0.3.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_vorbis-v0.2.0...rusty_vorbis-v0.3.0) - 2026-12-17
 
 ### Added

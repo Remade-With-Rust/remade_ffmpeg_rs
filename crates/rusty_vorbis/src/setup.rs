@@ -11,6 +11,7 @@
 
 use std::sync::OnceLock;
 
+use crate::profile::BlockSizes;
 use crate::{Error, Result};
 
 /// The embedded stereo / 44.1 kHz setup (packet 3), emitted verbatim + parsed: libvorbis's for q4,
@@ -19,6 +20,14 @@ pub const SETUP_Q4_STEREO: &[u8] = include_bytes!("setup_q4_stereo.bin");
 
 /// The same for mono.
 pub const SETUP_MONO: &[u8] = include_bytes!("setup_mono.bin");
+
+/// For 15 to 20 kHz, with blocks of 512 and 1024: libvorbis's for 16 kHz, refitted likewise.
+pub const SETUP_MIDDLE_STEREO: &[u8] = include_bytes!("setup_middle_stereo.bin");
+pub const SETUP_MIDDLE_MONO: &[u8] = include_bytes!("setup_middle_mono.bin");
+
+/// For less than 15 kHz, with blocks of 512 only: libvorbis's for 8 kHz, refitted likewise.
+pub const SETUP_LOW_STEREO: &[u8] = include_bytes!("setup_low_stereo.bin");
+pub const SETUP_LOW_MONO: &[u8] = include_bytes!("setup_low_mono.bin");
 
 // ---------------------------------------------------------------------------
 // Primitives (mirrors of lewton's decoder helpers)
@@ -831,6 +840,8 @@ pub struct Residue {
     pub residue_type: u8,
     pub begin: u32,
     pub end: u32,
+    /// Where `end` is in the header, in bits from the end of its prefix.
+    end_at: usize,
     pub partition_size: u32,
     pub classifications: u8,
     pub classbook: u8,
@@ -950,6 +961,7 @@ fn read_residue(rdr: &mut BitReader, codebook_cnt: usize) -> Result<Residue> {
         return Err(Error::invalid("vorbis setup: bad residue type"));
     }
     let begin = rdr.read(24)?;
+    let end_at = rdr.bit_pos();
     let end = rdr.read(24)?;
     if begin > end {
         return Err(Error::invalid("vorbis setup: residue begin > end"));
@@ -991,6 +1003,7 @@ fn read_residue(rdr: &mut BitReader, codebook_cnt: usize) -> Result<Residue> {
         residue_type: residue_type as u8,
         begin,
         end,
+        end_at,
         partition_size,
         classifications,
         classbook,
@@ -1087,6 +1100,41 @@ pub struct SetupTables {
     pub residues: Vec<Residue>,
     pub mappings: Vec<Mapping>,
     pub modes: Vec<Mode>,
+    /// The sizes of the blocks, which the header does not tell: 256 and 2048 unless changed.
+    pub sizes: BlockSizes,
+}
+
+/// `header` with its residues ending at `share` of the spectrum, to the next whole partition.
+pub(crate) fn with_coded_share(header: &[u8], channels: u8, share: f64) -> Vec<u8> {
+    let mut header = header.to_vec();
+    let Ok(tables) = parse_setup(&header, channels) else {
+        return header;
+    };
+    for mode in &tables.modes {
+        let mapping = &tables.mappings[usize::from(mode.mapping)];
+        let residue = &tables.residues[usize::from(mapping.submap_residues[0])];
+        let size = if mode.blockflag {
+            tables.sizes.long
+        } else {
+            tables.sizes.short
+        };
+        // A residue of type 2 has the lines of all channels in one row.
+        let rows = match residue.residue_type {
+            2 => u32::from(channels),
+            _ => 1,
+        };
+        let whole = size as u32 / 2 * rows;
+        let lines = (share * f64::from(whole)).ceil() as u32;
+        let end = lines
+            .next_multiple_of(residue.partition_size)
+            .clamp(residue.partition_size, whole);
+        for bit in 0..24 {
+            let at = 7 * 8 + residue.end_at + bit;
+            let byte = &mut header[at / 8];
+            *byte = *byte & !(1 << (at % 8)) | ((end >> bit & 1) as u8) << (at % 8);
+        }
+    }
+    header
 }
 
 /// Parse a Vorbis setup header (packet 3) into encode-side tables. Mirrors lewton's
@@ -1166,6 +1214,7 @@ pub fn parse_setup(packet: &[u8], audio_channels: u8) -> Result<SetupTables> {
         residues,
         mappings,
         modes,
+        sizes: BlockSizes::HIGH,
     })
 }
 

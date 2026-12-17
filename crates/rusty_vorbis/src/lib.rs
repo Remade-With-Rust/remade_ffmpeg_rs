@@ -46,6 +46,7 @@ pub mod frame;
 mod kernels;
 pub mod mdct;
 mod plan;
+mod profile;
 pub mod psy;
 pub mod setup;
 mod simd;
@@ -53,10 +54,11 @@ mod simd;
 use std::collections::VecDeque;
 
 pub use error::{Error, Result};
+pub use profile::BlockSizes;
 
-use setup::{parse_setup, SetupTables, SETUP_MONO, SETUP_Q4_STEREO};
+use setup::SetupTables;
 
-/// log2 of the two blocksizes the embedded setup was trained for (256 = 2^8, 2048 = 2^11).
+/// log2 of the two blocksizes used from 20 kHz up (256 = 2^8, 2048 = 2^11); see [`BlockSizes`].
 pub const BS0_LOG2: u8 = 8;
 pub const BS1_LOG2: u8 = 11;
 pub const BITRATE_NOMINAL: i32 = 128_000;
@@ -159,19 +161,13 @@ pub fn write_comment_header(vendor: &str, comments: &[(&str, &str)]) -> Vec<u8> 
 /// takes these as the stream's `extradata` (length-prefixed) or as the first three
 /// packets.
 fn header_packets(channels: u8, rate: u32) -> Vec<Vec<u8>> {
+    let sizes = BlockSizes::for_rate(rate);
+    let [short, long] = [sizes.short, sizes.long].map(|n| n.ilog2() as u8);
     vec![
-        write_ident_header(channels, rate, BS0_LOG2, BS1_LOG2, BITRATE_NOMINAL),
+        write_ident_header(channels, rate, short, long, BITRATE_NOMINAL),
         write_comment_header("remade_ffmpeg_rs (rff-codec-vorbis)", &[]),
-        setup_for(channels).to_vec(),
+        profile::setup_header(channels, rate),
     ]
-}
-
-/// The setup header for a channel count.
-fn setup_for(channels: u8) -> &'static [u8] {
-    match channels {
-        1 => SETUP_MONO,
-        _ => SETUP_Q4_STEREO,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -221,14 +217,6 @@ impl Default for VorbisEncoderConfig {
     }
 }
 
-/// Samples of silence in front of the input. Decoders put nothing out for the first half of the first block,
-/// so it is over these and the input is heard from its first sample.
-const LEAD: usize = plan::LONG / 2;
-
-/// How much lower on the scale of [`VorbisEncoderConfig::quality`] mono is coded: at the same value
-/// it scores better than stereo does, and takes more bits than libvorbis for it.
-const MONO_COARSER: f32 = 0.5 / 11.0;
-
 /// A sample beyond this (120 dB over full scale), or not a number, is taken as silence.
 const LOUDEST: f32 = 1e6;
 
@@ -253,7 +241,9 @@ pub struct VorbisEncoder {
     bitrate: i32,
     /// See [`VorbisEncoderConfig::quality`].
     quality: f32,
+    /// The input, after `lead` samples of silence.
     chans: Vec<Vec<f32>>,
+    lead: usize,
     setup: Option<SetupTables>,
     initialized: bool,
     queue: VecDeque<EncodedPacket>,
@@ -269,6 +259,7 @@ impl VorbisEncoder {
             bitrate: config.bitrate_bps,
             quality: config.quality,
             chans: Vec::new(),
+            lead: 0,
             setup: None,
             initialized: false,
             queue: VecDeque::new(),
@@ -367,10 +358,13 @@ impl VorbisEncoder {
         }
         self.sample_rate = sample_rate;
         self.channels = channels.into();
-        self.chans = vec![vec![0.0; LEAD]; self.channels];
+        // Decoders put nothing out for the first half of the first block, so it is over silence, and
+        // the input is heard from its first sample.
+        self.lead = BlockSizes::for_rate(sample_rate).long / 2;
+        self.chans = vec![vec![0.0; self.lead]; self.channels];
         // Parse the embedded setup into encode-side codebook tables now that we
         // know the channel count.
-        self.setup = Some(parse_setup(setup_for(channels as u8), channels as u8)?);
+        self.setup = Some(profile::tables(channels as u8, sample_rate)?);
         // Emit the three setup headers as the first packets — the Ogg muxer pages them
         // ahead of the audio (the natural Ogg logical-stream order).
         for h in self.headers() {
@@ -421,10 +415,11 @@ impl VorbisEncoder {
             *x = if sound { *x } else { 0.0 };
         }
         let end = self.chans.first().map_or(0, Vec::len);
-        if end <= LEAD {
+        if end <= self.lead {
             return Ok(());
         }
-        let blocks = plan::plan(&self.chans);
+        let sizes = BlockSizes::for_rate(self.sample_rate);
+        let blocks = plan::plan(&self.chans, sizes, self.sample_rate);
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(blocks.len());
@@ -436,11 +431,7 @@ impl VorbisEncoder {
             let chans = &self.chans;
             let (sr, q) = (self.sample_rate, self.quality);
             let q = if q.is_nan() { 0.0 } else { q.clamp(0.0, 2.0) };
-            let q = if chans.len() == 1 {
-                q - MONO_COARSER
-            } else {
-                q
-            };
+            let q = q - profile::coarser(chans.len(), sr);
             let chunk = blocks.len().div_ceil(threads);
             std::thread::scope(|s| {
                 for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
@@ -456,7 +447,7 @@ impl VorbisEncoder {
         let (mut middle, mut granule) = (0, 0);
         for (res, block) in out.into_iter().zip(&blocks) {
             middle += block.samples;
-            let before = std::mem::replace(&mut granule, middle.min(end) - LEAD);
+            let before = std::mem::replace(&mut granule, middle.min(end) - self.lead);
             self.queue.push_back(EncodedPacket {
                 data: res?,
                 pts: granule as i64,
@@ -620,12 +611,15 @@ mod tests {
     /// padding; the start is as close to the input as the rest.
     #[test]
     fn inputs_come_back_whole() {
-        for channels in [1u16, 2] {
+        for (channels, rate) in [1u16, 2]
+            .into_iter()
+            .flat_map(|c| [8000u32, 16_000, 24_000, 44_100, 96_000].map(|r| (c, r)))
+        {
             for n in [0usize, 1, 100, 1000, 1023, 1024, 1025, 2048, 5000, 30_000] {
                 let tone = |i: usize| 0.4 * (0.05 * (i / usize::from(channels)) as f32 + 1.0).sin();
                 let pcm: Vec<f32> = (0..n * usize::from(channels)).map(tone).collect();
                 let mut enc = VorbisEncoder::default();
-                enc.push_pcm_f32(&pcm, channels, 44_100).unwrap();
+                enc.push_pcm_f32(&pcm, channels, rate).unwrap();
                 enc.finish();
                 let mut packets = Vec::new();
                 while let Ok(p) = enc.next_packet() {
@@ -659,7 +653,7 @@ mod tests {
                     let error: f32 = error.sum();
                     assert!(
                         error < power / 30.0,
-                        "{n} of {channels}: {error} of {power}"
+                        "{n} of {channels} at {rate}: {error} of {power}"
                     );
                 }
             }

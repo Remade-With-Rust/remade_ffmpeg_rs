@@ -4,7 +4,9 @@
 
 **Status, 2026-12-17:** phase 1 is done, in `rusty_vorbis` 0.3.0. Mono needs 0.95× libvorbis's
 bitrate at its `-q 3`, and files in Ogg, MKV and WebM decode to exactly the samples that went in,
-in our decoder and in FFmpeg. The tables below are as they stood before it.
+in our decoder and in FFmpeg. Phase 2 is done, in 0.4.0: for libvorbis's score at `-q 3` we need
+0.96× its bitrate at 48 kHz in mono and 1.07× in stereo, and 0.85–1.11× at 8 to 32 kHz. The tables
+below are as they stood before both.
 
 **Goal:** anyone can give our Vorbis encoder any ordinary audio and get a complete, correctly
 tagged file, within about 10% of libvorbis's bitrate at the same quality.
@@ -99,7 +101,13 @@ Dates are targets, one phase a week. Each phase is released on its own.
 - The first 1,024 samples match the source as well as any others do.
 - Mono needs at most 1.10× libvorbis's bitrate at its `-q 3`.
 
-### Phase 2: every sample rate
+### Phase 2: every sample rate (done)
+
+What turned out differently: 32 kHz and up need no tables of their own, only another end to the
+coded range; 24 kHz does better with long blocks than with the ones libvorbis uses there; and the
+largest gain for speech was in the masking model, which took 8 kHz for the edge of hearing in
+16 kHz files. Left over: stereo at 96 kHz (1.17×), and real recordings at 48 kHz, since ours are
+resampled.
 
 1. Build a 48 kHz clip set and score it. Change the tables only if the score says so.
 2. Add table sets for 32 kHz, for 16 to 24 kHz and for 8 to 12 kHz, with block sizes to suit. Read

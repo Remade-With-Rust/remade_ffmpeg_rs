@@ -19,7 +19,7 @@ pub(crate) struct PsyTune {
     pub q_scale: f32,   // dB the quality knob shifts the threshold across [0,1]
     pub ceil: f32,      // floor ceiling as a fraction of frame peak
     pub nfloor: f32,    // noise floor as a fraction of frame peak (at DC)
-    pub ath_tilt: f32,  // extra noise floor (dB, magnitude) at Nyquist vs DC — a crude ATH: the
+    pub ath_tilt: f32,  // extra noise floor (dB, magnitude) at 22 kHz vs DC — a crude ATH: the
     // ear can't hear quiet HF, so raise the floor there and don't waste bits coding it
     pub ps_gate: f32, // point-stereo active below this quality
     pub ps_hz: f32,   // point-stereo cutoff frequency (Hz)
@@ -95,15 +95,15 @@ impl Bands {
             }
         }
         start.push(m);
-        let nyq = sample_rate as f32 * 0.5;
         // The ATH tilt only helps at LOWER rates — at high `-q` the quiet HF is actually audible and
         // must be coded, so ramp the tilt fully off by q≈0.78 (measured: win ≤ q0.7, neutral by q0.8).
         let ath = t.ath_tilt * ((0.78 - quality) / 0.10).clamp(0.0, 1.0);
         let centre = |w: &[usize]| (w[0] + w[1]) as f32 / 2.0 * bin_hz;
-        // Crude ATH: raise the noise floor toward Nyquist (∝ (f/nyq)²), so quiet high-frequency
-        // content that sits below the raised floor isn't coded (inaudible → bits go elsewhere).
+        // Crude ATH: raise the noise floor toward 22 kHz (∝ f²), so quiet high-frequency content
+        // that sits below the raised floor isn't coded (inaudible → bits go elsewhere). Where a low
+        // sample rate ends, hearing does not: 8 kHz is raised by an eighth of it, whatever the rate.
         let tilt = |fc: f32| {
-            let frac = (fc / nyq).clamp(0.0, 1.0);
+            let frac = (fc / 22_050.0).clamp(0.0, 1.0);
             10f32.powf(ath * frac * frac / 20.0)
         };
         let bark: Vec<f32> = start.windows(2).map(|w| hz_to_bark(centre(w))).collect();

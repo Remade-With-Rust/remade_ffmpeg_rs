@@ -10,7 +10,7 @@ use crate::simd::{as_blocks, as_blocks_mut, with_avx};
 use crate::{Error, Result};
 
 use super::mdct::{mdct_forward, window_for};
-use super::plan::{self, Block, LONG, SHORT};
+use super::plan::{self, Block};
 use super::psy::STEREO_STEP;
 use super::setup::{Codebook, Floor, Mapping, Residue, SetupTables};
 use super::{floor, psy, BitWriter};
@@ -440,8 +440,9 @@ pub fn encode_long_packet(
     encode_block(setup, ch_blocks, mode_idx, true, true, sample_rate, quality)
 }
 
-/// The index of the mode for long (or short) blocks.
+/// The index of the mode for long (or short) blocks; a setup with one size has one mode.
 fn mode_for(setup: &SetupTables, long: bool) -> Result<usize> {
+    let long = long && setup.sizes.short != setup.sizes.long;
     let found = setup.modes.iter().position(|m| m.blockflag == long);
     found.ok_or_else(|| Error::invalid("vorbis encode: the setup lacks a block size"))
 }
@@ -486,7 +487,7 @@ fn encode_block_from(
     let mapping: &Mapping = &setup.mappings[mode.mapping as usize];
     let n = ch_blocks[0].len();
     let m = n / 2;
-    let window = window_for(n, prev_long, next_long);
+    let window = window_for(n, setup.sizes.short, prev_long, next_long);
     let channels = ch_blocks.len();
 
     // Window + forward MDCT per channel.
@@ -589,7 +590,8 @@ pub(crate) fn encode_planned(
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<u8>> {
-    let n = if block.long { LONG } else { SHORT };
+    let sizes = setup.sizes;
+    let n = if block.long { sizes.long } else { sizes.short };
     let padded: Vec<Vec<f32>>;
     let blocks: Vec<&[f32]> = if block.at + n <= channels[0].len() {
         channels.iter().map(|c| &c[block.at..][..n]).collect()
@@ -617,15 +619,15 @@ pub(crate) fn encode_planned(
 
 /// Encode a whole multi-channel signal into Vorbis audio packets **with block switching**: long
 /// blocks, and short ones where the sound starts suddenly. Returns one packet per block; they
-/// overlap-add to the original from sample 1024 on. [`crate::VorbisEncoder`] does this to its input
-/// with 1024 samples put before it, on all cores.
+/// overlap-add to the original from half a long block on. [`crate::VorbisEncoder`] does this to its
+/// input with as many samples put before it, on all cores.
 pub fn encode_stream_bs(
     setup: &SetupTables,
     channels: &[Vec<f32>],
     sample_rate: u32,
     quality: f32,
 ) -> Result<Vec<Vec<u8>>> {
-    plan::plan(channels)
+    plan::plan(channels, setup.sizes, sample_rate)
         .iter()
         .map(|block| encode_planned(setup, channels, block, sample_rate, quality))
         .collect()
