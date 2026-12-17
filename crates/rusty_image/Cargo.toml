@@ -18,7 +18,7 @@ include = ["/LICENSE", "/README.md", "/src/"]
 
 [dependencies]
 # PNG-compressed ICO/CUR entries (decode and encode).
-rusty_png = { path = "../rusty_png", version = "0.3.2" }
+rusty_png = "0.3.3"
 
 [dev-dependencies]
 # The oracle: every decoder is gated pixel-for-pixel against image 0.25.

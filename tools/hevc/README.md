@@ -1,5 +1,8 @@
 # tools/hevc — the HEVC conformance harness and the north-star bench
 
+> The decoder now lives in [its own repository](https://github.com/Remade-With-Rust/rusty_h265), which has a copy of these
+> tools. Run the ones that build `rusty_h265` there.
+
 Phase-0 instruments of [docs/plans/rusty_hevc.md](../../docs/plans/rusty_hevc.md).
 Everything here is decoder-agnostic on purpose: it scored the off-the-shelf
 Rust candidates before a line of `rusty_hevc` existed, and it will score
