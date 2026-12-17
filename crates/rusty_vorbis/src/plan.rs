@@ -131,16 +131,16 @@ fn cut(attacks: &[usize], total: usize) -> Vec<Block> {
 /// The energy of each 128-sample step of a channel, high frequencies first: that of the second
 /// difference of the samples.
 fn step_energies(channel: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(channel.len().div_ceil(STEP));
-    for at in (0..channel.len()).step_by(STEP) {
-        let to = (at + STEP).min(channel.len());
-        out.push(if at == 0 {
-            let before = |i: usize, n: usize| i.checked_sub(n).map_or(0.0, |i| channel[i]);
-            let high = (0..to).map(|i| channel[i] - 2.0 * before(i, 1) + before(i, 2));
-            high.map(|x| x * x).sum()
-        } else {
-            kernels::bend_energy(&channel[at - 2..to])
-        });
+    let mut out = vec![0.0; channel.len().div_ceil(STEP)];
+    if let Some((first, rest)) = out.split_first_mut() {
+        let before = |i: usize, n: usize| i.checked_sub(n).map_or(0.0, |i| channel[i]);
+        let high = |i: usize| channel[i] - 2.0 * before(i, 1) + before(i, 2);
+        *first = (0..STEP.min(channel.len()))
+            .map(|i| high(i) * high(i))
+            .sum();
+        if !rest.is_empty() {
+            kernels::bend_energies(&channel[STEP - 2..], STEP, rest);
+        }
     }
     out
 }

@@ -77,16 +77,28 @@ fn deinterleave_body(x: &[f32], a: &mut [f32], b: &mut [f32]) {
     }
 }
 
+with_avx!(
+    /// The energies of the second difference of `x`, `step` samples at a time from the third on.
+    pub(crate) fn bend_energies = bend_energies_body(x: &[f32], step: usize, out: &mut [f32])
+);
+
+#[inline(always)]
+fn bend_energies_body(x: &[f32], step: usize, out: &mut [f32]) {
+    for (i, out) in out.iter_mut().enumerate() {
+        let from = i * step;
+        *out = bend_energy(&x[from..(from + step + 2).min(x.len())]);
+    }
+}
+
 /// The energy of the second difference of `x`, which is two samples shorter than it.
-pub(crate) fn bend_energy(x: &[f32]) -> f32 {
+#[inline(always)]
+fn bend_energy(x: &[f32]) -> f32 {
     let mut lanes = [0.0; 8];
-    bends(x, &mut lanes);
+    bends_body(x, &mut lanes);
     let done = (x.len() - 2) / 8 * 8;
     let rest = x[done..].windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]);
     lanes.iter().sum::<f32>() + rest.map(|x| x * x).sum::<f32>()
 }
-
-with_avx!(fn bends = bends_body(x: &[f32], lanes: &mut [f32; 8]));
 
 #[inline(always)]
 fn bends_body(x: &[f32], lanes: &mut [f32; 8]) {
@@ -199,6 +211,10 @@ mod tests {
             let bends = x[..to].windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]);
             assert_eq!(bend_energy(&x[..to]), bends.map(|x| x * x).sum::<f32>());
         }
+        let mut steps = [0.0; 4];
+        bend_energies(&x[..35], 9, &mut steps);
+        let want = [0, 9, 18, 27].map(|i| bend_energy(&x[i..(i + 11).min(35)]));
+        assert_eq!(steps, want);
     }
 
     #[test]
