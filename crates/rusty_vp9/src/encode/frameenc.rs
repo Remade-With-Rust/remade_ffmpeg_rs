@@ -415,10 +415,12 @@ pub struct FrameEncoder {
     mi_rows: usize,
     mi_cols: usize,
     qindex: u32,
-    src: [Plane; 3],
+    /// Read-only once built, like `src8` and `refs`: shared, so a tile worker's
+    /// clone of the encoder does not copy them.
+    src: std::sync::Arc<[Plane; 3]>,
     /// u8 mirror of the luma source (8-bit content only) — the search domain:
     /// half the load traffic of u16 and `psadbw` SADs, bit-identical values.
-    src8: Vec<u8>,
+    src8: std::sync::Arc<[u8]>,
     /// Lazily-built u8 mirrors of the reference lumas, one per ref slot.
     refs8: std::cell::RefCell<[Option<std::sync::Arc<[u8]>>; 3]>,
     rec: [Plane; 3],
@@ -448,7 +450,7 @@ pub struct FrameEncoder {
     // Inter-frame state (no references ⇒ key frame). Slots are [LAST, GOLDEN,
     // ALTREF]; `active_ref` selects which one the motion search / MC currently read.
     is_inter: bool,
-    refs: [Option<[Plane; 3]>; 3],
+    refs: [Option<std::sync::Arc<[Plane; 3]>>; 3],
     active_ref: usize,
     /// Which reference slots this frame writes (bit i ⇒ slot i). Default `1` (refresh
     /// LAST only); a hidden ALT-REF frame sets bit 2 instead.
@@ -1062,10 +1064,12 @@ impl FrameEncoder {
         // last in-frame row into the vertical padding (libvpx `extend_frame`), so the
         // forward transform of an overhang tx block sees a valid (edge-extended) source.
         let pad_v = |p: Vec<u16>, w: usize, h: usize, hp: usize| -> Vec<u16> {
-            let mut out = vec![0u16; w * hp];
-            out[..w * h].copy_from_slice(&p[..w * h]);
+            let mut out = p;
+            out.truncate(w * h);
+            out.reserve_exact(w * (hp - h));
             for y in h..hp {
-                out.copy_within((h - 1) * w..h * w, y * w);
+                debug_assert_eq!(out.len(), y * w);
+                out.extend_from_within((h - 1) * w..h * w);
             }
             out
         };
@@ -1112,7 +1116,7 @@ impl FrameEncoder {
             mi_rows,
             mi_cols,
             qindex,
-            src,
+            src: std::sync::Arc::new(src),
             rec,
             mi: vec![ModeInfo::default(); mi_rows * mi_cols],
             above_seg: vec![0u8; mi_cols],
@@ -1138,8 +1142,8 @@ impl FrameEncoder {
             aq_lambda: [0.0; 2],
             max_px: 255,
             is_inter,
-            refs: [ref_planes, None, None],
-            src8: Vec::new(), // built below once `src` is in place
+            refs: [ref_planes.map(std::sync::Arc::new), None, None],
+            src8: [].into(),
             refs8: std::cell::RefCell::new([None, None, None]),
             active_ref: 0,
             refresh_frame_flags: 1, // refresh LAST (slot 0) by default
@@ -1483,13 +1487,13 @@ impl FrameEncoder {
     /// Install the GOLDEN reference (slot 1) — a long-term frame (typically the last
     /// key frame) the per-block RD may choose instead of LAST. Same size as the frame.
     pub fn set_golden(&mut self, recon: [Vec<u16>; 3]) {
-        self.refs[1] = Some(self.ref_planes_from(recon));
+        self.refs[1] = Some(std::sync::Arc::new(self.ref_planes_from(recon)));
         self.refs8.borrow_mut()[1] = None;
     }
 
     /// Install the ALTREF reference (slot 2) — a (usually hidden, future) frame.
     pub fn set_altref(&mut self, recon: [Vec<u16>; 3]) {
-        self.refs[2] = Some(self.ref_planes_from(recon));
+        self.refs[2] = Some(std::sync::Arc::new(self.ref_planes_from(recon)));
         self.refs8.borrow_mut()[2] = None;
         self.altref_future = true; // ARF = a future reference (true bi-prediction)
     }
