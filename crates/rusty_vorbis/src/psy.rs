@@ -163,25 +163,17 @@ pub(crate) fn threshold(
     let nb = bands.bark.len();
 
     // Per-band energy and tonality (from spectral flatness).
-    let mut energy = vec![0.0f32; nb];
-    let mut tonal = vec![0.0f32; nb];
-    for b in 0..nb {
-        let (s, e) = (band_start[b], band_start[b + 1]);
-        let cnt = (e - s).max(1) as f32;
-        let mut sum = 0.0f32;
-        let mut logsum = 0.0f32;
-        for &x in &spectrum[s..e] {
-            let p = x * x + 1e-12;
-            sum += p;
-            logsum += p.ln();
-        }
-        energy[b] = sum;
+    let mut powers = vec![(0.0f32, 0.0f32); nb];
+    crate::kernels::powers(spectrum, band_start, &mut powers);
+    let tonal = |b: usize| {
+        let (sum, logsum) = powers[b];
+        let cnt = (band_start[b + 1] - band_start[b]) as f32;
         // Spectral flatness (geo/arith mean): ~1 = noise-like, ~0 = tonal.
         let geo = (logsum / cnt).exp();
         let arith = sum / cnt + 1e-20;
         let sfm_db = 10.0 * (geo / arith).clamp(1e-10, 1.0).log10();
-        tonal[b] = (sfm_db / -60.0).clamp(0.0, 1.0);
-    }
+        (sfm_db / -60.0).clamp(0.0, 1.0)
+    };
 
     // Spread + threshold per band. Tonal bands get a deeper mask (coded more precisely);
     // noise-like bands a shallower one (coded coarsely). `quality` shifts it globally.
@@ -190,17 +182,17 @@ pub(crate) fn threshold(
     // Each band's sum over the maskers, taken a masker at a time: the same additions in the same
     // order, but a row of bands per step.
     let mut thr = vec![0.0f32; nb];
-    for (&e, row) in energy.iter().zip(bands.spread.chunks_exact(nb)) {
+    for (&(e, _), row) in powers.iter().zip(bands.spread.chunks_exact(nb)) {
         for (sum, &s) in thr.iter_mut().zip(row) {
             *sum += e * s;
         }
     }
-    for i in 0..nb {
-        let spread = thr[i];
+    for (i, thr) in thr.iter_mut().enumerate() {
+        let spread = *thr;
         // Signal-to-mask ratio (dB), clamped ≥ 0 so the threshold never rises above the
         // spread signal — the loudest content is always coded (no total dropout at low `-q`).
-        let offset_db = (t.smr_base + tonal[i] * t.smr_tonal + q_db).max(0.0);
-        thr[i] = spread * 10f32.powf(-offset_db / 10.0) / bands.width[i];
+        let offset_db = (t.smr_base + tonal(i) * t.smr_tonal + q_db).max(0.0);
+        *thr = spread * 10f32.powf(-offset_db / 10.0) / bands.width[i];
     }
 
     // Per-bin magnitude threshold, bounded to `[noise_floor, ceil·peak]`. The lower bound is a

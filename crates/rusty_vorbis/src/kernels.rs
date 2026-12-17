@@ -100,6 +100,60 @@ fn bends_body(x: &[f32], lanes: &mut [f32; 8]) {
     *lanes = sum;
 }
 
+/// For each stretch `start[b]..start[b + 1]` of `x`, the sum of its lines' powers (the squares, and
+/// a trace so that none is zero) and the sum of the logarithms of those.
+pub(crate) fn powers(x: &[f32], start: &[usize], sums: &mut [(f32, f32)]) {
+    stretch_powers(x, start, sums);
+}
+
+with_avx!(
+    fn stretch_powers = stretch_powers_body(x: &[f32], start: &[usize], sums: &mut [(f32, f32)])
+);
+
+#[inline(always)]
+fn stretch_powers_body(x: &[f32], start: &[usize], sums: &mut [(f32, f32)]) {
+    for (stretch, sums) in start.windows(2).zip(sums) {
+        *sums = power_sums(&x[stretch[0]..stretch[1]]);
+    }
+}
+
+/// The logarithm of a product is the sum of the logarithms, so one will do: that of the product of
+/// the mantissas, next to the sum of the exponents. A lane multiplies at most [`LINES`] / 8 of them,
+/// each under 2, so it stays under 2^64; the product of the lanes is taken in `f64`.
+#[inline(always)]
+fn power_sums(x: &[f32]) -> (f32, f32) {
+    const LINES: usize = 512;
+    const MANTISSA: u32 = (1 << 23) - 1;
+    const ONE: u32 = 127 << 23;
+    let (mut power, mut log) = (0.0, 0.0);
+    for x in x.chunks(LINES) {
+        let (mut sum, mut product, mut exponents) = ([0.0f32; 8], [1.0f32; 8], [0u32; 8]);
+        let mut add = |x: [f32; 8]| {
+            for i in 0..8 {
+                let p = x[i] * x[i] + 1e-12;
+                sum[i] += p;
+                product[i] *= f32::from_bits(p.to_bits() & MANTISSA | ONE);
+                exponents[i] += p.to_bits() >> 23;
+            }
+        };
+        for x in as_blocks::<_, 8>(x) {
+            add(*x);
+        }
+        let rest = &x[x.len() / 8 * 8..];
+        for (i, &x) in rest.iter().enumerate() {
+            let p = x * x + 1e-12;
+            sum[i] += p;
+            product[i] *= f32::from_bits(p.to_bits() & MANTISSA | ONE);
+            exponents[i] += p.to_bits() >> 23;
+        }
+        power += sum.iter().sum::<f32>();
+        let product: f64 = product.iter().map(|&p| f64::from(p)).product();
+        let exponent = exponents.iter().sum::<u32>() as f64 - 127.0 * x.len() as f64;
+        log += exponent * std::f64::consts::LN_2 + product.ln();
+    }
+    (power, log as f32)
+}
+
 /// The largest magnitude in `x`, 0 when there is none; NaNs are passed over.
 pub(crate) fn peak(x: &[f32]) -> f32 {
     let mut lanes = [0.0; 8];
@@ -144,6 +198,24 @@ mod tests {
         for to in 2..x.len() {
             let bends = x[..to].windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]);
             assert_eq!(bend_energy(&x[..to]), bends.map(|x| x * x).sum::<f32>());
+        }
+    }
+
+    #[test]
+    fn powers_match_a_logarithm_per_line() {
+        let x: Vec<f32> = (0..3000)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 10f32.powi(i % 13 - 9))
+            .collect();
+        let start = [0, 1, 4, 12, 20, 63, 200, 1000, 3000];
+        let mut sums = [(0.0, 0.0); 8];
+        powers(&x, &start, &mut sums);
+        for (stretch, (power, log)) in start.windows(2).zip(sums) {
+            let p = x[stretch[0]..stretch[1]]
+                .iter()
+                .map(|&x| f64::from(x * x + 1e-12));
+            let (want, want_log) = p.fold((0.0, 0.0), |(s, l), p| (s + p, l + p.ln()));
+            assert!((f64::from(power) - want).abs() <= want * 1e-6);
+            assert!((f64::from(log) - want_log).abs() <= want_log.abs() * 1e-6 + 1e-5);
         }
     }
 
