@@ -20,6 +20,7 @@ pub mod heif;
 pub mod hvc;
 pub mod nal;
 pub mod time;
+pub mod vorbis_comment;
 
 pub use chapter::Chapter;
 pub use group::{SampleGroupRun, SampleGrouping, TrackReference};

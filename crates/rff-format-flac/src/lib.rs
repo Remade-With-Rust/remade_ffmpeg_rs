@@ -23,8 +23,10 @@
 
 use std::io::{BufReader, Read, Write};
 
-use rff_core::{CodecId, Error, Packet, Rational, Result};
-use rff_format::{Demuxer, Format, FormatRegistry, Input, MuxCaps, Muxer, Output, Stream};
+use rff_core::{CodecId, Dictionary, Error, Packet, Rational, Result};
+use rff_format::{
+    vorbis_comment, Demuxer, Format, FormatRegistry, Input, MuxCaps, Muxer, Output, Stream,
+};
 
 /// Register the FLAC format into a [`FormatRegistry`].
 pub fn register(registry: &mut FormatRegistry) {
@@ -404,7 +406,11 @@ const MAX_FRAME_BYTES: usize = 16 << 20;
 // Demuxer
 // ---------------------------------------------------------------------------
 
+/// The metadata block type with the tags.
+const VORBIS_COMMENT: u8 = 4;
+
 struct FlacDemuxer {
+    tags: Dictionary,
     input: Option<Input>,
     reader: Option<BufReader<Input>>,
     /// `buf[start..]` is the current frame (from its first byte) + read-ahead.
@@ -440,6 +446,7 @@ struct FlacDemuxer {
 impl FlacDemuxer {
     fn new(input: Input) -> FlacDemuxer {
         FlacDemuxer {
+            tags: Dictionary::new(),
             input: Some(input),
             reader: None,
             buf: Vec::new(),
@@ -619,6 +626,9 @@ impl Demuxer for FlacDemuxer {
             let last = header[at] & 0x80 != 0;
             let len = u32::from_be_bytes([0, header[at + 1], header[at + 2], header[at + 3]]);
             let got = (&mut reader).take(len as u64).read_to_end(&mut header)?;
+            if header[at] & 0x7F == VORBIS_COMMENT {
+                self.tags = vorbis_comment::parse(&header[at + 4..]).1;
+            }
             if got < len as usize || last {
                 break;
             }
@@ -658,6 +668,10 @@ impl Demuxer for FlacDemuxer {
         self.time_base = stream.time_base;
         self.fixed_block = (min_block == max_block && min_block >= 16).then_some(max_block);
         Ok(vec![stream])
+    }
+
+    fn metadata(&self) -> Option<&Dictionary> {
+        Some(&self.tags)
     }
 
     fn read_packet(&mut self) -> Result<Packet> {
