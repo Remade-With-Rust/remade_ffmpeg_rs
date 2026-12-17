@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use crate::profile::BlockSizes;
-use crate::{Error, Result};
+use crate::{BitWriter, Error, Result};
 
 /// The embedded stereo / 44.1 kHz setup (packet 3), emitted verbatim + parsed: libvorbis's for q4,
 /// with codeword lengths of our own. (It kept its name when those changed, in 0.2.0.)
@@ -1102,6 +1102,37 @@ pub struct SetupTables {
     pub modes: Vec<Mode>,
     /// The sizes of the blocks, which the header does not tell: 256 and 2048 unless changed.
     pub sizes: BlockSizes,
+    /// Where the mappings are in the header, in bits from the end of its prefix.
+    mappings_at: std::ops::Range<usize>,
+}
+
+/// The setup header for `channels` channels each of which is coded like the one of `mono`, with
+/// nothing in common but the mode: a submap for every channel.
+pub(crate) fn one_by_one(header: &[u8], mono: &SetupTables, channels: u8) -> Vec<u8> {
+    let body = &header[7..];
+    let mut bw = BitWriter::new();
+    bw.copy(body, 0, mono.mappings_at.start);
+    bw.write(mono.mappings.len() as u32 - 1, 6);
+    for mapping in &mono.mappings {
+        bw.write(0, 16);
+        bw.write(1, 1); // more than one submap
+        bw.write(u32::from(channels) - 1, 4);
+        bw.write(0, 1 + 2); // no coupling, and two reserved bits
+        for channel in 0..channels {
+            bw.write(channel.into(), 4);
+        }
+        for _ in 0..channels {
+            bw.write(0, 8);
+            bw.write(mapping.submap_floors[0].into(), 8);
+            bw.write(mapping.submap_residues[0].into(), 8);
+        }
+    }
+    // The modes and the framing bit, which is the last one set.
+    let last = body.last().map_or(0, |b| b.leading_zeros() as usize);
+    bw.copy(body, mono.mappings_at.end, body.len() * 8 - last);
+    let mut out = header[..7].to_vec();
+    out.extend(bw.into_bytes());
+    out
 }
 
 /// `header` with its residues ending at `share` of the spectrum, to the next whole partition.
@@ -1177,6 +1208,7 @@ pub fn parse_setup(packet: &[u8], audio_channels: u8) -> Result<SetupTables> {
     }
 
     // 5. Mappings
+    let mappings_from = rdr.bit_pos();
     let mapping_count = (rdr.read(6)? as u8) + 1;
     let mut mappings = Vec::with_capacity(mapping_count as usize);
     for _ in 0..mapping_count {
@@ -1188,6 +1220,8 @@ pub fn parse_setup(packet: &[u8], audio_channels: u8) -> Result<SetupTables> {
             residue_count,
         )?);
     }
+
+    let mappings_to = rdr.bit_pos();
 
     // 6. Modes
     let mode_count = (rdr.read(6)? as u8) + 1;
@@ -1215,6 +1249,7 @@ pub fn parse_setup(packet: &[u8], audio_channels: u8) -> Result<SetupTables> {
         mappings,
         modes,
         sizes: BlockSizes::HIGH,
+        mappings_at: mappings_from..mappings_to,
     })
 }
 

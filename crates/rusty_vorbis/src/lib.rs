@@ -15,7 +15,7 @@
 //! FFmpeg <= 3e-8 on the libvorbis corpus) and measured ~1.4-1.6x faster than
 //! symphonia 0.5.5 and ~2.4-3.1x faster than lewton, single-threaded.
 //!
-//! **Encoder**: mono and stereo, built brick by brick like the FLAC / MP3 / AAC encoders,
+//! **Encoder**: 1 to 8 channels, built brick by brick like the FLAC / MP3 / AAC encoders,
 //! validated against the lewton decoder oracle + ffmpeg: window → forward MDCT
 //! ([`mdct`]) → a Bark-scale masking-threshold floor ([`psy`] + [`floor`]) →
 //! forward channel coupling + point stereo → rate-distortion residue VQ
@@ -56,7 +56,7 @@ use std::collections::VecDeque;
 pub use error::{Error, Result};
 pub use profile::BlockSizes;
 
-use setup::SetupTables;
+use profile::Layout;
 
 /// log2 of the two blocksizes used from 20 kHz up (256 = 2^8, 2048 = 2^11); see [`BlockSizes`].
 pub const BS0_LOG2: u8 = 8;
@@ -96,6 +96,21 @@ impl BitWriter {
                 .extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bit -= 32;
+        }
+    }
+
+    /// Write bits `from..to` of `bytes`, counted from the lowest of the first byte.
+    pub(crate) fn copy(&mut self, bytes: &[u8], from: usize, to: usize) {
+        let mut at = from;
+        while at < to {
+            let mut word = [0; 8];
+            let rest = &bytes[at / 8..];
+            let there = rest.len().min(8);
+            word[..there].copy_from_slice(&rest[..there]);
+            let bits = (to - at).min(32);
+            let value = (u64::from_le_bytes(word) >> (at % 8)) & ((1 << bits) - 1);
+            self.write(value as u32, bits as u32);
+            at += bits;
         }
     }
 
@@ -166,7 +181,8 @@ fn header_packets(channels: u8, rate: u32, nominal: i32) -> Vec<Vec<u8>> {
     vec![
         write_ident_header(channels, rate, short, long, nominal),
         write_comment_header("remade_ffmpeg_rs (rff-codec-vorbis)", &[]),
-        profile::setup_header(channels, rate),
+        // The embedded setups parse, so there is one.
+        Layout::new(channels, rate).map_or_else(|_| Vec::new(), |l| l.header),
     ]
 }
 
@@ -245,7 +261,7 @@ pub struct VorbisEncoder {
     /// The input, after `lead` samples of silence.
     chans: Vec<Vec<f32>>,
     lead: usize,
-    setup: Option<SetupTables>,
+    layout: Option<Layout>,
     initialized: bool,
     queue: VecDeque<EncodedPacket>,
     flushed: bool,
@@ -261,7 +277,7 @@ impl VorbisEncoder {
             quality: config.quality,
             chans: Vec::new(),
             lead: 0,
-            setup: None,
+            layout: None,
             initialized: false,
             queue: VecDeque::new(),
             flushed: false,
@@ -356,9 +372,9 @@ impl VorbisEncoder {
         if self.initialized {
             return Ok(());
         }
-        if !(1..=2).contains(&channels) {
+        if !(1..=8).contains(&channels) {
             return Err(Error::unsupported(format!(
-                "vorbis encode: {channels} channels (only mono and stereo so far)"
+                "vorbis encode: {channels} channels (Vorbis has an order for 1 to 8)"
             )));
         }
         self.sample_rate = sample_rate;
@@ -369,7 +385,7 @@ impl VorbisEncoder {
         self.chans = vec![vec![0.0; self.lead]; self.channels];
         // Parse the embedded setup into encode-side codebook tables now that we
         // know the channel count.
-        self.setup = Some(profile::tables(channels as u8, sample_rate)?);
+        self.layout = Some(Layout::new(channels as u8, sample_rate)?);
         // Emit the three setup headers as the first packets — the Ogg muxer pages them
         // ahead of the audio (the natural Ogg logical-stream order).
         for h in self.headers() {
@@ -448,7 +464,7 @@ impl VorbisEncoder {
 impl VorbisEncoder {
     /// The packets of `blocks` at a quality, encoded on all cores.
     fn encode(&self, blocks: &[plan::Block], quality: f32) -> Result<Vec<Vec<u8>>> {
-        let Some(setup) = self.setup.as_ref() else {
+        let Some(layout) = self.layout.as_ref() else {
             return Err(Error::invalid("vorbis encode: no stream"));
         };
         let threads = std::thread::available_parallelism()
@@ -461,13 +477,12 @@ impl VorbisEncoder {
         } else {
             quality.clamp(0.0, 2.0)
         };
-        let q = q - profile::coarser(chans.len(), sr);
         let chunk = blocks.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
             for (slots, blocks) in out.chunks_mut(chunk).zip(blocks.chunks(chunk)) {
                 s.spawn(move || {
                     for (slot, block) in slots.iter_mut().zip(blocks) {
-                        *slot = frame::encode_planned(setup, chans, block, sr, q);
+                        *slot = frame::encode_layout(layout, chans, block, sr, q);
                     }
                 });
             }
@@ -765,7 +780,7 @@ mod tests {
                 }
             }
         }
-        let refused = VorbisEncoder::default().push_pcm_f32(&[0.0; 12], 6, 48_000);
+        let refused = VorbisEncoder::default().push_pcm_f32(&[0.0; 18], 9, 48_000);
         assert!(matches!(refused, Err(Error::Unsupported(_))));
     }
 
@@ -807,6 +822,57 @@ mod tests {
         enc.set_bitrate_bps(64_000);
         enc.set_quality(0.8);
         assert!(enc.bitrate.is_none());
+    }
+
+    /// What `channels` decode to, encoded together.
+    fn there_and_back(channels: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
+        let n = channels[0].len();
+        let pcm: Vec<f32> = (0..n)
+            .flat_map(|i| channels.iter().map(move |c| c[i]))
+            .collect();
+        let mut enc = VorbisEncoder::default();
+        enc.push_pcm_f32(&pcm, channels.len() as u16, rate).unwrap();
+        enc.finish();
+        let mut packets = Vec::new();
+        while let Ok(p) = enc.next_packet() {
+            packets.push(p.data);
+        }
+        let mut dec = decode::Decoder::new(&packets[0], &packets[1], &packets[2]).unwrap();
+        assert_eq!(dec.channels(), channels.len());
+        let mut heard = vec![Vec::new(); channels.len()];
+        for p in &packets[3..] {
+            let frames = dec.decode(p).unwrap();
+            for (c, heard) in heard.iter_mut().enumerate() {
+                heard.extend_from_slice(&dec.channel(c)[..frames]);
+            }
+        }
+        heard
+    }
+
+    /// Each channel of surround sound comes back in its place as if there were no other, whatever the
+    /// kind of block. The last one is silent.
+    #[test]
+    fn surround_channels_are_coded_one_by_one() {
+        let clicks = |i: usize| if i % 7000 == 3500 { 0.5 } else { 0.0 };
+        let sound = |c: usize| -> Vec<f32> {
+            let tone = |i: usize| 0.2 * (0.03 * (c + 1) as f32 * i as f32).sin();
+            (0..20_000).map(|i| tone(i) + clicks(i)).collect()
+        };
+        for rate in [8000u32, 16_000, 44_100, 48_000] {
+            let mut channels: Vec<Vec<f32>> = (0..8).map(sound).collect();
+            channels[7].fill(0.0);
+            let alone: Vec<_> = channels
+                .iter()
+                .map(|c| there_and_back(std::slice::from_ref(c), rate).remove(0))
+                .collect();
+            for count in 3..=8 {
+                let heard = there_and_back(&channels[..count], rate);
+                for (c, (heard, alone)) in heard.iter().zip(&alone).enumerate() {
+                    let n = channels[c].len();
+                    assert!(heard[..n] == alone[..n], "{c} of {count} at {rate}");
+                }
+            }
+        }
     }
 
     /// LSB-first packing: the first bit written is bit 0 of byte 0.

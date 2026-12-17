@@ -88,6 +88,23 @@ fn ffmpeg_channel_map(channels: usize) -> Vec<usize> {
     map.to_vec()
 }
 
+/// Put interleaved samples in FFmpeg's channel order into Vorbis order: the inverse of
+/// [`ffmpeg_channel_map`], a frame at a time.
+fn to_vorbis_order<T: Copy>(samples: &mut [T], channels: usize) {
+    let map = ffmpeg_channel_map(channels);
+    if map.iter().enumerate().all(|(i, &c)| i == c) {
+        return;
+    }
+    let mut frame = Vec::with_capacity(channels);
+    for samples in samples.chunks_exact_mut(channels) {
+        frame.clear();
+        frame.extend_from_slice(samples);
+        for (&to, &sample) in map.iter().zip(&frame) {
+            samples[to] = sample;
+        }
+    }
+}
+
 /// Interleave planar f32 into little-endian f32 bytes: output channel `i`
 /// takes plane `map[i]`, and `out` holds `out.len() / (4 * map.len())` frames
 /// (each plane must have at least that many samples).
@@ -384,6 +401,7 @@ impl Encoder for VorbisEncoder {
                     let o = i * 2;
                     pcm.push(i16::from_le_bytes([d[o], d[o + 1]]));
                 }
+                to_vorbis_order(&mut pcm, ch);
                 self.inner.push_pcm_s16(&pcm, a.channels, a.sample_rate)
             }
             SampleFormat::F32 => {
@@ -393,6 +411,7 @@ impl Encoder for VorbisEncoder {
                     let o = i * 4;
                     pcm.push(f32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]));
                 }
+                to_vorbis_order(&mut pcm, ch);
                 self.inner.push_pcm_f32(&pcm, a.channels, a.sample_rate)
             }
             _ => return Err(Error::invalid("vorbis encode: unsupported sample format")),
@@ -441,6 +460,24 @@ mod tests {
         packed.extend_from_slice(&9u32.to_le_bytes());
         packed.extend_from_slice(b"xy");
         assert_eq!(unpack_headers(&packed).len(), 3);
+    }
+
+    #[test]
+    fn orders_undo_each_other() {
+        for channels in 1..=9 {
+            let ours: Vec<usize> = (0..2 * channels).collect();
+            let mut theirs = ours.clone();
+            to_vorbis_order(&mut theirs, channels);
+            let map = ffmpeg_channel_map(channels);
+            for (ours, theirs) in ours.chunks(channels).zip(theirs.chunks(channels)) {
+                let back: Vec<usize> = map.iter().map(|&c| theirs[c]).collect();
+                assert_eq!(back, ours);
+            }
+        }
+        // 5.1: FL FR FC LFE RL RR becomes FL C FR RL RR LFE.
+        let mut frame = ["fl", "fr", "c", "lfe", "rl", "rr"];
+        to_vorbis_order(&mut frame, 6);
+        assert_eq!(frame, ["fl", "c", "fr", "rl", "rr", "lfe"]);
     }
 
     #[test]
