@@ -24,13 +24,35 @@ fn c(i: usize) -> i64 {
     COSPI[i]
 }
 
+/// What the 16- and 32-point butterflies compute on: one value, or eight in
+/// 32-bit lanes. They are written once, so the two cannot drift apart.
+trait Lane:
+    Copy
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Neg<Output = Self>
+    + std::ops::Mul<i64, Output = Self>
+{
+    const ZERO: Self;
+    /// [`round_shift`].
+    fn rs(self) -> Self;
+}
+
+impl Lane for i64 {
+    const ZERO: i64 = 0;
+    #[inline(always)]
+    fn rs(self) -> i64 {
+        round_shift(self) as i64
+    }
+}
+
 // ---- size 4 ---------------------------------------------------------------
 
 /// Forward 2-D DCT for a 4×4 residual block (row-major `n*n`), producing the
 /// coefficient block in the decoder's dequantized-coefficient scale. Mirrors
 /// libvpx `vpx_fdct4x4`: input ×16, an `fdct4` butterfly down columns then
 /// across rows, and a final `(x + 1) >> 2`.
-fn fdct4x4(residual: &[i32], out: &mut [i32]) {
+fn fdct4x4_scalar(residual: &[i32], out: &mut [i32]) {
     let mut inter = [0i32; 16];
     // Columns: pre-scale ×16; libvpx nudges the DC of column 0 up by 1.
     for col in 0..4 {
@@ -116,7 +138,7 @@ mod fdct_avx2 {
     // Split into #[target_feature] helper fns (NOT closures — closures inside a
     // target_feature fn may not inherit the feature and then spill __m256i
     // through the stack per call, which cost ~2.5× on first measurement).
-    use super::c;
+    use super::{c, fdct16_1d, fdct32_1d, Lane};
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -162,6 +184,215 @@ mod fdct_avx2 {
         let o5 = rs(_mm256_add_epi32(mul(y1, c(12)), mul(y2, c(20))));
         let o3 = rs(_mm256_sub_epi32(mul(y2, c(12)), mul(y1, c(20))));
         [o0, o1, o2, o3, o4, o5, o6, o7]
+    }
+
+    /// Eight 32-bit lanes of a butterfly. Built only inside the AVX2 functions
+    /// below, into which every method is inlined.
+    #[derive(Clone, Copy)]
+    struct V8(__m256i);
+
+    // SAFETY (all): AVX2 is present wherever a `V8` exists.
+    impl std::ops::Add for V8 {
+        type Output = V8;
+        #[inline(always)]
+        fn add(self, o: V8) -> V8 {
+            V8(unsafe { _mm256_add_epi32(self.0, o.0) })
+        }
+    }
+    impl std::ops::Sub for V8 {
+        type Output = V8;
+        #[inline(always)]
+        fn sub(self, o: V8) -> V8 {
+            V8(unsafe { _mm256_sub_epi32(self.0, o.0) })
+        }
+    }
+    impl std::ops::Neg for V8 {
+        type Output = V8;
+        #[inline(always)]
+        fn neg(self) -> V8 {
+            V8(unsafe { _mm256_sub_epi32(_mm256_setzero_si256(), self.0) })
+        }
+    }
+    impl std::ops::Mul<i64> for V8 {
+        type Output = V8;
+        #[inline(always)]
+        fn mul(self, k: i64) -> V8 {
+            V8(unsafe { _mm256_mullo_epi32(self.0, _mm256_set1_epi32(k as i32)) })
+        }
+    }
+    impl Lane for V8 {
+        // SAFETY: eight `i32` are 32 plain bytes.
+        const ZERO: V8 = V8(unsafe { std::mem::transmute::<[i32; 8], __m256i>([0; 8]) });
+        #[inline(always)]
+        fn rs(self) -> V8 {
+            V8(unsafe {
+                _mm256_srai_epi32::<14>(_mm256_add_epi32(self.0, _mm256_set1_epi32(1 << 13)))
+            })
+        }
+    }
+
+    /// Transpose the 8x8 tile whose rows are `m[at]`, `m[at + 1]`, ...
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn tile(m: &[V8], at: usize) -> [V8; 8] {
+        let m: &[V8; 8] = m[at..at + 8].try_into().unwrap();
+        transpose(m.map(|v| v.0)).map(V8)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn load(p: *const i32) -> __m256i {
+        _mm256_loadu_si256(p as *const __m256i)
+    }
+
+    /// Largest residual magnitude the 32-bit lanes are proven for: all of 8-bit
+    /// video's, and no more.
+    pub(super) const MAX_RESIDUAL: i32 = 255;
+
+    /// The 16x16 and 32x32 DCTs (the scalar ones' arithmetic in 32 bits) for
+    /// residuals of magnitude at most [`MAX_RESIDUAL`]; `false`, with `out`
+    /// untouched, for a block with a larger one. The column pass eight columns at a time, the row pass eight rows.
+    ///
+    /// The bound keeps the largest product sum, the DC row's of the second pass,
+    /// inside `i32` (`wide_fdct_headroom`).
+    ///
+    /// # Safety
+    /// AVX2 present; `N` is 16 or 32 and all three slices hold `N * N` values.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn fdct_large<const N: usize>(
+        residual: &[i32],
+        out: &mut [i32],
+        inter: &mut [i32],
+    ) -> bool {
+        let one = _mm256_set1_epi32(1);
+        let mut widest = _mm256_setzero_si256();
+        for x in (0..N).step_by(8) {
+            let mut i = [V8::ZERO; N];
+            for (r, v) in i.iter_mut().enumerate() {
+                let px = load(residual.as_ptr().add(r * N + x));
+                widest = _mm256_max_epu32(widest, _mm256_abs_epi32(px));
+                *v = V8(_mm256_slli_epi32::<2>(px));
+            }
+            let mut o = [V8::ZERO; N];
+            one_d(&i, &mut o);
+            // The rounding down by 4 that the second pass starts from, and the
+            // transpose that puts its rows in the lanes.
+            for v in &mut o {
+                let up = if N == 32 {
+                    _mm256_sub_epi32(one, _mm256_cmpgt_epi32(v.0, _mm256_setzero_si256()))
+                } else {
+                    one
+                };
+                v.0 = _mm256_srai_epi32::<2>(_mm256_add_epi32(v.0, up));
+            }
+            for y in (0..N).step_by(8) {
+                for (k, v) in tile(&o, y).into_iter().enumerate() {
+                    let at = inter.as_mut_ptr().add((x + k) * N + y);
+                    _mm256_storeu_si256(at as *mut __m256i, v.0);
+                }
+            }
+        }
+        let over = _mm256_cmpgt_epi32(widest, _mm256_set1_epi32(MAX_RESIDUAL));
+        if _mm256_testz_si256(over, over) == 0 {
+            return false;
+        }
+        // `inter[column][row]`: eight rows to a register, columns down.
+        for y in (0..N).step_by(8) {
+            let mut i = [V8::ZERO; N];
+            for (k, v) in i.iter_mut().enumerate() {
+                *v = V8(load(inter.as_ptr().add(k * N + y)));
+            }
+            let mut o = [V8::ZERO; N];
+            one_d(&i, &mut o);
+            if N == 32 {
+                for v in &mut o {
+                    let up = _mm256_add_epi32(one, _mm256_srli_epi32::<31>(v.0));
+                    v.0 = _mm256_srai_epi32::<2>(_mm256_add_epi32(v.0, up));
+                }
+            }
+            for x in (0..N).step_by(8) {
+                for (r, v) in tile(&o, x).into_iter().enumerate() {
+                    let at = out.as_mut_ptr().add((y + r) * N + x);
+                    _mm256_storeu_si256(at as *mut __m256i, v.0);
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn one_d<const N: usize>(i: &[V8; N], o: &mut [V8; N]) {
+        if N == 16 {
+            fdct16_1d(i[..].try_into().unwrap(), (&mut o[..]).try_into().unwrap());
+        } else {
+            fdct32_1d(i[..].try_into().unwrap(), (&mut o[..]).try_into().unwrap());
+        }
+    }
+
+    /// [`super::fdct4x4_scalar`] in 128-bit registers, a column (then a row) to a
+    /// lane.
+    ///
+    /// # Safety
+    /// AVX2 present; both slices hold 16 values.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn fdct4x4(residual: &[i32], out: &mut [i32]) -> bool {
+        let px: [__m128i; 4] =
+            std::array::from_fn(
+                |r| _mm_loadu_si128(residual.as_ptr().add(4 * r) as *const __m128i),
+            );
+        let widest = px.map(|v| _mm_abs_epi32(v)).into_iter();
+        let widest = widest.reduce(|a, b| _mm_max_epu32(a, b)).unwrap();
+        let over = _mm_cmpgt_epi32(widest, _mm_set1_epi32(MAX_RESIDUAL));
+        if _mm_testz_si128(over, over) == 0 {
+            return false;
+        }
+        let mut v = px.map(|v| _mm_slli_epi32::<4>(v));
+        // The nudge of the first sample: up by one, unless it is zero.
+        let first = _mm_cvtsi32_si128((residual[0] != 0) as i32);
+        v[0] = _mm_add_epi32(v[0], first);
+        v = transpose4(bfly4(v));
+        v = transpose4(bfly4(v));
+        for (r, v) in v.into_iter().enumerate() {
+            let o = _mm_srai_epi32::<2>(_mm_add_epi32(v, _mm_set1_epi32(1)));
+            _mm_storeu_si128(out.as_mut_ptr().add(4 * r) as *mut __m128i, o);
+        }
+        true
+    }
+
+    /// [`fdct4`](crate::transform::fdct4) in four lanes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn bfly4(i: [__m128i; 4]) -> [__m128i; 4] {
+        let (s0, s3) = (_mm_add_epi32(i[0], i[3]), _mm_sub_epi32(i[0], i[3]));
+        let (s1, s2) = (_mm_add_epi32(i[1], i[2]), _mm_sub_epi32(i[1], i[2]));
+        let mul = |x, k: i64| _mm_mullo_epi32(x, _mm_set1_epi32(k as i32));
+        let rs = |x| _mm_srai_epi32::<14>(_mm_add_epi32(x, _mm_set1_epi32(1 << 13)));
+        [
+            rs(mul(_mm_add_epi32(s0, s1), c(16))),
+            rs(_mm_add_epi32(mul(s2, c(24)), mul(s3, c(8)))),
+            rs(mul(_mm_sub_epi32(s0, s1), c(16))),
+            rs(_mm_sub_epi32(mul(s3, c(24)), mul(s2, c(8)))),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn transpose4(m: [__m128i; 4]) -> [__m128i; 4] {
+        let (a, b) = (
+            _mm_unpacklo_epi32(m[0], m[1]),
+            _mm_unpackhi_epi32(m[0], m[1]),
+        );
+        let (x, y) = (
+            _mm_unpacklo_epi32(m[2], m[3]),
+            _mm_unpackhi_epi32(m[2], m[3]),
+        );
+        [
+            _mm_unpacklo_epi64(a, x),
+            _mm_unpackhi_epi64(a, x),
+            _mm_unpacklo_epi64(b, y),
+            _mm_unpackhi_epi64(b, y),
+        ]
     }
 
     /// 8×8 i32 transpose across the two 128-bit halves.
@@ -328,10 +559,11 @@ fn use_fdct16() -> bool {
 /// `vpx_fdct16x16`: an `fdct8`-shaped even part on the sums, a rotated odd part
 /// on the differences. All arithmetic in i64; `round_shift` is the 14-bit DCT
 /// rounding. Replaces the O(n²) inverse-basis matmul for 16×16 DCT.
-fn fdct16_1d(inp: &[i64; 16], out: &mut [i64; 16]) {
+#[inline(always)]
+fn fdct16_1d<T: Lane>(inp: &[T; 16], out: &mut [T; 16]) {
     // Stage 1: sums feed the even outputs, differences feed the odd outputs.
-    let mut ih = [0i64; 8];
-    let mut df = [0i64; 8];
+    let mut ih = [T::ZERO; 8];
+    let mut df = [T::ZERO; 8];
     for k in 0..8 {
         ih[k] = inp[k] + inp[15 - k];
         df[k] = inp[7 - k] - inp[8 + k];
@@ -344,27 +576,27 @@ fn fdct16_1d(inp: &[i64; 16], out: &mut [i64; 16]) {
         let x1 = a1 + a2;
         let x2 = a1 - a2;
         let x3 = a0 - a3;
-        out[0] = round_shift((x0 + x1) * c(16)) as i64;
-        out[8] = round_shift((x0 - x1) * c(16)) as i64;
-        out[4] = round_shift(x3 * c(8) + x2 * c(24)) as i64;
-        out[12] = round_shift(x3 * c(24) - x2 * c(8)) as i64;
-        let t2 = round_shift((a6 - a5) * c(16)) as i64;
-        let t3 = round_shift((a6 + a5) * c(16)) as i64;
+        out[0] = T::rs((x0 + x1) * c(16));
+        out[8] = T::rs((x0 - x1) * c(16));
+        out[4] = T::rs(x3 * c(8) + x2 * c(24));
+        out[12] = T::rs(x3 * c(24) - x2 * c(8));
+        let t2 = T::rs((a6 - a5) * c(16));
+        let t3 = T::rs((a6 + a5) * c(16));
         let y0 = a4 + t2;
         let y1 = a4 - t2;
         let y2 = a7 - t3;
         let y3 = a7 + t3;
-        out[2] = round_shift(y0 * c(28) + y3 * c(4)) as i64;
-        out[14] = round_shift(y3 * c(28) - y0 * c(4)) as i64;
-        out[10] = round_shift(y1 * c(12) + y2 * c(20)) as i64;
-        out[6] = round_shift(y2 * c(12) - y1 * c(20)) as i64;
+        out[2] = T::rs(y0 * c(28) + y3 * c(4));
+        out[14] = T::rs(y3 * c(28) - y0 * c(4));
+        out[10] = T::rs(y1 * c(12) + y2 * c(20));
+        out[6] = T::rs(y2 * c(12) - y1 * c(20));
     }
     // Odd part — rotations on the differences `df` into the odd frequencies.
     {
-        let p2 = round_shift((df[5] - df[2]) * c(16)) as i64;
-        let p3 = round_shift((df[4] - df[3]) * c(16)) as i64;
-        let p4 = round_shift((df[4] + df[3]) * c(16)) as i64;
-        let p5 = round_shift((df[5] + df[2]) * c(16)) as i64;
+        let p2 = T::rs((df[5] - df[2]) * c(16));
+        let p3 = T::rs((df[4] - df[3]) * c(16));
+        let p4 = T::rs((df[4] + df[3]) * c(16));
+        let p5 = T::rs((df[5] + df[2]) * c(16));
         let q0 = df[0] + p3;
         let q1 = df[1] + p2;
         let q2 = df[1] - p2;
@@ -373,10 +605,10 @@ fn fdct16_1d(inp: &[i64; 16], out: &mut [i64; 16]) {
         let q5 = df[6] - p5;
         let q6 = df[6] + p5;
         let q7 = df[7] + p4;
-        let r1 = round_shift(q1 * (-c(8)) + q6 * c(24)) as i64;
-        let r2 = round_shift(q2 * c(24) + q5 * c(8)) as i64;
-        let r5 = round_shift(q2 * c(8) - q5 * c(24)) as i64;
-        let r6 = round_shift(q1 * c(24) + q6 * c(8)) as i64;
+        let r1 = T::rs(q1 * (-c(8)) + q6 * c(24));
+        let r2 = T::rs(q2 * c(24) + q5 * c(8));
+        let r5 = T::rs(q2 * c(8) - q5 * c(24));
+        let r6 = T::rs(q1 * c(24) + q6 * c(8));
         let u0 = q0 + r1;
         let u1 = q0 - r1;
         let u2 = q3 + r2;
@@ -385,14 +617,14 @@ fn fdct16_1d(inp: &[i64; 16], out: &mut [i64; 16]) {
         let u5 = q4 + r5;
         let u6 = q7 - r6;
         let u7 = q7 + r6;
-        out[1] = round_shift(u0 * c(30) + u7 * c(2)) as i64;
-        out[9] = round_shift(u1 * c(14) + u6 * c(18)) as i64;
-        out[5] = round_shift(u2 * c(22) + u5 * c(10)) as i64;
-        out[13] = round_shift(u3 * c(6) + u4 * c(26)) as i64;
-        out[3] = round_shift(u3 * (-c(26)) + u4 * c(6)) as i64;
-        out[11] = round_shift(u2 * (-c(10)) + u5 * c(22)) as i64;
-        out[7] = round_shift(u1 * (-c(18)) + u6 * c(14)) as i64;
-        out[15] = round_shift(u0 * (-c(2)) + u7 * c(30)) as i64;
+        out[1] = T::rs(u0 * c(30) + u7 * c(2));
+        out[9] = T::rs(u1 * c(14) + u6 * c(18));
+        out[5] = T::rs(u2 * c(22) + u5 * c(10));
+        out[13] = T::rs(u3 * c(6) + u4 * c(26));
+        out[3] = T::rs(u3 * (-c(26)) + u4 * c(6));
+        out[11] = T::rs(u2 * (-c(10)) + u5 * c(22));
+        out[7] = T::rs(u1 * (-c(18)) + u6 * c(14));
+        out[15] = T::rs(u0 * (-c(2)) + u7 * c(30));
     }
 }
 
@@ -400,7 +632,7 @@ fn fdct16_1d(inp: &[i64; 16], out: &mut [i64; 16]) {
 /// then a row pass (`(x+1)>>2` pre-scale). Output is in the decoder's
 /// dequantized-coefficient scale — the same domain `fdct4x4`/`fdct8x8` produce,
 /// so the decoder's `idct16` inverts it (gated by the round-trip test).
-fn fdct16x16(residual: &[i32], out: &mut [i32], inter: &mut [i64]) {
+fn fdct16x16_scalar(residual: &[i32], out: &mut [i32], inter: &mut [i64]) {
     // `inter` is caller scratch (>= 256): pass 0 writes all 256 entries before
     // pass 1 reads any, so stale contents are unobservable.
     let inter = &mut inter[..256];
@@ -443,9 +675,10 @@ fn use_fdct32() -> bool {
 /// (the RDO path; the `half_round_shift` branch is unused). Eight butterfly
 /// stages alternating between the `step` scratch and `out`; `round_shift` is the
 /// 14-bit DCT rounding (`dct_32_round`). Replaces the O(n²) matmul for 32×32.
-fn fdct32_1d(input: &[i64; 32], out: &mut [i64; 32]) {
-    let rs = |x: i64| round_shift(x) as i64;
-    let mut step = [0i64; 32];
+#[inline(always)]
+fn fdct32_1d<T: Lane>(input: &[T; 32], out: &mut [T; 32]) {
+    let rs = T::rs;
+    let mut step = [T::ZERO; 32];
     // Stage 1
     for k in 0..16 {
         step[k] = input[k] + input[31 - k];
@@ -679,7 +912,7 @@ fn fdct32_1d(input: &[i64; 32], out: &mut [i64; 32]) {
 /// Forward 2-D 32×32 DCT (libvpx `vpx_fdct32x32`): both passes pre-scale ×4 /
 /// asymmetric `(x+1+sign)>>2` round to keep intermediates in range. Output in
 /// the decoder's dequantized-coefficient scale (gated by the round-trip test).
-fn fdct32x32(residual: &[i32], out: &mut [i32], inter: &mut [i64]) {
+fn fdct32x32_scalar(residual: &[i32], out: &mut [i32], inter: &mut [i64]) {
     // `inter` is caller scratch (>= 1024), fully written by the column pass.
     let inter = &mut inter[..1024];
     // Columns
@@ -1112,17 +1345,47 @@ pub fn forward_transform_scratch(
     debug_assert_eq!(residual.len(), n * n);
     debug_assert!(out.len() >= n * n);
     debug_assert!(tmp.len() >= n * n);
+    #[cfg(target_arch = "x86_64")]
+    if tx_type == TxType::DctDct && fdct_avx2_square(residual, n, out, tmp) {
+        return;
+    }
     match (n, tx_type) {
         // Exact integer butterflies for the DCTs (fast; O(n log n)).
-        (4, TxType::DctDct) => fdct4x4(residual, out),
         (8, TxType::DctDct) => fdct8x8(residual, out),
-        (16, TxType::DctDct) if use_fdct16() => fdct16x16(residual, out, tmp),
-        (32, TxType::DctDct) if use_fdct32() => fdct32x32(residual, out, tmp),
+        (4, TxType::DctDct) => fdct4x4_scalar(residual, out),
+        (16, TxType::DctDct) if use_fdct16() => fdct16x16_scalar(residual, out, tmp),
+        (32, TxType::DctDct) if use_fdct32() => fdct32x32_scalar(residual, out, tmp),
         // Everything else (all ADST — and 16/32 DCT under VP9_NO_FDCT16/32)
         // via the inverse-basis transpose.
         _ => {
             let (row_adst, col_adst) = tx_dirs(tx_type);
             forward_2d_matrix(residual, n, row_adst, col_adst, out, tmp);
+        }
+    }
+}
+
+/// The AVX2 4x4, 16x16 and 32x32 DCTs (8x8 dispatches itself), for residuals
+/// in their range: `false` means nothing was done.
+#[cfg(target_arch = "x86_64")]
+fn fdct_avx2_square(residual: &[i32], n: usize, out: &mut [i32], tmp: &mut [i64]) -> bool {
+    let wanted = match n {
+        4 => cfg!(test), // wired up next
+        16 => use_fdct16(),
+        32 => use_fdct32(),
+        _ => false,
+    };
+    let (residual, out, tmp) = (&residual[..n * n], &mut out[..n * n], &mut tmp[..n * n]);
+    if !wanted || !has_avx2() {
+        return false;
+    }
+    // SAFETY: an `i64` slice is twice as many `i32`, of weaker alignment.
+    let inter = unsafe { std::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<i32>(), n * n) };
+    // SAFETY: AVX2 was checked and the slices are `n * n` long.
+    unsafe {
+        match n {
+            4 => fdct_avx2::fdct4x4(residual, out),
+            16 => fdct_avx2::fdct_large::<16>(residual, out, inter),
+            _ => fdct_avx2::fdct_large::<32>(residual, out, inter),
         }
     }
 }
@@ -1313,6 +1576,136 @@ mod tests {
             imp[63] = -range;
             check(&imp);
         }
+    }
+
+    /// The 4x4, 16x16 and 32x32 AVX2 DCTs against the scalar ones: noise, flat
+    /// blocks at both extremes, and blocks signed to line up with every
+    /// horizontal and vertical frequency, which is where the sums peak.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fdct_square_avx2_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0xfeed_beef_cafe_0002u64;
+        for n in [4usize, 16, 32] {
+            let check = |residual: &[i32]| {
+                let mut want = vec![0i32; n * n];
+                let mut got = vec![0x5a5a_5a5ai32; n * n];
+                let mut tmp = vec![-1i64; 1024];
+                match n {
+                    4 => fdct4x4_scalar(residual, &mut want),
+                    16 => fdct16x16_scalar(residual, &mut want, &mut tmp),
+                    _ => fdct32x32_scalar(residual, &mut want, &mut tmp),
+                }
+                assert!(fdct_avx2_square(residual, n, &mut got, &mut tmp));
+                assert_eq!(got, want, "{n}");
+            };
+            for _ in 0..500 {
+                let amp = [3u64, 60, 255][xs(&mut s) as usize % 3];
+                let r: Vec<i32> = (0..n * n)
+                    .map(|_| (xs(&mut s) % (2 * amp + 1)) as i32 - amp as i32)
+                    .collect();
+                check(&r);
+            }
+            let wave = |k: usize, i: usize| {
+                let a = std::f64::consts::PI * (2 * i + 1) as f64 * k as f64 / (2 * n) as f64;
+                a.cos() >= 0.0
+            };
+            for (u, v) in (0..n).flat_map(|u| (0..n).map(move |v| (u, v))) {
+                let r: Vec<i32> = (0..n * n)
+                    .map(|p| {
+                        if wave(u, p % n) == wave(v, p / n) {
+                            255
+                        } else {
+                            -255
+                        }
+                    })
+                    .collect();
+                check(&r);
+                check(&r.iter().map(|&x| -x).collect::<Vec<_>>());
+            }
+            let mut past = vec![0i32; n * n];
+            past[n] = -256;
+            let (mut o, mut t) = (vec![0i32; n * n], vec![0i64; 1024]);
+            assert!(!fdct_avx2_square(&past, n, &mut o, &mut t));
+        }
+    }
+
+    /// No value of the vector 16- and 32-point passes can leave `i32` for
+    /// residuals in -255..=255, whatever the block.
+    ///
+    /// Run over weights on the inputs, the butterflies give each intermediate's
+    /// largest magnitude for inputs of a given size; the second pass gets the
+    /// largest output of the first.
+    #[test]
+    fn wide_fdct_headroom() {
+        use std::cell::Cell;
+        thread_local! {
+            static BOUND: Cell<f64> = const { Cell::new(0.0) };
+            static PEAK: Cell<f64> = const { Cell::new(0.0) };
+        }
+        /// Weights on the inputs, plus the rounding error so far.
+        #[derive(Clone, Copy)]
+        struct W([f64; 32], f64);
+        impl W {
+            fn size(&self) -> f64 {
+                self.0.iter().map(|w| w.abs()).sum::<f64>() * BOUND.get() + self.1
+            }
+            fn seen(self) -> W {
+                PEAK.set(PEAK.get().max(self.size()));
+                self
+            }
+        }
+        impl std::ops::Add for W {
+            type Output = W;
+            fn add(self, o: W) -> W {
+                W(std::array::from_fn(|k| self.0[k] + o.0[k]), self.1 + o.1).seen()
+            }
+        }
+        impl std::ops::Sub for W {
+            type Output = W;
+            fn sub(self, o: W) -> W {
+                self + -o
+            }
+        }
+        impl std::ops::Neg for W {
+            type Output = W;
+            fn neg(self) -> W {
+                W(self.0.map(|w| -w), self.1)
+            }
+        }
+        impl std::ops::Mul<i64> for W {
+            type Output = W;
+            fn mul(self, k: i64) -> W {
+                let k = k as f64;
+                W(self.0.map(|w| w * k), self.1 * k.abs()).seen()
+            }
+        }
+        impl Lane for W {
+            const ZERO: W = W([0.0; 32], 0.0);
+            fn rs(self) -> W {
+                let half = W([0.0; 32], 8192.0);
+                let v = self + half;
+                W(v.0.map(|w| w / 16384.0), self.1 / 16384.0 + 0.5)
+            }
+        }
+        fn pass<const N: usize>(bound: f64, f: fn(&[W; N], &mut [W; N])) -> f64 {
+            BOUND.set(bound);
+            let i: [W; N] = std::array::from_fn(|k| {
+                let mut w = [0.0; 32];
+                w[k] = 1.0;
+                W(w, 0.0)
+            });
+            let mut o = [W::ZERO; N];
+            f(&i, &mut o);
+            o.iter().map(W::size).fold(0.0, f64::max)
+        }
+        let first = pass(255.0 * 4.0, fdct16_1d::<W>);
+        pass(first / 4.0 + 1.0, fdct16_1d::<W>);
+        let first = pass(255.0 * 4.0, fdct32_1d::<W>);
+        pass(first / 4.0 + 1.0, fdct32_1d::<W>);
+        assert!(PEAK.get() < i32::MAX as f64, "{}", PEAK.get());
     }
 
     #[test]
