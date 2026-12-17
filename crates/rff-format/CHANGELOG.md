@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-v0.9.11...rff-format-v0.9.12) - 2026-12-17
+
+### Fixed
+
+- *(rff-format-ogg)* Vorbis that is copied, its packet times, and tags
+
 ## [0.9.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-v0.9.1...rff-format-v0.9.2) - 2026-11-26
 
 ### Added

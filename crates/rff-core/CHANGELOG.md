@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-core-v0.9.11...rff-core-v0.9.12) - 2026-12-17
+
+### Added
+
+- audio settings people expect
+
 ## [0.9.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-core-v0.9.2...rff-core-v0.9.3) - 2026-11-26
 
 ### Added

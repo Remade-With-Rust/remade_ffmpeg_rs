@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.12](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.11...rff-format-ogg-v0.9.12) - 2026-12-17
+
+### Added
+
+- Tags are read from Ogg Vorbis, Opus and FLAC, and written to Ogg.
+
+### Fixed
+
+- Vorbis copied into an Ogg file can be read. The wrong packets were written as its headers.
+- Vorbis packets read from an Ogg file carry their times. They were all 0 before.
+- The last page gives the true length of the stream.
+
 ## [0.9.11](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-ogg-v0.9.10...rff-format-ogg-v0.9.11) - 2026-12-17
 
 ### Improved
