@@ -4,6 +4,12 @@ All notable changes to this crate. Security-relevant changes are listed first in
 each release, under **Security**. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.23](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-mp3-v1.1.22...rff-codec-mp3-v1.1.23) - 2026-12-18
+
+### Other
+
+- updated the following local packages: rusty_mp3
+
 ## [1.1.22](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-mp3-v1.1.21...rff-codec-mp3-v1.1.22) - 2026-12-17
 
 ### Other
