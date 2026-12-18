@@ -193,6 +193,9 @@ pub mod prof {
     }
 }
 
+/// One reservoir frame before assembly: its header, side info and raw main data.
+pub(crate) type BankedFrame = (FrameHeader, SideInfo, Vec<u8>);
+
 /// Persistent encoder state across frames.
 pub struct Mp3Encode {
     /// Analysis filterbank FIFO, `[channel][512]`.
@@ -206,9 +209,12 @@ pub struct Mp3Encode {
     /// **3R1 reservoir-RD** buffered path: raw frames banked for B8 assembly at flush,
     /// the running spare-bit bank (bits, ≤ `RESV_MAX_BANK`), and the smoothed frame
     /// perceptual entropy the causal budget is measured against.
-    resv_frames: Vec<(FrameHeader, SideInfo, Vec<u8>)>,
+    resv_frames: Vec<BankedFrame>,
     resv_bank: usize,
     resv_pe_avg: f32,
+    /// Whether a frame has been banked since the last assembly: the first
+    /// frame seeds the smoothed perceptual entropy instead of blending in.
+    resv_started: bool,
     /// Reusable mid/side PCM scratch, `[mid, side]`. Persisting it across frames
     /// keeps the joint-stereo path allocation-free in steady state — it used to
     /// build two fresh zero-filled `Vec`s (plus an outer one) every frame.
@@ -227,6 +233,7 @@ impl Default for Mp3Encode {
             resv_frames: Vec::new(),
             resv_bank: 0,
             resv_pe_avg: 0.0,
+            resv_started: false,
             ms_scratch: [Vec::new(), Vec::new()],
             stereo_mode: StereoMode::Joint,
         }
@@ -363,12 +370,49 @@ impl Mp3Encode {
         // Bank what this frame left unspent (bounded by the 511-byte back-reference).
         let used = main_data.len() * 8;
         self.resv_bank = (bank + base).saturating_sub(used).min(RESV_MAX_BANK);
-        self.resv_pe_avg = if self.resv_frames.is_empty() {
-            pe
-        } else {
+        self.resv_pe_avg = if self.resv_started {
             0.9 * pe_avg + 0.1 * pe
+        } else {
+            pe
         };
+        self.resv_started = true;
         self.resv_frames.push((fheader, side, main_data));
+    }
+
+    /// A digest of everything one reservoir frame hands the next: the
+    /// analysis FIFO, the MDCT overlap, the block-switch state, the bank and
+    /// its smoothed perceptual entropy. Two encoders with equal digests encode
+    /// the same audio into the same raw frames from then on, which is what
+    /// lets [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel)
+    /// join pieces encoded on different threads without changing a byte.
+    pub(crate) fn state_digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let fifo = self.analysis_fifo.iter().map(|c| &c[..]);
+        let overlap = self.mdct_overlap.iter().map(|c| &c[..]);
+        for channel in fifo.chain(overlap) {
+            for x in channel {
+                x.to_bits().hash(&mut h);
+            }
+        }
+        std::mem::discriminant(&self.prev_block_type).hash(&mut h);
+        std::mem::discriminant(&self.stereo_mode).hash(&mut h);
+        self.resv_bank.hash(&mut h);
+        self.resv_pe_avg.to_bits().hash(&mut h);
+        self.resv_started.hash(&mut h);
+        h.finish()
+    }
+
+    /// Take the raw frames banked so far, leaving the bank and its running
+    /// state as they are.
+    pub(crate) fn take_banked(&mut self) -> Vec<BankedFrame> {
+        std::mem::take(&mut self.resv_frames)
+    }
+
+    /// Replace the banked frames with `frames`, ready for
+    /// [`finish_reservoir_frames`](Self::finish_reservoir_frames).
+    pub(crate) fn set_banked(&mut self, frames: Vec<BankedFrame>) {
+        self.resv_frames = frames;
     }
 
     /// **3R1** — assemble all banked frames into one reservoir-borrowed CBR stream (B8),
@@ -377,6 +421,7 @@ impl Mp3Encode {
         let frames = std::mem::take(&mut self.resv_frames);
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
+        self.resv_started = false;
         bitstream::assemble_stream(&frames)
     }
 
@@ -387,6 +432,7 @@ impl Mp3Encode {
         let frames = std::mem::take(&mut self.resv_frames);
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
+        self.resv_started = false;
         bitstream::assemble_frames(&frames)
     }
 
