@@ -100,12 +100,19 @@ with `push_pcm_f32le` / `push_pcm_s16le`, the layout of a WAV `data` chunk.
 The encoder converts its input in one pass and buffers at most one frame,
 however much audio each call delivers.
 
+To encode a complete buffer on several threads, call
+`encoder.encode_f32_parallel(&pcm, channels, rate, threads)` in place of the push,
+finish and drain steps. The output is byte-identical to the streaming encoder's.
+CBR at 32 to 48 kHz and up to 256 kbps runs in parallel; everything else runs on
+the calling thread.
+
 ## API overview
 
 | Type / function | Purpose |
 |---|---|
 | `Mp3Decoder` | Streaming decoder: `push`, `next_frame`, `flush` |
 | `decode_pipelined` | Two-thread decode of a complete byte slice |
+| `Mp3Encoder::encode_f32_parallel` | Multi-threaded encode of a complete buffer, with identical output |
 | `Mp3Encoder`, `Mp3EncoderConfig` | Streaming encoder: `push_pcm_*`, `next_packet`, `finish` |
 | `vbr_quality_index` | Maps an FFmpeg/LAME-style `-q:a` value (0 = best, 9 = smallest) to a VBR target |
 | `Error` | Typed errors; `Again` and `Eof` follow FFmpeg's drain protocol |
@@ -174,6 +181,20 @@ and on the same kind of input. The machine was shared during that run, so the
 tables above keep their earlier timings and only the round-by-round ratios are
 given here. Instruction counts, which do not depend on load, fall 18–27% for
 the encoder and 14–16% for the decoder.
+
+**Encoding on several threads** (1.4.0, `encode_f32_parallel`, stereo music at
+128 kbps CBR, output identical to one thread), as a speedup over one thread:
+
+| Length | 2 threads | 4 threads | 8 threads | 16 threads |
+|---|--:|--:|--:|--:|
+| 10 s | 1.42× | 2.20× | 2.25× | 1.89× |
+| 30 s | 1.53× | 2.54× | 3.23× | 3.73× |
+| 3 min | 1.71× | 2.67× | 4.03× | 5.95× |
+| 10 min | 1.78× | 2.95× | 4.36× | 6.39× |
+
+These are from Windows on the same processor (8 performance and 8 efficiency
+cores): medians of 11 rounds, the lower of two runs, with about 17% of the
+machine in use by other programs.
 
 A two-stage threaded decoder, `decode_pipelined`, is also available for
 spreading one stream over two cores.

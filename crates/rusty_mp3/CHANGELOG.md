@@ -7,6 +7,16 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.1...rusty_mp3-v1.4.0) - 2026-12-18
+
+### Added
+
+- `Mp3Encoder::encode_f32_parallel` encodes a whole buffer on several threads, with
+  exactly the bytes of the one-thread encoder. 10 minutes of stereo music at 128 kbps
+  take about a sixth of the time on 16 threads. CBR up to 256 kbps at 32, 44.1 and
+  48 kHz runs in parallel; everything else runs on the calling thread. Contributed by
+  @ishubham21 ([#336](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/336)).
+
 ## [1.3.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.0...rusty_mp3-v1.3.1) - 2026-12-17
 
 ### Other

@@ -10,7 +10,7 @@ first (H-02).
 
 A pure-Rust MPEG-1/2/2.5 Layer III decoder and encoder. **No runtime
 dependencies, no I/O, no networking, no threads except the opt-in
-`decode_pipelined`, no global state except relaxed atomic profiling counters, no
+`decode_pipelined` and `encode_f32_parallel`, no global state except relaxed atomic profiling counters, no
 secrets.** It turns bytes into PCM and PCM into bytes, in memory, for whoever
 calls it.
 
@@ -46,6 +46,7 @@ channels (nothing secret is processed).
 | `decode::Mp3Decode::decode_frame` / `decode_frame_entropy` | header + side info + main data slices | the frame-level API (public) |
 | `header::FrameHeader::parse([u8; 4])` | 4 bytes | rejects reserved fields and free format |
 | `Mp3Encoder::push_pcm_{f32,s16,f32le,s16le}` | samples, channel count, rate | sanitized at the boundary (below) |
+| `Mp3Encoder::encode_f32_parallel` | samples, channel count, rate, thread count | the same boundary; a thread count of any size is capped at the cores and at one piece per 32 frames |
 | `encode::Mp3Encode::encode_frame*` | per-channel frame slices | the frame-level API; trusts its caller for slice length |
 
 ## STRIDE pass

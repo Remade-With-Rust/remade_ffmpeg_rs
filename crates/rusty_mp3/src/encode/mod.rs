@@ -193,6 +193,21 @@ pub mod prof {
     }
 }
 
+/// One reservoir frame before assembly: its header, side info and raw main data.
+pub(crate) type BankedFrame = (FrameHeader, SideInfo, Vec<u8>);
+
+/// What one reservoir frame hands the next ([`Mp3Encode::boundary`]): the rate
+/// control exactly, the filterbank and MDCT memories as a 64-bit digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Boundary {
+    bank: usize,
+    pe_avg: u32,
+    started: bool,
+    prev_block_type: crate::frame::BlockType,
+    stereo_mode: StereoMode,
+    audio: u64,
+}
+
 /// Persistent encoder state across frames.
 pub struct Mp3Encode {
     /// Analysis filterbank FIFO, `[channel][512]`.
@@ -206,9 +221,12 @@ pub struct Mp3Encode {
     /// **3R1 reservoir-RD** buffered path: raw frames banked for B8 assembly at flush,
     /// the running spare-bit bank (bits, ≤ `RESV_MAX_BANK`), and the smoothed frame
     /// perceptual entropy the causal budget is measured against.
-    resv_frames: Vec<(FrameHeader, SideInfo, Vec<u8>)>,
+    resv_frames: Vec<BankedFrame>,
     resv_bank: usize,
     resv_pe_avg: f32,
+    /// Whether a frame has been banked since the last assembly: the first
+    /// frame seeds the smoothed perceptual entropy instead of blending in.
+    resv_started: bool,
     /// Reusable mid/side PCM scratch, `[mid, side]`. Persisting it across frames
     /// keeps the joint-stereo path allocation-free in steady state — it used to
     /// build two fresh zero-filled `Vec`s (plus an outer one) every frame.
@@ -227,6 +245,7 @@ impl Default for Mp3Encode {
             resv_frames: Vec::new(),
             resv_bank: 0,
             resv_pe_avg: 0.0,
+            resv_started: false,
             ms_scratch: [Vec::new(), Vec::new()],
             stereo_mode: StereoMode::Joint,
         }
@@ -363,12 +382,121 @@ impl Mp3Encode {
         // Bank what this frame left unspent (bounded by the 511-byte back-reference).
         let used = main_data.len() * 8;
         self.resv_bank = (bank + base).saturating_sub(used).min(RESV_MAX_BANK);
-        self.resv_pe_avg = if self.resv_frames.is_empty() {
-            pe
-        } else {
-            0.9 * pe_avg + 0.1 * pe
-        };
+        self.track_pe(pe);
         self.resv_frames.push((fheader, side, main_data));
+    }
+
+    /// Take a frame's perceptual entropy into the running average.
+    fn track_pe(&mut self, pe: f32) {
+        self.resv_pe_avg = if self.resv_started {
+            0.9 * self.resv_pe_avg + 0.1 * pe
+        } else {
+            pe
+        };
+        self.resv_started = true;
+    }
+
+    /// Take a frame into the running average of perceptual entropy as
+    /// [`encode_frame_reservoir`](Self::encode_frame_reservoir) would, without
+    /// encoding it. A frame's entropy is a function of its own samples, so this
+    /// brings the average, which is the slowest state to settle, to the value
+    /// an encoder that had coded the frames would have.
+    pub(crate) fn skip_frame<C: AsRef<[f32]>>(&mut self, header: &FrameHeader, channels: &[C]) {
+        let nch = header.channel_mode.channels();
+        let granules = header.version.granules();
+        let mut ms = std::mem::take(&mut self.ms_scratch);
+        let use_ms = nch == 2
+            && self.stereo_mode == StereoMode::Joint
+            && Self::decide_stereo(channels, granules, header.sample_rate);
+        if use_ms {
+            let [m, s] = &mut ms;
+            stereo::mid_side_into(channels[0].as_ref(), channels[1].as_ref(), m, s);
+        }
+        let mut pe = 0f32;
+        for gr in 0..granules {
+            for ch in 0..nch {
+                let coded = if use_ms {
+                    ms[ch].as_slice()
+                } else {
+                    channels[ch].as_ref()
+                };
+                pe += psychoacoustic::analyze(&coded[gr * GRANULE_LINES..], header.sample_rate)
+                    .perceptual_entropy;
+            }
+        }
+        self.ms_scratch = ms;
+        self.track_pe(pe);
+    }
+
+    /// The running average of perceptual entropy, as its bits.
+    #[cfg(test)]
+    pub(crate) const fn average(&self) -> u32 {
+        self.resv_pe_avg.to_bits()
+    }
+
+    /// Start with the bank full, where it is for most of most streams. Only
+    /// for an encoder that starts inside a stream: at the start of one there
+    /// are no spare bits to draw on.
+    pub(crate) fn fill_bank(&mut self) {
+        self.resv_bank = RESV_MAX_BANK;
+    }
+
+    /// Everything one reservoir frame hands the next. Two encoders with equal
+    /// boundaries encode the same audio into the same raw frames from then on,
+    /// which is what lets
+    /// [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel)
+    /// join pieces encoded on different threads without changing a byte.
+    ///
+    /// Every field is named, so that a new one does not compile until it is
+    /// either added to [`Boundary`] or listed here as not carried.
+    pub(crate) fn boundary(&self) -> Boundary {
+        let Self {
+            analysis_fifo,
+            mdct_overlap,
+            // The reservoir-free path's donation state: not used by a
+            // reservoir frame.
+            reservoir: _,
+            prev_block_type,
+            // Output, not state.
+            resv_frames: _,
+            resv_bank,
+            resv_pe_avg,
+            resv_started,
+            // Written before it is read in every frame that uses it.
+            ms_scratch: _,
+            stereo_mode,
+        } = self;
+        let mut audio = 0u64;
+        for pair in analysis_fifo
+            .iter()
+            .flat_map(|c| c.chunks_exact(2))
+            .chain(mdct_overlap.iter().flat_map(|c| c.chunks_exact(2)))
+        {
+            // Each step can be undone, so a difference in one pair always shows.
+            let x = u64::from(pair[0].to_bits()) << 32 | u64::from(pair[1].to_bits());
+            audio = (audio ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            audio ^= audio >> 32;
+        }
+        Boundary {
+            bank: *resv_bank,
+            pe_avg: resv_pe_avg.to_bits(),
+            started: *resv_started,
+            prev_block_type: *prev_block_type,
+            stereo_mode: *stereo_mode,
+            audio,
+        }
+    }
+
+    /// Take the raw frames banked so far, leaving the bank and its running
+    /// state as they are.
+    pub(crate) fn take_banked(&mut self) -> Vec<BankedFrame> {
+        std::mem::take(&mut self.resv_frames)
+    }
+
+    /// Replace the banked frames with `frames`, ready for
+    /// [`finish_reservoir_frames`](Self::finish_reservoir_frames).
+    pub(crate) fn set_banked(&mut self, frames: Vec<BankedFrame>) {
+        self.resv_frames = frames;
     }
 
     /// **3R1** — assemble all banked frames into one reservoir-borrowed CBR stream (B8),
@@ -377,6 +505,7 @@ impl Mp3Encode {
         let frames = std::mem::take(&mut self.resv_frames);
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
+        self.resv_started = false;
         bitstream::assemble_stream(&frames)
     }
 
@@ -387,6 +516,7 @@ impl Mp3Encode {
         let frames = std::mem::take(&mut self.resv_frames);
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
+        self.resv_started = false;
         bitstream::assemble_frames(&frames)
     }
 

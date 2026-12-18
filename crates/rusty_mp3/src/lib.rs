@@ -37,6 +37,7 @@ pub mod error;
 pub mod frame;
 pub mod header;
 pub mod layer12;
+mod parallel;
 pub mod tables;
 
 /// MP3 encoder experiment harness — brick tracking, corpus, metrics, variant
@@ -1574,37 +1575,7 @@ impl Mp3Encoder {
                 self.pcm[c].resize(len, 0.0);
             }
             self.drain_frames();
-            // 3R1: all frames are banked — assemble the reservoir stream now and split
-            // it back into fixed-size frame packets (B8 output is frame_size-aligned).
-            if self.reservoir {
-                let assembled: Vec<Vec<u8>> = if self.resv_lookahead {
-                    let fsize = header.frame_size();
-                    let frames = std::mem::take(&mut self.resv_frames_pcm);
-                    let stream = self
-                        .state
-                        .encode_reservoir_lookahead(&frames, self.resv_gain);
-                    stream.chunks(fsize).map(<[u8]>::to_vec).collect()
-                } else {
-                    // Assembled one packet per frame, so nothing is cut back out
-                    // of a contiguous stream with a copy apiece.
-                    self.state.finish_reservoir_frames()
-                };
-                for frame in assembled {
-                    self.emit(frame);
-                }
-            }
-            // Complete the tag now that the totals are known: in place if the
-            // placeholder is still queued, and kept for `lame_tag_frame`.
-            let info = self.tag_info(&header, self.input_samples);
-            if let (Some(tag_header), Some(stats)) = (&self.tag_header, &self.tag_stats) {
-                let tag = encode::lametag::tag_frame(tag_header, stats, &info);
-                if self.packets_out == 0 {
-                    if let Some(front) = self.queue.front_mut() {
-                        front.clone_from(&tag);
-                    }
-                }
-                self.lame_tag = Some(tag);
-            }
+            self.complete(&header);
         }
         self.eof = true;
     }
@@ -1618,6 +1589,136 @@ impl Mp3Encoder {
     #[must_use]
     pub fn lame_tag_frame(&self) -> Option<&[u8]> {
         self.lame_tag.as_deref()
+    }
+
+    /// Assemble the banked reservoir frames (CBR V1) and complete the
+    /// Info/Xing tag: the end of [`finish`](Self::finish), shared with
+    /// [`encode_f32_parallel`](Self::encode_f32_parallel).
+    fn complete(&mut self, header: &FrameHeader) {
+        // 3R1: all frames are banked — assemble the reservoir stream now and split
+        // it back into fixed-size frame packets (B8 output is frame_size-aligned).
+        if self.reservoir {
+            let assembled: Vec<Vec<u8>> = if self.resv_lookahead {
+                let fsize = header.frame_size();
+                let frames = std::mem::take(&mut self.resv_frames_pcm);
+                let stream = self
+                    .state
+                    .encode_reservoir_lookahead(&frames, self.resv_gain);
+                stream.chunks(fsize).map(<[u8]>::to_vec).collect()
+            } else {
+                // Assembled one packet per frame, so nothing is cut back out
+                // of a contiguous stream with a copy apiece.
+                self.state.finish_reservoir_frames()
+            };
+            for frame in assembled {
+                self.emit(frame);
+            }
+        }
+        // Complete the tag now that the totals are known: in place if the
+        // placeholder is still queued, and kept for `lame_tag_frame`.
+        let info = self.tag_info(header, self.input_samples);
+        if let (Some(tag_header), Some(stats)) = (&self.tag_header, &self.tag_stats) {
+            let tag = encode::lametag::tag_frame(tag_header, stats, &info);
+            if self.packets_out == 0 {
+                if let Some(front) = self.queue.front_mut() {
+                    front.clone_from(&tag);
+                }
+            }
+            self.lame_tag = Some(tag);
+        }
+    }
+
+    /// Every packet queued, as one stream.
+    fn drain_all(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(packet) = self.next_packet() {
+            out.extend_from_slice(&packet);
+        }
+        out
+    }
+
+    /// Encode a whole interleaved f32 buffer on up to `threads` threads. The
+    /// bytes are exactly what [`push_pcm_f32`](Self::push_pcm_f32) of the whole
+    /// buffer, [`finish`](Self::finish) and draining every
+    /// [`next_packet`](Self::next_packet) give, whatever `threads` is. No more
+    /// threads run than the machine has cores.
+    ///
+    /// CBR up to 256 kbps at 32, 44.1 and 48 kHz is encoded in parallel. VBR,
+    /// higher bitrates, lower sample rates and short inputs are encoded on the
+    /// calling thread, as is everything on WebAssembly, and so is an encoder
+    /// that has already been given audio: that audio comes first in the stream,
+    /// with any packets not yet taken.
+    ///
+    /// The frames are analysed in pieces, each on its own thread. A piece
+    /// starts its encoder a few frames early, so its filterbank, MDCT overlap
+    /// and bank settle on real audio, and it is kept from the first frame
+    /// where its encoder state equals that of the encoder before it, which
+    /// runs on past its own piece until they meet. Pieces that never meet are
+    /// encoded in order from the previous encoder, so the result never
+    /// depends on how the work was split. The bit reservoir and the tag are
+    /// then assembled once, in order, as `finish` does.
+    ///
+    /// ```
+    /// use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+    ///
+    /// let pcm = vec![0.0f32; 2 * 44_100]; // one second of stereo
+    /// let mp3 = Mp3Encoder::new(Mp3EncoderConfig::default())
+    ///     .encode_f32_parallel(&pcm, 2, 44_100, 8)?;
+    /// assert!(!mp3.is_empty());
+    /// # Ok::<(), rusty_mp3::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`push_pcm_f32`](Self::push_pcm_f32).
+    pub fn encode_f32_parallel(
+        mut self,
+        interleaved: &[f32],
+        channels: u16,
+        sample_rate: u32,
+        threads: usize,
+    ) -> Result<Vec<u8>> {
+        // Audio pushed earlier is part of the stream, and the encoder's state
+        // depends on it.
+        let fresh = self.header.is_none() && !self.eof;
+        // Fixes the header and the rate mode, as the first push does.
+        self.push_with(0, channels, sample_rate, |_| 0.0)?;
+        let in_ch = (channels as usize).max(1);
+        let samples = interleaved.len() / in_ch;
+        match self.header.clone() {
+            Some(header)
+                if fresh
+                    && threads > 1
+                    && !cfg!(target_arch = "wasm32")
+                    && self.reservoir
+                    && !self.resv_lookahead
+                    && samples >= header.version.samples_per_frame() =>
+            {
+                self.input_samples = samples as u64;
+                let total = encode::lametag::frames_for(
+                    self.input_samples,
+                    encode::lametag::ENCODER_DELAY,
+                    header.version.samples_per_frame(),
+                );
+                let banked = parallel::Work {
+                    mode: self.state.stereo_mode(),
+                    header: &header,
+                    pcm: interleaved,
+                    in_ch,
+                    samples,
+                    gain: self.resv_gain,
+                    total: total as usize,
+                }
+                .banked(threads);
+                self.state.set_banked(banked);
+                self.complete(&header);
+                self.eof = true;
+            }
+            _ => {
+                self.push_pcm_f32(interleaved, channels, sample_rate)?;
+                self.finish();
+            }
+        }
+        Ok(self.drain_all())
     }
 
     /// The LAME extension's fields for `input` samples per channel.
