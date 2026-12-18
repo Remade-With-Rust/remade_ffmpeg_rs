@@ -100,12 +100,19 @@ with `push_pcm_f32le` / `push_pcm_s16le`, the layout of a WAV `data` chunk.
 The encoder converts its input in one pass and buffers at most one frame,
 however much audio each call delivers.
 
+To encode a complete buffer on several threads, call
+`encoder.encode_f32_parallel(&pcm, channels, rate, threads)` in place of the push,
+finish and drain steps. The output is byte-identical to the streaming encoder's.
+CBR at 32 to 48 kHz and up to 256 kbps runs in parallel; everything else runs on
+the calling thread.
+
 ## API overview
 
 | Type / function | Purpose |
 |---|---|
 | `Mp3Decoder` | Streaming decoder: `push`, `next_frame`, `flush` |
 | `decode_pipelined` | Two-thread decode of a complete byte slice |
+| `Mp3Encoder::encode_f32_parallel` | Multi-threaded encode of a complete buffer, with identical output |
 | `Mp3Encoder`, `Mp3EncoderConfig` | Streaming encoder: `push_pcm_*`, `next_packet`, `finish` |
 | `vbr_quality_index` | Maps an FFmpeg/LAME-style `-q:a` value (0 = best, 9 = smallest) to a VBR target |
 | `Error` | Typed errors; `Again` and `Eof` follow FFmpeg's drain protocol |

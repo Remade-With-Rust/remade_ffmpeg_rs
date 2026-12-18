@@ -1591,7 +1591,6 @@ impl Mp3Encoder {
         self.lame_tag.as_deref()
     }
 
-    /// The LAME extension's fields for `input` samples per channel.
     /// Assemble the banked reservoir frames (CBR V1) and complete the
     /// Info/Xing tag: the end of [`finish`](Self::finish), shared with
     /// [`encode_f32_parallel`](Self::encode_f32_parallel).
@@ -1629,6 +1628,7 @@ impl Mp3Encoder {
         }
     }
 
+    /// Every packet queued, as one stream.
     fn drain_all(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         while let Ok(packet) = self.next_packet() {
@@ -1640,7 +1640,14 @@ impl Mp3Encoder {
     /// Encode a whole interleaved f32 buffer on up to `threads` threads. The
     /// bytes are exactly what [`push_pcm_f32`](Self::push_pcm_f32) of the whole
     /// buffer, [`finish`](Self::finish) and draining every
-    /// [`next_packet`](Self::next_packet) give.
+    /// [`next_packet`](Self::next_packet) give, whatever `threads` is. No more
+    /// threads run than the machine has cores.
+    ///
+    /// CBR up to 256 kbps at 32, 44.1 and 48 kHz is encoded in parallel. VBR,
+    /// higher bitrates, lower sample rates and short inputs are encoded on the
+    /// calling thread, as is everything on WebAssembly, and so is an encoder
+    /// that has already been given audio: that audio comes first in the stream,
+    /// with any packets not yet taken.
     ///
     /// The frames are analysed in pieces, each on its own thread. A piece
     /// starts its encoder a few frames early, so its filterbank, MDCT overlap
@@ -1649,8 +1656,17 @@ impl Mp3Encoder {
     /// runs on past its own piece until they meet. Pieces that never meet are
     /// encoded in order from the previous encoder, so the result never
     /// depends on how the work was split. The bit reservoir and the tag are
-    /// then assembled once, in order, as `finish` does. Short inputs, VBR and
-    /// the lookahead reservoir encode in order.
+    /// then assembled once, in order, as `finish` does.
+    ///
+    /// ```
+    /// use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+    ///
+    /// let pcm = vec![0.0f32; 2 * 44_100]; // one second of stereo
+    /// let mp3 = Mp3Encoder::new(Mp3EncoderConfig::default())
+    ///     .encode_f32_parallel(&pcm, 2, 44_100, 8)?;
+    /// assert!(!mp3.is_empty());
+    /// # Ok::<(), rusty_mp3::Error>(())
+    /// ```
     ///
     /// # Errors
     /// As [`push_pcm_f32`](Self::push_pcm_f32).
@@ -1661,53 +1677,51 @@ impl Mp3Encoder {
         sample_rate: u32,
         threads: usize,
     ) -> Result<Vec<u8>> {
+        // Audio pushed earlier is part of the stream, and the encoder's state
+        // depends on it.
+        let fresh = self.header.is_none() && !self.eof;
+        // Fixes the header and the rate mode, as the first push does.
+        self.push_with(0, channels, sample_rate, |_| 0.0)?;
         let in_ch = (channels as usize).max(1);
         let samples = interleaved.len() / in_ch;
-        self.push_with(0, channels, sample_rate, |_| 0.0)?;
-        let Some(header) = self.header.clone() else {
-            return Ok(Vec::new());
-        };
-        let spf = header.version.samples_per_frame();
-        let threads = if cfg!(target_arch = "wasm32") {
-            1
-        } else {
-            threads.max(1)
-        };
-        if threads == 1 || !self.reservoir || self.resv_lookahead || samples < spf {
-            self.push_pcm_f32(interleaved, channels, sample_rate)?;
-            self.finish();
-            return Ok(self.drain_all());
+        match self.header.clone() {
+            Some(header)
+                if fresh
+                    && threads > 1
+                    && !cfg!(target_arch = "wasm32")
+                    && self.reservoir
+                    && !self.resv_lookahead
+                    && samples >= header.version.samples_per_frame() =>
+            {
+                self.input_samples = samples as u64;
+                let total = encode::lametag::frames_for(
+                    self.input_samples,
+                    encode::lametag::ENCODER_DELAY,
+                    header.version.samples_per_frame(),
+                );
+                let banked = parallel::Work {
+                    mode: self.state.stereo_mode(),
+                    header: &header,
+                    pcm: interleaved,
+                    in_ch,
+                    samples,
+                    gain: self.resv_gain,
+                    total: total as usize,
+                }
+                .banked(threads);
+                self.state.set_banked(banked);
+                self.complete(&header);
+                self.eof = true;
+            }
+            _ => {
+                self.push_pcm_f32(interleaved, channels, sample_rate)?;
+                self.finish();
+            }
         }
-        let nch = header.channel_mode.channels();
-        self.input_samples = samples as u64;
-        let total =
-            encode::lametag::frames_for(self.input_samples, encode::lametag::ENCODER_DELAY, spf)
-                as usize
-                * spf;
-        let planes: Vec<Vec<f32>> = (0..nch)
-            .map(|c| {
-                let ic = c.min(in_ch - 1);
-                let mut plane: Vec<f32> = (0..samples)
-                    .map(|k| sanitize_sample(interleaved[k * in_ch + ic]))
-                    .collect();
-                plane.resize(total, 0.0);
-                plane
-            })
-            .collect();
-        let banked = parallel::encode_banked(
-            self.state.stereo_mode(),
-            &header,
-            &planes,
-            spf,
-            self.resv_gain,
-            threads,
-        );
-        self.state.set_banked(banked);
-        self.complete(&header);
-        self.eof = true;
         Ok(self.drain_all())
     }
 
+    /// The LAME extension's fields for `input` samples per channel.
     fn tag_info(&self, header: &FrameHeader, input: u64) -> encode::lametag::TagInfo {
         let spf = header.version.samples_per_frame();
         let delay = encode::lametag::ENCODER_DELAY + self.extra_priming;

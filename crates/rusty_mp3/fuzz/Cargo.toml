@@ -7,6 +7,7 @@
 #   cargo +nightly fuzz run decode_frame      # frame-level decoder + header parse
 #   cargo +nightly fuzz run encode            # encoder on hostile PCM + config
 #   cargo +nightly fuzz run pipelined         # two-thread decoder == serial
+#   cargo +nightly fuzz run encode_parallel   # parallel encoder == one encoder
 #   cargo +nightly fuzz run decode -- -max_total_time=600   # bounded run
 #
 # Seeds: corpus/<target>/ (small real streams + ISO conformance excerpts).
@@ -58,3 +59,9 @@ debug-assertions = true
 
 # Detach from the parent workspace.
 [workspace]
+
+[[bin]]
+name = "encode_parallel"
+path = "fuzz_targets/encode_parallel.rs"
+test = false
+doc = false
