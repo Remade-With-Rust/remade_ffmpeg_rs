@@ -46,9 +46,9 @@ fn encode(pcm: &[f32], kbps: u32, threads: usize) -> Vec<u8> {
 fn output_is_identical_on_every_platform() {
     let pcm = material(44_100 * 3);
     for (kbps, expect) in [
-        (96, 0x3e42_ca65_57b3_422c_u64),
-        (128, 0x0255_3035_3b90_3931),
-        (320, 0xe86c_3aa1_2693_597a),
+        (96, 0xd06a_b5bb_702a_b955_u64),
+        (128, 0x0e6b_88d7_a6a6_64f8),
+        (320, 0xd6a0_cc3e_5c01_9d00),
     ] {
         for threads in [1, 4] {
             assert_eq!(

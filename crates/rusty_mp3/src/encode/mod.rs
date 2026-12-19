@@ -564,7 +564,7 @@ impl Mp3Encode {
     /// brings the average, which is the slowest state to settle, to the value
     /// an encoder that had coded the frames would have.
     pub(crate) fn skip_frame<C: AsRef<[f32]>>(&mut self, header: &FrameHeader, channels: &[C]) {
-        let fa = self.analyze_frame(header, channels);
+        let fa = self.analyze_frame(header, channels, true);
         self.track_pe(fa.frame_pe);
     }
 
@@ -686,7 +686,7 @@ impl Mp3Encode {
         quality: Option<f32>,
         budget_fn: impl FnOnce(f32) -> usize,
     ) -> (FrameHeader, SideInfo, Vec<u8>, f32) {
-        let mut fa = self.analyze_frame(header, channels);
+        let mut fa = self.analyze_frame(header, channels, quality.is_none());
         let mask = quality.is_some() && header.version == crate::header::MpegVersion::V1;
         if mask && self.vbr_long_bits > 0.0 {
             fa.short_budget = Some((self.vbr_long_bits as usize).min(MAX_GRANULE_BITS));
@@ -760,6 +760,7 @@ impl Mp3Encode {
         &mut self,
         header: &FrameHeader,
         channels: &[C],
+        high_passed_attacks: bool,
     ) -> FrameAnalysis {
         let nch = header.channel_mode.channels();
         let granules = header.version.granules();
@@ -810,12 +811,33 @@ impl Mp3Encode {
         // M/S flip would make the block-type window oscillate too, and rapid block-type
         // churn breaks MDCT time-domain aliasing cancellation across frames.
         // At most two granules a frame: fixed arrays, not two `Vec`s a frame.
+        let detect = |gr: usize, off: isize| -> bool {
+            let start = (PSY_LAG + gr * GRANULE_LINES) as isize + off
+                - psychoacoustic::ATTACK_CONTEXT as isize;
+            (0..nch).any(|ch| {
+                let seg: Vec<f32> = (0..psychoacoustic::ATTACK_CONTEXT + GRANULE_LINES)
+                    .map(|k| {
+                        let i = (start + k as isize) as usize;
+                        if i < PSY_LAG {
+                            self.psy_history[ch][i]
+                        } else {
+                            raw[ch][i - PSY_LAG]
+                        }
+                    })
+                    .collect();
+                psychoacoustic::detect_attack_hp(&seg)
+            })
+        };
         let mut attacks = [false; 2];
         for (gr, attack) in attacks.iter_mut().enumerate().take(granules) {
-            *attack = (0..nch).any(|ch| {
-                let g = &raw[ch][gr * GRANULE_LINES..(gr + 1) * GRANULE_LINES];
-                psychoacoustic::detect_attack(g)
-            });
+            *attack = if high_passed_attacks {
+                detect(gr, -256) || detect(gr, -64)
+            } else {
+                (0..nch).any(|ch| {
+                    let g = &raw[ch][gr * GRANULE_LINES..(gr + 1) * GRANULE_LINES];
+                    psychoacoustic::detect_attack(g)
+                })
+            };
         }
         let (block_types, new_prev) =
             shortblock::decide_block_types_pair(self.prev_block_type, &attacks[..granules]);
@@ -1090,7 +1112,7 @@ impl Mp3Encode {
         // Pass 1: analyse every frame (advances state once), collect the PE distribution.
         let analyses: Vec<FrameAnalysis> = frames
             .iter()
-            .map(|(h, ch)| self.analyze_frame(h, ch))
+            .map(|(h, ch)| self.analyze_frame(h, ch, true))
             .collect();
         let pe_mean = if analyses.is_empty() {
             1.0

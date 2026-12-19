@@ -262,6 +262,66 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
     false
 }
 
+pub(crate) const ATTACK_CONTEXT: usize = 5 * 64 + 20;
+
+#[must_use]
+pub(crate) fn detect_attack_hp(x: &[f32]) -> bool {
+    const C: [f32; 10] = [
+        -8.65163e-18 * 2.0,
+        -0.00851586 * 2.0,
+        -6.74764e-18 * 2.0,
+        0.0209036 * 2.0,
+        -3.36639e-17 * 2.0,
+        -0.0438162 * 2.0,
+        -1.54175e-17 * 2.0,
+        0.0931738 * 2.0,
+        -5.52212e-17 * 2.0,
+        -0.313819 * 2.0,
+    ];
+    const FLOOR: f32 = 1.0 / 32768.0;
+    let n = x.len() - 20;
+    let hp = |i: usize| -> f32 {
+        let mut acc = x[i + 10];
+        for (j, c) in C.iter().enumerate() {
+            acc += c * (x[i + j] + x[i + 20 - j]);
+        }
+        acc
+    };
+    let mut peak = [FLOOR; 14];
+    let mut full = [FLOOR; 14];
+    for b in 0..14 {
+        for i in b * 64..((b + 1) * 64).min(n) {
+            peak[b] = peak[b].max(hp(i).abs());
+            full[b] = full[b].max(x[i + 10].abs());
+        }
+    }
+    let mut attacks = [false; 4];
+    for i in 0..12 {
+        let (p, prev) = (peak[i + 2], peak[i]);
+        if p < 0.1 * full[i].max(full[i + 1]) {
+            continue;
+        }
+        let intensity = if p > prev {
+            p / prev
+        } else if prev > p * 10.0 {
+            prev / (p * 10.0)
+        } else {
+            0.0
+        };
+        if intensity > 4.4 {
+            attacks[i / 3] = true;
+        }
+    }
+    let short_en: [f32; 4] = std::array::from_fn(|k| peak[2 + 3 * k..5 + 3 * k].iter().sum());
+    for i in 1..4 {
+        let (u, v) = (short_en[i - 1], short_en[i]);
+        if u.max(v) < 40000.0 / 32768.0 && u < 1.7 * v && v < 1.7 * u {
+            attacks[i] = false;
+        }
+    }
+    attacks[1] || attacks[2] || attacks[3]
+}
+
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
 #[must_use]
 pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
@@ -428,6 +488,40 @@ pub(crate) fn entropy_of(
 
 #[cfg(test)]
 mod tests {
+    use super::{detect_attack_hp, ATTACK_CONTEXT};
+
+    fn noise(n: usize, seed: u32, level: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * level
+            })
+            .collect()
+    }
+
+    #[test]
+    fn high_passed_attacks_fire_on_clicks_and_not_on_steady_or_masked_hiss() {
+        let n = ATTACK_CONTEXT + 576;
+        let tone = |i: usize| 0.5 * (i as f32 * 0.0627).sin();
+        let mut click: Vec<f32> = noise(n, 1, 0.001);
+        for (i, x) in click
+            .iter_mut()
+            .enumerate()
+            .skip(ATTACK_CONTEXT + 200)
+            .take(40)
+        {
+            *x += if i % 2 == 0 { 0.6 } else { -0.6 };
+        }
+        assert!(detect_attack_hp(&click));
+        assert!(!detect_attack_hp(&noise(n, 2, 0.3)));
+        let mut masked: Vec<f32> = (0..n).map(tone).collect();
+        let hiss = noise(n, 3, 0.02);
+        for (i, x) in masked.iter_mut().enumerate().skip(ATTACK_CONTEXT + 200) {
+            *x += hiss[i];
+        }
+        assert!(!detect_attack_hp(&masked));
+    }
 
     /// The band-model cache must not grow with rate changes: one model per MPEG
     /// rate, the SAME allocation however often the rate alternates and from any
