@@ -564,7 +564,7 @@ impl Mp3Encode {
     /// brings the average, which is the slowest state to settle, to the value
     /// an encoder that had coded the frames would have.
     pub(crate) fn skip_frame<C: AsRef<[f32]>>(&mut self, header: &FrameHeader, channels: &[C]) {
-        let fa = self.analyze_frame(header, channels, true);
+        let fa = self.analyze_frame(header, channels);
         self.track_pe(fa.frame_pe);
     }
 
@@ -686,7 +686,7 @@ impl Mp3Encode {
         quality: Option<f32>,
         budget_fn: impl FnOnce(f32) -> usize,
     ) -> (FrameHeader, SideInfo, Vec<u8>, f32) {
-        let mut fa = self.analyze_frame(header, channels, quality.is_none());
+        let mut fa = self.analyze_frame(header, channels);
         let mask = quality.is_some() && header.version == crate::header::MpegVersion::V1;
         if mask && self.vbr_long_bits > 0.0 {
             fa.short_budget = Some((self.vbr_long_bits as usize).min(MAX_GRANULE_BITS));
@@ -701,6 +701,7 @@ impl Mp3Encode {
                 .enumerate()
                 .filter(|(_, (_, _, bt))| *bt != BlockType::Short)
                 .map(|(i, _)| f32::from(side.granules[i / nch][i % nch].part2_3_length))
+                .filter(|&bits| bits > 0.0)
                 .collect();
             if !long.is_empty() {
                 let mean = long.iter().sum::<f32>() / long.len() as f32;
@@ -760,7 +761,6 @@ impl Mp3Encode {
         &mut self,
         header: &FrameHeader,
         channels: &[C],
-        high_passed_attacks: bool,
     ) -> FrameAnalysis {
         let nch = header.channel_mode.channels();
         let granules = header.version.granules();
@@ -830,14 +830,7 @@ impl Mp3Encode {
         };
         let mut attacks = [false; 2];
         for (gr, attack) in attacks.iter_mut().enumerate().take(granules) {
-            *attack = if high_passed_attacks {
-                detect(gr, -256) || detect(gr, -64)
-            } else {
-                (0..nch).any(|ch| {
-                    let g = &raw[ch][gr * GRANULE_LINES..(gr + 1) * GRANULE_LINES];
-                    psychoacoustic::detect_attack(g)
-                })
-            };
+            *attack = detect(gr, -256) || detect(gr, -64);
         }
         let (block_types, new_prev) =
             shortblock::decide_block_types_pair(self.prev_block_type, &attacks[..granules]);
@@ -1034,8 +1027,8 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    if let (Some(target_kbps), crate::header::MpegVersion::V1) =
-                        (quality, fheader.version)
+                    if let (Some(target_kbps), crate::header::MpegVersion::V1, false) =
+                        (quality, fheader.version, bt == BlockType::Start)
                     {
                         quantize::loops_mask(
                             &fheader,
@@ -1112,7 +1105,7 @@ impl Mp3Encode {
         // Pass 1: analyse every frame (advances state once), collect the PE distribution.
         let analyses: Vec<FrameAnalysis> = frames
             .iter()
-            .map(|(h, ch)| self.analyze_frame(h, ch, true))
+            .map(|(h, ch)| self.analyze_frame(h, ch))
             .collect();
         let pe_mean = if analyses.is_empty() {
             1.0
@@ -1162,6 +1155,38 @@ mod profile_tests {
             original: true,
             emphasis: 0,
         }
+    }
+
+    #[test]
+    fn silence_does_not_drain_the_vbr_short_block_budget() {
+        let header = cbr_header();
+        let mut enc = Mp3Encode::new();
+        let mut s = 0x1357_9bdfu32;
+        let mut frame = |loud: bool| -> Vec<f32> {
+            (0..2 * GRANULE_LINES)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    if loud {
+                        ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.3
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        for _ in 0..10 {
+            enc.encode_frame_vbr(&header, &[frame(true)], Some(190.0));
+        }
+        let before = enc.vbr_long_bits;
+        for _ in 0..40 {
+            enc.encode_frame_vbr(&header, &[frame(false)], Some(190.0));
+        }
+        assert!(before > 100.0, "{before}");
+        assert!(
+            enc.vbr_long_bits > 0.5 * before,
+            "{} after {before}",
+            enc.vbr_long_bits
+        );
     }
 
     /// **3R1** — the reservoir path must emit a frame-aligned, sync-valid CBR stream
