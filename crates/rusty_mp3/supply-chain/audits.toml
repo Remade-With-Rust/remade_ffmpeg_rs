@@ -5,7 +5,7 @@
 
 [[trusted.libc]]
 criteria = "safe-to-deploy"
-user-id = 55123
+user-id = 55123 # rust-lang-owner
 start = "2024-08-15"
 end = "2027-10-04"
 notes = "rust-lang/libc; the rust-lang-owner account is trusted by mozilla and bytecode-alliance (imported)."
@@ -19,7 +19,7 @@ notes = "rust-lang/libc released via crates.io trusted publishing from the rust-
 
 [[trusted.libm]]
 criteria = "safe-to-deploy"
-user-id = 55123
+user-id = 55123 # rust-lang-owner
 start = "2024-08-15"
 end = "2027-10-04"
 notes = "rust-lang/compiler-builtins (libm), published by rust-lang-owner, the account already trusted here for libc and by mozilla and bytecode-alliance (imported). Pure-Rust maths so the MP3 encoder's output is identical on every architecture."
