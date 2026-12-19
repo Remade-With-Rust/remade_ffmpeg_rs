@@ -4,6 +4,7 @@
 //! hotspot (`lab::bricks::accel` → SIMD), but the scalar path is the reference the
 //! SIMD twin will be checked against.
 
+use super::dmath::Det;
 use std::cell::RefCell;
 use std::f32::consts::PI;
 
@@ -53,7 +54,7 @@ impl Twiddles {
         let mut len = 2usize;
         while len <= n {
             let ang = -2.0 * PI / len as f32;
-            let (wr, wi) = (ang.cos(), ang.sin());
+            let (wr, wi) = (ang.dcos(), ang.dsin());
             let half = len / 2;
             let off = half - 1;
             re[off] = 1.0;
@@ -205,8 +206,8 @@ mod tests {
         for k in 0..n {
             for t in 0..n {
                 let ang = -2.0 * PI * (k * t) as f32 / n as f32;
-                or[k] += re[t] * ang.cos() - im[t] * ang.sin();
-                oi[k] += re[t] * ang.sin() + im[t] * ang.cos();
+                or[k] += re[t] * ang.dcos() - im[t] * ang.dsin();
+                oi[k] += re[t] * ang.dsin() + im[t] * ang.dcos();
             }
         }
         (or, oi)
@@ -232,7 +233,7 @@ mod tests {
         let mut len = 2usize;
         while len <= n {
             let ang = -2.0 * PI / len as f32;
-            let (wr, wi) = (ang.cos(), ang.sin());
+            let (wr, wi) = (ang.dcos(), ang.dsin());
             let half = len / 2;
             let mut base = 0;
             while base < n {
@@ -306,7 +307,7 @@ mod tests {
         let n = 256;
         let bin = 8;
         let mut re: Vec<f32> = (0..n)
-            .map(|t| (2.0 * PI * bin as f32 * t as f32 / n as f32).cos())
+            .map(|t| (2.0 * PI * bin as f32 * t as f32 / n as f32).dcos())
             .collect();
         let mut im = vec![0f32; n];
         fft(&mut re, &mut im);
