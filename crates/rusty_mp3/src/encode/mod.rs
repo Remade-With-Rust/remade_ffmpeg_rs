@@ -17,6 +17,115 @@ use crate::decode::scalefactors::ScaleFactors;
 use crate::frame::{BlockType, GranuleSideInfo, SideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
+const BEST: [(&str, &str); 18] = [
+    ("MP3_ALLOC", "pe"),
+    ("MP3_PSY", "ear"),
+    ("MP3_EAR_ADD", "power"),
+    ("MP3_EAR_TIME", "0"),
+    ("MP3_MSFIX", "1"),
+    ("MP3_MSFIX_PE", "1"),
+    ("MP3_EAR_DZ", "0.5"),
+    ("MP3_ALLOC_BLEND", "1"),
+    ("MP3_LOWPASS", "1"),
+    ("MP3_EAR_TONAL", "20"),
+    ("MP3_EAR_CAP", "1"),
+    ("MP3_PSY_ALIGN", "1"),
+    ("MP3_SHAPE", "rd"),
+    ("MP3_GALLOP", "1"),
+    ("MP3_RD_SSD", "1"),
+    ("MP3_SEED", "1"),
+    ("MP3_RD_AGE", "3"),
+    ("MP3_EAR_HIGH", "12"),
+];
+
+pub(crate) fn knob(name: &str) -> std::result::Result<String, std::env::VarError> {
+    match std::env::var(name) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if std::env::var("MP3_PROFILE").as_deref() == Ok("classic") {
+                return Err(e);
+            }
+            BEST.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+                .ok_or(e)
+        }
+    }
+}
+
+macro_rules! env_str {
+    ($name:literal) => {{
+        static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        V.get_or_init(|| crate::encode::knob($name).unwrap_or_default())
+            .as_str()
+    }};
+}
+
+pub(crate) mod dmath {
+    pub trait Det {
+        fn dpowf(self, y: Self) -> Self;
+        fn dln(self) -> Self;
+        fn dlog10(self) -> Self;
+        fn dlog2(self) -> Self;
+        fn dexp(self) -> Self;
+        fn dsinh(self) -> Self;
+        fn dcos(self) -> Self;
+        fn dsin(self) -> Self;
+    }
+    impl Det for f64 {
+        fn dpowf(self, y: Self) -> Self {
+            libm::pow(self, y)
+        }
+        fn dln(self) -> Self {
+            libm::log(self)
+        }
+        fn dlog10(self) -> Self {
+            libm::log10(self)
+        }
+        fn dlog2(self) -> Self {
+            libm::log2(self)
+        }
+        fn dexp(self) -> Self {
+            libm::exp(self)
+        }
+        fn dsinh(self) -> Self {
+            libm::sinh(self)
+        }
+        fn dcos(self) -> Self {
+            libm::cos(self)
+        }
+        fn dsin(self) -> Self {
+            libm::sin(self)
+        }
+    }
+    impl Det for f32 {
+        fn dpowf(self, y: Self) -> Self {
+            libm::powf(self, y)
+        }
+        fn dln(self) -> Self {
+            libm::logf(self)
+        }
+        fn dlog10(self) -> Self {
+            libm::log10f(self)
+        }
+        fn dlog2(self) -> Self {
+            libm::log2f(self)
+        }
+        fn dexp(self) -> Self {
+            libm::expf(self)
+        }
+        fn dsinh(self) -> Self {
+            libm::sinhf(self)
+        }
+        fn dcos(self) -> Self {
+            libm::cosf(self)
+        }
+        fn dsin(self) -> Self {
+            libm::sinf(self)
+        }
+    }
+}
+
 pub mod antialias;
 pub mod bitstream;
 pub mod fft;
@@ -233,6 +342,8 @@ pub struct Mp3Encode {
     ms_scratch: [Vec<f32>; 2],
     /// How a two-channel stream is coded ([`set_stereo_mode`](Self::set_stereo_mode)).
     stereo_mode: StereoMode,
+    ear_memory: [Vec<f64>; 2],
+    psy_history: [Vec<f32>; 2],
 }
 
 impl Default for Mp3Encode {
@@ -248,6 +359,8 @@ impl Default for Mp3Encode {
             resv_started: false,
             ms_scratch: [Vec::new(), Vec::new()],
             stereo_mode: StereoMode::Joint,
+            ear_memory: [Vec::new(), Vec::new()],
+            psy_history: [vec![0.0; psy_lag()], vec![0.0; psy_lag()]],
         }
     }
 }
@@ -290,7 +403,7 @@ enum StereoOverride {
 /// last unexplained one in the encoder's steady state.
 fn stereo_override() -> Option<StereoOverride> {
     static V: std::sync::OnceLock<Option<StereoOverride>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("MP3_STEREO").as_deref() {
+    *V.get_or_init(|| match crate::encode::knob("MP3_STEREO").as_deref() {
         Ok("lr") => Some(StereoOverride::Lr),
         Ok("ms") => Some(StereoOverride::Ms),
         Ok("pe") => Some(StereoOverride::Pe),
@@ -302,6 +415,21 @@ fn stereo_override() -> Option<StereoOverride> {
 /// average draws extra bits from the bank (capped by what's physically available),
 /// an easier one banks — sum-preserving around the CBR `base`, so the average bitrate
 /// holds and the bank never goes negative (⇒ B8's cumulative constraint is satisfied).
+fn psy_lag() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        crate::encode::knob("MP3_PSY_LAG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(768)
+    })
+}
+
+fn psy_align() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_str!("MP3_PSY_ALIGN") == "1")
+}
+
 fn reservoir_budget(pe: f32, pe_avg: f32, base: usize, bank: usize, gain: f32) -> usize {
     if pe_avg <= 0.0 || gain <= 0.0 {
         return base;
@@ -311,6 +439,58 @@ fn reservoir_budget(pe: f32, pe_avg: f32, base: usize, bank: usize, gain: f32) -
     // draw at most the available bank; give back at most 30% of base (don't starve).
     let extra = extra.clamp(-(base as i64) * 3 / 10, bank.min(RESV_MAX_BANK) as i64);
     ((base as i64) + extra).max(base as i64 / 2) as usize
+}
+
+/// LAME's bandwidth for a total bitrate: the nearest entry of its table.
+fn lowpass_hz(kbps: u32) -> f64 {
+    const TABLE: [(u32, f64); 17] = [
+        (8, 2000.0),
+        (16, 3700.0),
+        (24, 3900.0),
+        (32, 5500.0),
+        (40, 7000.0),
+        (48, 7500.0),
+        (56, 10000.0),
+        (64, 11000.0),
+        (80, 13500.0),
+        (96, 15100.0),
+        (112, 15600.0),
+        (128, 17000.0),
+        (160, 17500.0),
+        (192, 18600.0),
+        (224, 19400.0),
+        (256, 19700.0),
+        (320, 20500.0),
+    ];
+    TABLE
+        .iter()
+        .min_by_key(|(k, _)| k.abs_diff(kbps))
+        .map_or(20500.0, |&(_, hz)| hz)
+}
+
+/// Per-subband gains for the analysis-filterbank lowpass, as LAME builds them
+/// (`lame_init_params_ppflt`): bands at or above the cutoff are zeroed and the
+/// band below fades over three quarters of a band with a quarter cosine.
+fn lowpass_gains(kbps: u32, sample_rate: u32) -> Option<[f32; 32]> {
+    if env_str!("MP3_LOWPASS") != "1" {
+        return None;
+    }
+    let cutoff = lowpass_hz(kbps).min(f64::from(sample_rate) / 2.0);
+    let edge = 2.0 * cutoff / f64::from(sample_rate);
+    let stop = (0..32).find(|&b| f64::from(b) / 31.0 >= edge)?;
+    let (low, high) = ((f64::from(stop) - 0.75) / 31.0, f64::from(stop) / 31.0);
+    let mut gains = [1.0f32; 32];
+    for (band, gain) in gains.iter_mut().enumerate() {
+        let x = (band as f64 / 31.0 - low) / (high - low + 1e-20);
+        *gain = if x > 1.0 {
+            0.0
+        } else if x <= 0.0 {
+            1.0
+        } else {
+            dmath::Det::dcos(std::f64::consts::FRAC_PI_2 * x) as f32
+        };
+    }
+    Some(gains)
 }
 
 impl Mp3Encode {
@@ -396,36 +576,47 @@ impl Mp3Encode {
         self.resv_started = true;
     }
 
+    fn psy_window(&self, raw: [&[f32]; 2], ch: usize, use_ms: bool, gr: usize) -> Vec<f32> {
+        let at = |c: usize, i: usize| -> f32 {
+            if i < psy_lag() {
+                self.psy_history[c][i]
+            } else {
+                raw[c].get(i - psy_lag()).copied().unwrap_or(0.0)
+            }
+        };
+        let start = gr * GRANULE_LINES;
+        (start..start + 1024)
+            .map(|i| {
+                if use_ms {
+                    let (l, r) = (at(0, i), at(1, i));
+                    if ch == 0 {
+                        (l + r) * std::f32::consts::FRAC_1_SQRT_2
+                    } else {
+                        (l - r) * std::f32::consts::FRAC_1_SQRT_2
+                    }
+                } else {
+                    at(ch, i)
+                }
+            })
+            .collect()
+    }
+
+    fn remember_pcm(&mut self, raw: [&[f32]; 2]) {
+        for (history, pcm) in self.psy_history.iter_mut().zip(raw) {
+            let mut joined: Vec<f32> = history.iter().copied().chain(pcm.iter().copied()).collect();
+            let cut = joined.len() - psy_lag();
+            *history = joined.split_off(cut);
+        }
+    }
+
     /// Take a frame into the running average of perceptual entropy as
     /// [`encode_frame_reservoir`](Self::encode_frame_reservoir) would, without
     /// encoding it. A frame's entropy is a function of its own samples, so this
     /// brings the average, which is the slowest state to settle, to the value
     /// an encoder that had coded the frames would have.
     pub(crate) fn skip_frame<C: AsRef<[f32]>>(&mut self, header: &FrameHeader, channels: &[C]) {
-        let nch = header.channel_mode.channels();
-        let granules = header.version.granules();
-        let mut ms = std::mem::take(&mut self.ms_scratch);
-        let use_ms = nch == 2
-            && self.stereo_mode == StereoMode::Joint
-            && Self::decide_stereo(channels, granules, header.sample_rate);
-        if use_ms {
-            let [m, s] = &mut ms;
-            stereo::mid_side_into(channels[0].as_ref(), channels[1].as_ref(), m, s);
-        }
-        let mut pe = 0f32;
-        for gr in 0..granules {
-            for ch in 0..nch {
-                let coded = if use_ms {
-                    ms[ch].as_slice()
-                } else {
-                    channels[ch].as_ref()
-                };
-                pe += psychoacoustic::analyze(&coded[gr * GRANULE_LINES..], header.sample_rate)
-                    .perceptual_entropy;
-            }
-        }
-        self.ms_scratch = ms;
-        self.track_pe(pe);
+        let fa = self.analyze_frame(header, channels);
+        self.track_pe(fa.frame_pe);
     }
 
     /// The running average of perceptual entropy, as its bits.
@@ -465,6 +656,8 @@ impl Mp3Encode {
             // Written before it is read in every frame that uses it.
             ms_scratch: _,
             stereo_mode,
+            ear_memory,
+            psy_history,
         } = self;
         let mut audio = 0u64;
         for pair in analysis_fifo
@@ -476,6 +669,18 @@ impl Mp3Encode {
             let x = u64::from(pair[0].to_bits()) << 32 | u64::from(pair[1].to_bits());
             audio = (audio ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             audio ^= audio >> 32;
+        }
+        for value in psy_history.iter().flatten() {
+            audio = (audio ^ u64::from(value.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            audio ^= audio >> 32;
+        }
+        for (ch, memory) in ear_memory.iter().enumerate() {
+            audio = (audio ^ (memory.len() as u64 | (ch as u64) << 48))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for value in memory {
+                audio = (audio ^ value.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                audio ^= audio >> 32;
+            }
         }
         Boundary {
             bank: *resv_bank,
@@ -509,15 +714,13 @@ impl Mp3Encode {
         bitstream::assemble_stream(&frames)
     }
 
-    /// [`finish_reservoir`](Self::finish_reservoir), one packet per frame: the
-    /// stream-level encoder emits frames as packets, and assembling them
-    /// directly saves cutting one contiguous stream back up with a copy apiece.
-    pub(crate) fn finish_reservoir_frames(&mut self) -> Vec<Vec<u8>> {
-        let frames = std::mem::take(&mut self.resv_frames);
+    /// Take the banked frames and reset the reservoir state, as
+    /// [`finish_reservoir`](Self::finish_reservoir) does before assembling.
+    pub(crate) fn end_bank(&mut self) -> Vec<BankedFrame> {
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
         self.resv_started = false;
-        bitstream::assemble_frames(&frames)
+        std::mem::take(&mut self.resv_frames)
     }
 
     /// Analyse every granule×channel of a frame (advancing the filterbank/MDCT state)
@@ -525,6 +728,17 @@ impl Mp3Encode {
     /// budget chosen by `budget_fn(frame_pe)` — the seam that lets B7 pass a flat
     /// per-region budget and 3R1 pass a reservoir-weighted one. Returns the (possibly
     /// M/S) header, side info, raw main data, and the frame's total perceptual entropy.
+    pub(crate) fn encode_frame_vbr<C: AsRef<[f32]>>(
+        &mut self,
+        header: &FrameHeader,
+        channels: &[C],
+        quality: Option<f32>,
+    ) -> (FrameHeader, SideInfo, Vec<u8>) {
+        let budget = bitstream::region_capacity(header) * 8;
+        let (h, s, d, _) = self.encode_frame_raw(header, channels, quality, |_| budget);
+        (h, s, d)
+    }
+
     fn encode_frame_raw<C: AsRef<[f32]>>(
         &mut self,
         header: &FrameHeader,
@@ -587,6 +801,7 @@ impl Mp3Encode {
     ) -> FrameAnalysis {
         let nch = header.channel_mode.channels();
         let granules = header.version.granules();
+        let lowpass = lowpass_gains(header.bitrate_kbps, header.sample_rate);
 
         // Mid/side is a joint-stereo tool: stereo and dual channel code left and
         // right in every frame, so the decision (and `MP3_STEREO`) is not consulted.
@@ -653,7 +868,7 @@ impl Mp3Encode {
         for (gr, attack) in attacks.iter_mut().enumerate().take(granules) {
             *attack = (0..nch).any(|ch| {
                 let g = &raw[ch][gr * GRANULE_LINES..(gr + 1) * GRANULE_LINES];
-                psychoacoustic::detect_attack(g)
+                env_str!("MP3_BLOCKS") != "long" && psychoacoustic::detect_attack(g)
             });
         }
         let (block_types, new_prev) =
@@ -686,20 +901,104 @@ impl Mp3Encode {
             // only the PCM, never the spectrum, so running it first changes
             // nothing it computes; `frame_pe` still accumulates in channel order.
             let first = analyzed.len();
+            let shared: Option<[[f32; 513]; 4]> = (psy_align() && use_ms && nch == 2).then(|| {
+                let (lre, lim) = psychoacoustic::spectrum(&self.psy_window(raw, 0, false, gr));
+                let (rre, rim) = psychoacoustic::spectrum(&self.psy_window(raw, 1, false, gr));
+                let mut out = [[0f32; 513]; 4];
+                for k in 0..513 {
+                    let pl = lre[k] * lre[k] + lim[k] * lim[k];
+                    let pr = rre[k] * rre[k] + rim[k] * rim[k];
+                    let cross = lre[k] * rre[k] + lim[k] * rim[k];
+                    out[0][k] = pl;
+                    out[1][k] = pr;
+                    out[2][k] = ((pl + pr + 2.0 * cross) * 0.5).max(0.0);
+                    out[3][k] = ((pl + pr - 2.0 * cross) * 0.5).max(0.0);
+                }
+                out
+            });
+            let lr_limit = (use_ms && env_str!("MP3_MSFIX") == "1").then(|| {
+                let (left, right) = if let Some([pl, pr, _, _]) = &shared {
+                    (
+                        psychoacoustic::ear_from_power(pl, fheader.sample_rate),
+                        psychoacoustic::ear_from_power(pr, fheader.sample_rate),
+                    )
+                } else if psy_align() {
+                    (
+                        psychoacoustic::ear_only(
+                            &self.psy_window(raw, 0, false, gr),
+                            fheader.sample_rate,
+                        ),
+                        psychoacoustic::ear_only(
+                            &self.psy_window(raw, 1, false, gr),
+                            fheader.sample_rate,
+                        ),
+                    )
+                } else {
+                    (
+                        psychoacoustic::ear_only(
+                            &raw[0][gr * GRANULE_LINES..],
+                            fheader.sample_rate,
+                        ),
+                        psychoacoustic::ear_only(
+                            &raw[1][gr * GRANULE_LINES..],
+                            fheader.sample_rate,
+                        ),
+                    )
+                };
+                std::array::from_fn::<f32, { crate::frame::SFB_LONG }, _>(|b| left[b].min(right[b]))
+            });
             for ch in 0..nch {
                 // Psymodel on the CODED domain (M/S or L/R): stateless and frame-local,
                 // so it follows the mode without the lapped-overlap constraint.
+                let timed = env_str!("MP3_PSY") == "ear" && env_str!("MP3_EAR_TIME") == "1";
+                let aligned =
+                    (psy_align() && shared.is_none()).then(|| self.psy_window(raw, ch, use_ms, gr));
                 let mut psy = prof::time(&prof::PSY, || {
-                    psychoacoustic::analyze(&coded[ch][gr * GRANULE_LINES..], fheader.sample_rate)
+                    if let Some(p) = &shared {
+                        psychoacoustic::analyze_power(
+                            &p[2 + ch],
+                            fheader.sample_rate,
+                            timed.then_some(&mut self.ear_memory[ch]),
+                            timed || lr_limit.is_none(),
+                        )
+                    } else {
+                        psychoacoustic::analyze_with(
+                            aligned
+                                .as_deref()
+                                .unwrap_or_else(|| &coded[ch][gr * GRANULE_LINES..]),
+                            fheader.sample_rate,
+                            timed.then_some(&mut self.ear_memory[ch]),
+                            timed || lr_limit.is_none(),
+                        )
+                    }
                 });
+                if let Some(limit) = &lr_limit {
+                    psy.thresholds = *limit;
+                    if env_str!("MP3_MSFIX_PE") == "1" {
+                        psy.perceptual_entropy = psychoacoustic::entropy_of(
+                            &psy.band_energy,
+                            fheader.sample_rate,
+                            &psy.thresholds,
+                        );
+                    }
+                }
                 if !matches!(fheader.version, crate::header::MpegVersion::V1) {
                     psy.thresholds = [f32::MAX; crate::frame::SFB_LONG];
                 }
                 frame_pe += psy.perceptual_entropy;
                 let gpcm = &raw[ch][gr * GRANULE_LINES..];
-                let sub = prof::time(&prof::FILTERBANK, || {
+                let mut sub = prof::time(&prof::FILTERBANK, || {
                     filterbank::analyze(gpcm, &mut self.analysis_fifo[ch])
                 });
+                if let Some(gains) = &lowpass {
+                    for (band, gain) in sub.iter_mut().zip(gains) {
+                        if *gain < 1.0 {
+                            for x in band.iter_mut() {
+                                *x *= gain;
+                            }
+                        }
+                    }
+                }
                 let freq = prof::time(&prof::MDCT, || {
                     let mut freq = mdct::forward(&sub, bt, &mut self.mdct_overlap[ch]);
                     antialias::expand(&block, &mut freq);
@@ -724,6 +1023,7 @@ impl Mp3Encode {
         // `coded`'s last use is inside the loop, so the borrow of `ms` has ended
         // and the scratch can go back for the next frame to reuse.
         self.ms_scratch = ms;
+        self.remember_pcm(raw);
         FrameAnalysis {
             fheader,
             analyzed,
@@ -739,8 +1039,59 @@ impl Mp3Encode {
         frame_budget: usize,
         quality: Option<f32>,
     ) -> (FrameHeader, SideInfo, Vec<u8>) {
+        if quality.is_some() && env_str!("MP3_VBR") == "peak" {
+            let allowed: f32 = env_str!("MP3_VBR_DB").parse().unwrap_or(0.0);
+            let ladder: Vec<u32> = [
+                32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+            ]
+            .into_iter()
+            .filter(|&k| crate::snap_bitrate(fa.fheader.version, k) == k)
+            .collect();
+            let at = |k: u32| {
+                let mut h = fa.fheader.clone();
+                h.bitrate_kbps = k;
+                let (mut h, s, d, worst) = Self::quantize_frame_scored(
+                    fa,
+                    bitstream::region_capacity(&h) * 8,
+                    None,
+                    Some(k),
+                );
+                h.bitrate_kbps = bitstream::smallest_bitrate_for(&h, d.len());
+                ((h, s, d), worst)
+            };
+            let (mut lo, mut hi) = (0usize, ladder.len() - 1);
+            let mut best = at(ladder[hi]);
+            if best.1 > allowed {
+                return best.0;
+            }
+            while lo < hi {
+                let mid = usize::midpoint(lo, hi);
+                let tried = at(ladder[mid]);
+                if tried.1 <= allowed {
+                    hi = mid;
+                    best = tried;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return best.0;
+        }
+        let (h, s, d, _) = Self::quantize_frame_scored(fa, frame_budget, quality, None);
+        (h, s, d)
+    }
+
+    fn quantize_frame_scored(
+        fa: &FrameAnalysis,
+        frame_budget: usize,
+        quality: Option<f32>,
+        kbps: Option<u32>,
+    ) -> (FrameHeader, SideInfo, Vec<u8>, f32) {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut worst = f32::NEG_INFINITY;
         let mut fheader = fa.fheader.clone();
+        if let Some(k) = kbps {
+            fheader.bitrate_kbps = k;
+        }
         let nch = fheader.channel_mode.channels();
         let n_units = fa.analyzed.len().max(1);
         // VBR: the quality target IS a target bitrate, so it becomes a per-granule
@@ -768,9 +1119,37 @@ impl Mp3Encode {
         // The main-data region is capacity-bounded by the header, so the writer
         // never needs to grow.
         let mut main = BitWriter::with_capacity(bitstream::region_capacity(&fheader));
+        let alloc_pe = env_str!("MP3_ALLOC") == "pe";
+        let mean_pe = fa
+            .analyzed
+            .iter()
+            .map(|(_, p, _)| p.perceptual_entropy)
+            .sum::<f32>()
+            / n_units as f32;
+        let blend = if env_str!("MP3_ALLOC_BLEND") == "1" {
+            ((fheader.bitrate_kbps as f32 - 128.0) / 128.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let weights: Vec<f32> = fa
+            .analyzed
+            .iter()
+            .map(|(_, p, _)| {
+                let w = p.perceptual_entropy.max(0.1 * mean_pe + 1.0);
+                (1.0 - blend) * w + blend * mean_pe.max(1.0)
+            })
+            .collect();
+        let mut remaining = per_gran * n_units;
+        let mut seeds: [Option<i32>; 2] = [None, None];
         for (idx, (freq, psy, bt)) in fa.analyzed.iter().enumerate() {
             let (gr, ch) = (idx / nch, idx % nch);
             let bt = *bt;
+            let per_gran = if alloc_pe {
+                let rest: f32 = weights[idx..].iter().sum();
+                ((remaining as f32 * weights[idx] / rest) as usize).min(MAX_GRANULE_BITS)
+            } else {
+                per_gran
+            };
             let quant = prof::time(&prof::QUANT, || {
                 if bt == BlockType::Short {
                     prof::N_SHORT.fetch_add(1, Relaxed);
@@ -786,10 +1165,16 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    quantize::loops(&fheader, freq, psy, per_gran, bt)
+                    quantize::loops_seeded(&fheader, freq, psy, per_gran, bt, seeds[ch])
                 }
             });
 
+            if bt != BlockType::Short && kbps.is_some() {
+                worst = worst.max(quantize::peak_excess_db(&fheader, freq, psy, &quant));
+            }
+            if bt != BlockType::Short {
+                seeds[ch] = Some(i32::from(quant.side.global_gain));
+            }
             side.granules[gr][ch] = quant.side.clone();
             let mut sfac = ScaleFactors::default();
             if bt == BlockType::Short {
@@ -808,6 +1193,7 @@ impl Mp3Encode {
                 huffman::encode(&quant, &fheader, &mut main);
             });
             side.granules[gr][ch].part2_3_length = (main.bit_len() - part2_3_start) as u16;
+            remaining = remaining.saturating_sub(main.bit_len() - part2_3_start);
         }
         let main_data = main.finish();
         if quality.is_some() {
@@ -827,10 +1213,10 @@ impl Mp3Encode {
             if main_data.len() > ceiling {
                 let (mut h, s, d) = Self::quantize_frame(fa, ceiling * 8, None);
                 h.bitrate_kbps = bitstream::smallest_bitrate_for(&h, d.len());
-                return (h, s, d);
+                return (h, s, d, worst);
             }
         }
-        (fheader, side, main_data)
+        (fheader, side, main_data, worst)
     }
 
     /// **3R1 LOOKAHEAD** — encode a whole CBR stream with two-pass reservoir allocation:
@@ -1009,7 +1395,7 @@ mod profile_tests {
     #[test]
     #[ignore = "needs MP3_BLOCK_CLIP pointing at a real WAV"]
     fn block_mix_real_clip() {
-        let Ok(path) = std::env::var("MP3_BLOCK_CLIP") else {
+        let Ok(path) = crate::encode::knob("MP3_BLOCK_CLIP") else {
             eprintln!("set MP3_BLOCK_CLIP=<f32le mono wav> to run");
             return;
         };

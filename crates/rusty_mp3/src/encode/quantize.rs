@@ -9,6 +9,7 @@
 //! Produces the quantized integer spectrum plus the side-info fields (global
 //! gain, scalefactors, `scalefac_compress`, block flags) that describe it.
 
+use super::dmath::Det;
 use std::sync::OnceLock;
 
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
@@ -69,6 +70,9 @@ pub fn quantize_level(xr: f64) -> i32 {
 /// same as the old `i32` clamp since `round(m) ≥ 0`. Pinned by `level_from_*` tests.
 #[inline]
 pub(crate) fn level_from(powered: f64) -> i32 {
+    if round_nearest_43() {
+        return level_nearest_43(powered);
+    }
     let m = powered - QUANT_BIAS;
     // Round-half-AWAY-from-zero, then clamp — with no call and no branch.
     //
@@ -126,6 +130,26 @@ pub(crate) fn level_from(powered: f64) -> i32 {
 ///
 /// Left as-is deliberately. Recorded so the next reader does not conclude from
 /// the old comment that `sqrt` loops in this crate are already wide.
+fn round_nearest_43() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_str!("MP3_ROUND") == "lame")
+}
+
+fn level_nearest_43(powered: f64) -> i32 {
+    static B: OnceLock<Vec<f64>> = OnceLock::new();
+    let bounds = B.get_or_init(|| {
+        (0..=MAX_LEVEL as usize)
+            .map(|i| {
+                (0.5 * ((i as f64).powf(4.0 / 3.0) + ((i + 1) as f64).powf(4.0 / 3.0))).powf(0.75)
+            })
+            .collect()
+    });
+    let p = powered.clamp(0.0, f64::from(MAX_LEVEL));
+    let i = p as usize;
+    let level = if p >= bounds[i] { i + 1 } else { i };
+    level.min(MAX_LEVEL as usize) as i32
+}
+
 #[must_use]
 pub fn xrpow(freq: &[f32; GRANULE_LINES]) -> [f64; GRANULE_LINES] {
     let mut p = [0f64; GRANULE_LINES];
@@ -421,7 +445,7 @@ unsafe fn quantize_lines_neon(
         let (bias, zero, max, half) = (
             vdupq_n_f64(QUANT_BIAS),
             vdupq_n_f64(0.0),
-            vdupq_n_f64(MAX_LEVEL as f64),
+            vdupq_n_f64(f64::from(MAX_LEVEL)),
             vdupq_n_f64(0.5),
         );
         for b in 0..22 {
@@ -468,7 +492,7 @@ unsafe fn quantize_lines_simd(
     #[cfg(target_arch = "aarch64")]
     // SAFETY: forwards this fn's contract (the caller checked `simd_available()`).
     unsafe {
-        quantize_lines_neon(off, steps, freq, xrp, out)
+        quantize_lines_neon(off, steps, freq, xrp, out);
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     quantize_lines_scalar(off, steps, freq, xrp, out)
@@ -552,6 +576,28 @@ fn band_noise(
     noise
 }
 
+pub(crate) fn peak_excess_db(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    g: &QuantizedGranule,
+) -> f32 {
+    let mdct_energy: f32 = freq.iter().map(|x| x * x).sum();
+    if mdct_energy <= 1e-20 || psy.signal_energy <= 1e-20 {
+        return f32::NEG_INFINITY;
+    }
+    let domain_scale = mdct_energy / psy.signal_energy;
+    let mut sf = [0u8; 22];
+    sf.copy_from_slice(&g.scalefactors[..22]);
+    let eff = effective_sf(&sf, g.side.scalefac_scale, g.side.preflag);
+    let noise = band_noise(header, freq, &g.coeffs, i32::from(g.side.global_gain), &eff);
+    noise
+        .iter()
+        .enumerate()
+        .map(|(b, &n)| 10.0 * (n / (psy.thresholds[b] * domain_scale).max(1e-20)).dlog10())
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
 /// Bits to represent values `0..=v`.
 fn bits_for(v: u8) -> u8 {
     if v == 0 {
@@ -605,6 +651,20 @@ fn inner_gain(
     block_type: BlockType,
     out: &mut [i32; GRANULE_LINES],
 ) -> (i32, Option<GranuleSideInfo>) {
+    inner_gain_from(header, freq, xrp, sf, huff_budget, block_type, out, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inner_gain_from(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    sf: &[u8; 22],
+    huff_budget: usize,
+    block_type: BlockType,
+    out: &mut [i32; GRANULE_LINES],
+    hint: Option<i32>,
+) -> (i32, Option<GranuleSideInfo>) {
     // Two buffers, and the SWAP IS ON THE REFERENCES. `mem::swap` on the arrays
     // themselves would move 2 x 2,304 bytes and make this worse than the copy it
     // replaces; swapping `&mut` bindings exchanges two pointers.
@@ -621,6 +681,38 @@ fn inner_gain(
     let mut best_side: Option<GranuleSideInfo> = None;
     let mut best_gain = i32::MIN;
     let (mut lo, mut hi) = (0i32, 255i32);
+    if let Some(h) = hint {
+        let mut step = 0;
+        let mut below = h - 1;
+        loop {
+            let g = (h + step).min(255);
+            quantize_into(header, freq, xrp, g, sf, probe);
+            let fits = probe.iter().all(|&c| c.abs() <= MAX_UNCLIPPED) && {
+                let (side, bits) = huff_cost(header, probe, block_type);
+                let fits = bits <= huff_budget;
+                if fits {
+                    std::mem::swap(&mut probe, &mut best);
+                    best_side = Some(side);
+                    best_gain = g;
+                }
+                fits
+            };
+            if fits || g == 255 {
+                lo = below + 1;
+                hi = g;
+                break;
+            }
+            below = g;
+            step = if step == 0 { 1 } else { step * 2 };
+        }
+        if best_gain == h || lo >= hi {
+            if best_gain == hi {
+                out.copy_from_slice(best);
+                return (hi, best_side);
+            }
+            return (hi, None);
+        }
+    }
     while lo < hi {
         let mid = (lo + hi) / 2;
         quantize_into(header, freq, xrp, mid, sf, probe);
@@ -663,12 +755,24 @@ fn inner_gain(
 /// # Panics
 /// Never: the `expect` reads the best result of a search loop that always
 /// runs at least one iteration.
+#[must_use]
 pub fn loops(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
     psy: &PsyResult,
     bit_budget: usize,
     block_type: BlockType,
+) -> QuantizedGranule {
+    loops_seeded(header, freq, psy, bit_budget, block_type, None)
+}
+
+pub(crate) fn loops_seeded(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    seed: Option<i32>,
 ) -> QuantizedGranule {
     let mut sf = [0u8; 22];
     let mut best: Option<(f32, QuantizedGranule)> = None;
@@ -691,7 +795,48 @@ pub fn loops(
     } else {
         1.0
     };
+    let banded;
+    let psy = if env_str!("MP3_XMIN") == "band" {
+        let off = crate::tables::sfb_long_offsets(header.sample_rate);
+        let mut local = psy.clone();
+        for b in 0..21 {
+            let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
+            let mdct_band: f32 = freq[lo..hi].iter().map(|x| x * x).sum();
+            let fft_band = psy.band_energy[b];
+            if fft_band > 1e-20 && mdct_band > 1e-20 {
+                let per_band = (psy.thresholds[b] * mdct_band / fft_band).min(mdct_band);
+                local.thresholds[b] = per_band / domain_scale;
+            }
+        }
+        banded = local;
+        &banded
+    } else {
+        psy
+    };
 
+    if env_str!("MP3_SHAPE") == "init" && shaping_allowed(header) {
+        return loops_init(
+            header,
+            freq,
+            psy,
+            bit_budget,
+            block_type,
+            domain_scale,
+            &xrp,
+        );
+    }
+    if env_str!("MP3_SHAPE") == "rd" && shaping_allowed(header) {
+        return loops_rd(
+            header,
+            freq,
+            psy,
+            bit_budget,
+            block_type,
+            domain_scale,
+            &xrp,
+            seed,
+        );
+    }
     if shape_slack() {
         return loops_slack(
             header,
@@ -829,6 +974,15 @@ fn loops_slack(
     xrp: &[f64; GRANULE_LINES],
 ) -> QuantizedGranule {
     let mut sf = [0u8; 22];
+    if let Ok(tilt) = env_str!("MP3_SF_TILT").parse::<f32>() {
+        let off = crate::tables::sfb_long_offsets(header.sample_rate);
+        for (b, v) in sf.iter_mut().enumerate().take(21) {
+            let hz = (f32::from(off[b]) + f32::from(off[b + 1])) * 0.5 * header.sample_rate as f32
+                / 1152.0;
+            let steps = (tilt * (hz / 1500.0).log2()).max(0.0).round();
+            *v = (steps as u8).min(max_sf(b));
+        }
+    }
 
     // Rate loop once, flat -- this is the gain every step below keeps.
     let (mut compress, sf_bits) = choose_compress(&sf);
@@ -961,6 +1115,272 @@ fn loops_slack(
     }
 }
 
+fn effective_sf(sf: &[u8; 22], scale: bool, preflag: bool) -> [u8; 22] {
+    let mut eff = [0u8; 22];
+    for b in 0..21 {
+        let pre = if preflag { crate::tables::PRETAB[b] } else { 0 };
+        eff[b] = (sf[b] + pre) << u8::from(scale);
+    }
+    eff
+}
+
+fn loops_init(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    domain_scale: f32,
+    xrp: &[f64; GRANULE_LINES],
+) -> QuantizedGranule {
+    let mut probe = [0i32; GRANULE_LINES];
+    let band_gain = |b: usize, probe: &mut [i32; GRANULE_LINES]| -> i32 {
+        let allowed = (psy.thresholds[b] * domain_scale).max(1e-20);
+        let (mut lo, mut hi) = (0i32, 255i32);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            quantize_band_in_place(header, freq, xrp, mid, 0, b, probe);
+            if band_noise_one(header, freq, probe, mid, 0, b) <= allowed {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    let gains: [i32; 21] = std::array::from_fn(|b| band_gain(b, &mut probe));
+    let top = *gains.iter().max().unwrap_or(&0);
+    let mut need = [0i32; 22];
+    for b in 0..21 {
+        need[b] = top - gains[b];
+    }
+    let fits = |shift: i32, pre: bool| -> Option<([u8; 22], i32)> {
+        let unit = 2 << shift;
+        let mut sf = [0u8; 22];
+        let floor = (0..21)
+            .map(|b| {
+                need[b]
+                    - if pre {
+                        (2 * i32::from(crate::tables::PRETAB[b])) << shift
+                    } else {
+                        0
+                    }
+            })
+            .min()
+            .unwrap_or(0)
+            .min(0);
+        for b in 0..21 {
+            let pre_units = if pre {
+                i32::from(crate::tables::PRETAB[b])
+            } else {
+                0
+            };
+            let v = ((need[b] - floor) as f32 / unit as f32).round() as i32 - pre_units;
+            sf[b] = v.clamp(0, i32::from(max_sf(b))) as u8;
+        }
+        Some((sf, floor))
+    };
+    let options = [(0, false), (0, true), (1, false), (1, true)];
+    let mut best: Option<(usize, QuantizedGranule)> = None;
+    for &(shift, pre) in &options {
+        let Some((sf, _)) = fits(shift, pre) else {
+            continue;
+        };
+        let scale = shift == 1;
+        let eff = effective_sf(&sf, scale, pre);
+        let (compress, sf_bits) = choose_compress(&sf);
+        let mut coeffs = [0i32; GRANULE_LINES];
+        let (gain, inner) = inner_gain(
+            header,
+            freq,
+            xrp,
+            &eff,
+            bit_budget.saturating_sub(sf_bits),
+            block_type,
+            &mut coeffs,
+        );
+        let mut side = if let Some(side) = inner {
+            side
+        } else {
+            quantize_into(header, freq, xrp, gain, &eff, &mut coeffs);
+            huff_cost(header, &coeffs, block_type).0
+        };
+        let noise = band_noise(header, freq, &coeffs, gain, &eff);
+        let over: f32 = (0..21)
+            .map(|b| noise[b] / (psy.thresholds[b] * domain_scale).max(1e-20))
+            .filter(|&d| d > 1.0)
+            .map(|d| 10.0 * d.log10())
+            .sum();
+        side.global_gain = gain.clamp(0, 255) as u8;
+        side.scalefac_compress = compress;
+        side.scalefac_scale = scale;
+        side.preflag = pre;
+        let mut scalefactors = [0u8; 39];
+        scalefactors[..22].copy_from_slice(&sf);
+        let key = (over * 1000.0) as usize;
+        if best.as_ref().is_none_or(|(k, _)| key < *k) {
+            best = Some((
+                key,
+                QuantizedGranule {
+                    coeffs,
+                    side,
+                    scalefactors,
+                },
+            ));
+        }
+    }
+    best.expect("four options").1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loops_rd(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    domain_scale: f32,
+    xrp: &[f64; GRANULE_LINES],
+    seed: Option<i32>,
+) -> QuantizedGranule {
+    let xmin: [f32; 21] = std::array::from_fn(|b| (psy.thresholds[b] * domain_scale).max(1e-20));
+    let (mut sf, mut scale, mut preflag) = ([0u8; 22], false, false);
+    let mut best: Option<((f32, f32), QuantizedGranule)> = None;
+    let mut stale = 0usize;
+    let mut last_gain: Option<i32> = None;
+    for _ in 0..env_str!("MP3_RD_MAX").parse::<usize>().unwrap_or(MAX_OUTER) {
+        let eff = effective_sf(&sf, scale, preflag);
+        let (compress, sf_bits) = choose_compress(&sf);
+        let mut coeffs = [0i32; GRANULE_LINES];
+        let (gain, inner) = match (last_gain, seed) {
+            (None, Some(g)) if env_str!("MP3_SEED") == "1" => bracket_gain(
+                header,
+                freq,
+                xrp,
+                &eff,
+                bit_budget.saturating_sub(sf_bits),
+                block_type,
+                &mut coeffs,
+                g,
+            ),
+            _ => {
+                let hint = if gallop() { last_gain } else { None };
+                inner_gain_from(
+                    header,
+                    freq,
+                    xrp,
+                    &eff,
+                    bit_budget.saturating_sub(sf_bits),
+                    block_type,
+                    &mut coeffs,
+                    hint,
+                )
+            }
+        };
+        last_gain = Some(gain);
+        let mut side = if let Some(side) = inner {
+            side
+        } else {
+            quantize_into(header, freq, xrp, gain, &eff, &mut coeffs);
+            huff_cost(header, &coeffs, block_type).0
+        };
+        let noise = band_noise(header, freq, &coeffs, gain, &eff);
+        let distort: [f32; 21] = std::array::from_fn(|b| noise[b] / xmin[b]);
+        let over: f32 = if env_str!("MP3_RD_SSD") == "1" {
+            distort
+                .iter()
+                .filter(|&&d| d > 1.0)
+                .map(|d| (10.0 * d.dlog10()).powi(2))
+                .sum()
+        } else {
+            distort
+                .iter()
+                .filter(|&&d| d > 1.0)
+                .map(|d| 10.0 * d.dlog10())
+                .sum()
+        };
+        let peak = distort.iter().copied().fold(0.0f32, f32::max);
+        side.global_gain = gain.clamp(0, 255) as u8;
+        side.scalefac_compress = compress;
+        side.scalefac_scale = scale;
+        side.preflag = preflag;
+        let mut scalefactors = [0u8; 39];
+        scalefactors[..22].copy_from_slice(&sf);
+        let score = (over, peak);
+        if !env_str!("MP3_RD_DEBUG").is_empty() {
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            if N.fetch_add(1, Relaxed) < 60 {
+                let over_bands: Vec<usize> = (0..21).filter(|&b| distort[b] > 1.0).collect();
+                eprintln!("RD gain {gain} scale {scale} pre {preflag} over {over:.1} peak {:.1}dB sf {:?} overbands {:?}", 10.0 * peak.dlog10(), &sf[..21], over_bands);
+            }
+        }
+        let improved = best
+            .as_ref()
+            .is_none_or(|(b, _)| score.0 < b.0 || (score.0 == b.0 && score.1 < b.1));
+        stale = if improved { 0 } else { stale + 1 };
+        if stale > 0
+            && stale
+                >= env_str!("MP3_RD_AGE")
+                    .parse::<usize>()
+                    .unwrap_or(usize::MAX)
+        {
+            break;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(b, _)| score.0 < b.0 || (score.0 == b.0 && score.1 < b.1))
+        {
+            best = Some((
+                score,
+                QuantizedGranule {
+                    coeffs,
+                    side,
+                    scalefactors,
+                },
+            ));
+        }
+        if over == 0.0 {
+            break;
+        }
+        let worst = distort.iter().copied().fold(0.0f32, f32::max);
+        let trigger = if worst > 1.0 {
+            worst.sqrt()
+        } else {
+            worst * 0.95
+        };
+        let mut raised = false;
+        for b in 0..21 {
+            if distort[b] >= trigger && distort[b] > 1.0 {
+                sf[b] += 1;
+                raised = true;
+            }
+        }
+        if !raised || (0..21).all(|b| sf[b] > 0) {
+            break;
+        }
+        if !preflag && (11..21).all(|b| sf[b] >= crate::tables::PRETAB[b]) {
+            preflag = true;
+            for b in 11..21 {
+                sf[b] -= crate::tables::PRETAB[b];
+            }
+        }
+        if (0..21).any(|b| sf[b] > max_sf(b)) {
+            if scale {
+                break;
+            }
+            scale = true;
+            for v in &mut sf {
+                *v = v.div_ceil(2);
+            }
+            if (0..21).any(|b| sf[b] > max_sf(b)) {
+                break;
+            }
+        }
+    }
+    best.expect("at least one iteration").1
+}
+
 /// Lines in long-block scalefactor band `b`.
 fn band_width(header: &FrameHeader, b: usize) -> usize {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
@@ -980,9 +1400,92 @@ enum Pick {
     LowFirst,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bracket_gain(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    sf: &[u8; 22],
+    huff_budget: usize,
+    block_type: BlockType,
+    out: &mut [i32; GRANULE_LINES],
+    seed: i32,
+) -> (i32, Option<GranuleSideInfo>) {
+    let mut probe = [0i32; GRANULE_LINES];
+    let mut fits_at =
+        |g: i32, keep: &mut Option<(i32, GranuleSideInfo, [i32; GRANULE_LINES])>| -> bool {
+            quantize_into(header, freq, xrp, g, sf, &mut probe);
+            if !probe.iter().all(|&c| c.abs() <= MAX_UNCLIPPED) {
+                return false;
+            }
+            let (side, bits) = huff_cost(header, &probe, block_type);
+            if bits <= huff_budget {
+                if keep.as_ref().is_none_or(|(k, _, _)| g < *k) {
+                    *keep = Some((g, side, probe));
+                }
+                true
+            } else {
+                false
+            }
+        };
+    let mut best = None;
+    let seed = seed.clamp(0, 255);
+    let (mut lo, mut hi);
+    if fits_at(seed, &mut best) {
+        hi = seed;
+        let mut step = 1;
+        loop {
+            let g = seed - step;
+            if g < 0 {
+                lo = 0;
+                break;
+            }
+            if fits_at(g, &mut best) {
+                hi = g;
+                step *= 2;
+            } else {
+                lo = g + 1;
+                break;
+            }
+        }
+    } else {
+        lo = seed + 1;
+        let mut step = 1;
+        loop {
+            let g = (seed + step).min(255);
+            if fits_at(g, &mut best) || g == 255 {
+                hi = g;
+                break;
+            }
+            lo = g + 1;
+            step *= 2;
+        }
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fits_at(mid, &mut best) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    match best {
+        Some((g, side, coeffs)) if g == lo => {
+            out.copy_from_slice(&coeffs);
+            (lo, Some(side))
+        }
+        _ => (lo, None),
+    }
+}
+
+fn gallop() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_str!("MP3_GALLOP") == "1")
+}
+
 fn pick_rule() -> Pick {
     static V: std::sync::OnceLock<Pick> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("MP3_PICK").as_deref() {
+    *V.get_or_init(|| match crate::encode::knob("MP3_PICK").as_deref() {
         Ok("noise") => Pick::Noise,
         Ok("perline") => Pick::Widest,
         Ok("lowfirst") => Pick::LowFirst,
@@ -995,7 +1498,7 @@ fn pick_rule() -> Pick {
 /// regardless. Read once.
 fn shape_audible_only() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_SHAPE").as_deref() == Ok("audible"))
+    *V.get_or_init(|| env_str!("MP3_SHAPE") == "audible")
 }
 
 /// Which shaping strategy the CBR path uses. `slack` (the default) refines bands
@@ -1003,7 +1506,7 @@ fn shape_audible_only() -> bool {
 /// restores the classic amplify-and-re-rate loop.
 fn shape_slack() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_SHAPE").as_deref() != Ok("outer"))
+    *V.get_or_init(|| env_str!("MP3_SHAPE") != "outer")
 }
 
 /// Whether the CBR distortion loop rescales the psychoacoustic thresholds into
@@ -1012,7 +1515,7 @@ fn shape_slack() -> bool {
 /// loop therefore never shaped a band. Kept as an A/B toggle, read once.
 fn domain_correction() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_PSY_DOMAIN").as_deref() != Ok("0"))
+    *V.get_or_init(|| env_str!("MP3_PSY_DOMAIN") != "0")
 }
 
 /// Smallest gain whose flat-scalefactor quantization doesn't clip — the finest
@@ -1348,6 +1851,7 @@ mod q6_tests {
 
         let budget = 1600;
         let flat = PsyResult {
+            band_energy: [0.0; crate::frame::SFB_LONG],
             thresholds: [f32::MAX; 22], // never over threshold → no shaping (pure rate)
             ..psy.clone()
         };

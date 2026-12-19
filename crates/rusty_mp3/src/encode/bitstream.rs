@@ -269,34 +269,19 @@ pub fn format(
 /// (the rate loop's job) and `main_data_begin ≤ 511`.
 #[must_use]
 pub fn assemble_stream(frames: &[(FrameHeader, SideInfo, Vec<u8>)]) -> Vec<u8> {
-    let (md, begins, caps) = reservoir_layout(frames);
-    let mut out = Vec::with_capacity(frames.iter().map(|(h, _, _)| h.frame_size()).sum());
-    let mut p = 0usize;
-    for (n, (header, side_info, _)) in frames.iter().enumerate() {
-        write_reservoir_frame(&mut out, header, side_info, begins[n], &md[p..p + caps[n]]);
-        p += caps[n];
-    }
-    out
+    assemble_frames(frames).concat()
 }
 
-/// [`assemble_stream`], one `Vec` per frame -- the same bytes, cut at the frame
-/// boundaries during assembly rather than by copying them out afterwards.
+/// [`assemble_stream`], one `Vec` per frame.
 pub(crate) fn assemble_frames(frames: &[(FrameHeader, SideInfo, Vec<u8>)]) -> Vec<Vec<u8>> {
-    let (md, begins, caps) = reservoir_layout(frames);
+    let mut assembler = Assembler::default();
     let mut out = Vec::with_capacity(frames.len());
-    let mut p = 0usize;
-    for (n, (header, side_info, _)) in frames.iter().enumerate() {
-        let mut frame = Vec::with_capacity(header.frame_size());
-        write_reservoir_frame(
-            &mut frame,
-            header,
-            side_info,
-            begins[n],
-            &md[p..p + caps[n]],
-        );
-        out.push(frame);
-        p += caps[n];
+    for (header, side_info, data) in frames {
+        assembler.push(header.clone(), side_info.clone(), data, &mut |f| {
+            out.push(f);
+        });
     }
+    assembler.finish(&mut |f| out.push(f));
     out
 }
 
@@ -321,52 +306,76 @@ fn write_reservoir_frame(
     out.extend_from_slice(region);
 }
 
-/// The continuous main-data stream `MD`, each frame's `main_data_begin`, and
-/// each frame's region capacity -- the layout half of [`assemble_stream`].
-fn reservoir_layout(
-    frames: &[(FrameHeader, SideInfo, Vec<u8>)],
-) -> (Vec<u8>, Vec<usize>, Vec<usize>) {
-    const MAX_BEGIN: usize = 511; // the 9-bit main_data_begin field
+/// **B8**, one frame at a time. Lays out the continuous main-data stream `MD`
+/// exactly as whole-stream assembly would, and hands each frame out as soon as
+/// its physical region is filled. A later frame can only truncate `MD` back to
+/// its own region start, never into a region already handed out, so the bytes
+/// are the whole-stream bytes, and memory holds only the unfinished tail.
+#[derive(Default)]
+pub(crate) struct Assembler {
+    md: Vec<u8>,
+    base: usize,
+    p: usize,
+    pending: std::collections::VecDeque<(FrameHeader, SideInfo, usize, usize, usize)>,
+}
 
-    let caps: Vec<usize> = frames.iter().map(|(h, _, _)| region_capacity(h)).collect();
-
-    // Build the continuous main-data stream, recording each frame's begin. When
-    // banked slack would exceed 511, insert stuffing so the back-reference fits
-    // (the standard reservoir cap — the wasted bytes are unreferenced ancillary).
-    // Reserve both whole-stream buffers up front. A `Vec` grown from empty by
-    // appending pays for its contents TWICE -- once for the append and again in
-    // realloc traffic, since doubling to N copies ~N bytes on the way -- and that
-    // second cost is invisible to a copy census because it happens inside `Vec`,
-    // in the allocator, not in this symbol. Both totals are known exactly here:
-    // the main-data stream is the sum of the region capacities already computed
-    // above, and the output is the sum of the frame sizes.
-    let mut md = Vec::with_capacity(caps.iter().sum::<usize>());
-    let mut begins = Vec::with_capacity(frames.len());
-    let mut p = 0usize; // P_n
-    for (n, (_, _, data)) in frames.iter().enumerate() {
-        if p > md.len() + MAX_BEGIN {
-            md.resize(p - MAX_BEGIN, 0); // stuffing → begin == MAX_BEGIN
+impl Assembler {
+    pub(crate) fn push(
+        &mut self,
+        header: FrameHeader,
+        side_info: SideInfo,
+        data: &[u8],
+        out: &mut impl FnMut(Vec<u8>),
+    ) {
+        const MAX_BEGIN: usize = 511;
+        let cap = region_capacity(&header);
+        if self.p > self.base + self.md.len() + MAX_BEGIN {
+            self.md.resize(self.p - MAX_BEGIN - self.base, 0);
         }
-        let begin = if let Some(begin) = p.checked_sub(md.len()) {
+        let begin = if let Some(begin) = self.p.checked_sub(self.base + self.md.len()) {
             begin
         } else {
-            // The banked data outran the capacity behind it. The rate loop does
-            // not let that happen for any input the push boundary admits
-            // (finite, |x| <= MAX_INPUT_AMPLITUDE: measured clean up to 4096x
-            // full scale, i.e. a 512x margin). This used to `expect` -- a panic
-            // reachable from hostile PCM. If it ever happens, drop the overflow
-            // instead: the preceding frame is damaged, the stream stays valid.
-            md.truncate(p);
+            self.md.truncate(self.p - self.base);
             0
         };
-        begins.push(begin);
-        md.extend_from_slice(data);
-        p += caps[n];
+        self.md.extend_from_slice(data);
+        self.pending
+            .push_back((header, side_info, begin, self.p, cap));
+        self.p += cap;
+        self.release(out);
     }
-    if md.len() < p {
-        md.resize(p, 0); // pad the final region
+
+    pub(crate) fn finish(&mut self, out: &mut impl FnMut(Vec<u8>)) {
+        if self.base + self.md.len() < self.p {
+            self.md.resize(self.p - self.base, 0);
+        }
+        self.release(out);
     }
-    (md, begins, caps)
+
+    fn release(&mut self, out: &mut impl FnMut(Vec<u8>)) {
+        let mut done = 0;
+        while let Some((header, side_info, begin, start, cap)) = self.pending.front() {
+            if start + cap > self.base + self.md.len() {
+                break;
+            }
+            let at = start - self.base;
+            let mut frame = Vec::with_capacity(header.frame_size());
+            write_reservoir_frame(
+                &mut frame,
+                header,
+                side_info,
+                *begin,
+                &self.md[at..at + cap],
+            );
+            done = at + cap;
+            out(frame);
+            self.pending.pop_front();
+        }
+        if done > 0 {
+            self.md.drain(..done);
+            self.base += done;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +396,75 @@ mod tests {
             original: true,
             emphasis: 0,
         }
+    }
+
+    fn whole_stream_reference(frames: &[(FrameHeader, SideInfo, Vec<u8>)]) -> Vec<u8> {
+        let caps: Vec<usize> = frames.iter().map(|(h, _, _)| region_capacity(h)).collect();
+        let (mut md, mut begins, mut p) = (Vec::new(), Vec::new(), 0usize);
+        for (n, (_, _, data)) in frames.iter().enumerate() {
+            if p > md.len() + 511 {
+                md.resize(p - 511, 0);
+            }
+            let begin = p.checked_sub(md.len()).unwrap_or_else(|| {
+                md.truncate(p);
+                0
+            });
+            begins.push(begin);
+            md.extend_from_slice(data);
+            p += caps[n];
+        }
+        md.resize(md.len().max(p), 0);
+        let (mut out, mut p) = (Vec::new(), 0);
+        for (n, (h, si, _)) in frames.iter().enumerate() {
+            write_reservoir_frame(&mut out, h, si, begins[n], &md[p..p + caps[n]]);
+            p += caps[n];
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_assembly_matches_whole_stream_and_stays_small() {
+        let header = hdr(ChannelMode::Mono);
+        let cap = region_capacity(&header);
+        let sizes = [
+            0,
+            cap * 2,
+            3,
+            cap + 400,
+            0,
+            0,
+            0,
+            0,
+            cap * 3,
+            1,
+            cap,
+            700,
+            0,
+            5,
+        ];
+        let frames: Vec<_> = (0..400)
+            .map(|n| {
+                let len = sizes[n % sizes.len()];
+                (
+                    header.clone(),
+                    SideInfo::default(),
+                    (0..len).map(|i| (i * 7 + n) as u8).collect::<Vec<u8>>(),
+                )
+            })
+            .collect();
+        let mut assembler = Assembler::default();
+        let mut out = Vec::new();
+        for (h, si, d) in &frames {
+            assembler.push(h.clone(), si.clone(), d, &mut |f| out.push(f));
+            assert!(
+                assembler.md.len() <= 4 * cap + 511,
+                "assembler kept {} bytes",
+                assembler.md.len()
+            );
+        }
+        assembler.finish(&mut |f| out.push(f));
+        assert_eq!(out.len(), frames.len());
+        assert_eq!(out.concat(), whole_stream_reference(&frames));
     }
 
     #[test]

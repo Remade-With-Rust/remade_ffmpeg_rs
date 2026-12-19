@@ -185,7 +185,7 @@ fn run_noise(
 /// byte-identical pre-shaping encoder). Read once.
 fn short_shape_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_SHORT_SHAPE").as_deref() != Ok("0"))
+    *V.get_or_init(|| env_str!("MP3_SHORT_SHAPE") != "0")
 }
 
 /// **Short-block noise shaping: spend the bits the rate loop could not.**
