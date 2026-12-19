@@ -149,8 +149,6 @@ fn smr_offset_db() -> f32 {
 /// Per-granule perceptual analysis result.
 #[derive(Debug, Clone, Default)]
 pub struct PsyResult {
-    /// FFT power per long scalefactor band, as the thresholds were computed from.
-    pub band_energy: [f32; SFB_LONG],
     /// Chosen window sequence for this granule.
     pub block_type: BlockType,
     /// Masking threshold (allowed noise energy) per long-block scalefactor band.
@@ -183,7 +181,7 @@ fn hann() -> &'static [f32; N_FFT] {
 
 /// Zwicker's critical-band rate (Bark) for a frequency in Hz.
 fn bark(f: f32) -> f32 {
-    13.0 * (0.000_76 * f).atan() + 3.5 * (f / 7500.0).powi(2).atan()
+    13.0 * (0.000_76 * f).datan() + 3.5 * (f / 7500.0).powi(2).datan()
 }
 
 /// Schroeder's spreading function (dB) at a Bark distance `dz = bark_maskee −
@@ -344,11 +342,11 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
 #[must_use]
 pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
-    analyze_with(pcm, sample_rate, None, true)
+    analyze_with(pcm, sample_rate, None, true).0
 }
 
 #[must_use]
-pub fn ear_only(pcm: &[f32], sample_rate: u32) -> [f32; SFB_LONG] {
+pub(crate) fn ear_only(pcm: &[f32], sample_rate: u32) -> [f32; SFB_LONG] {
     let win = hann();
     let mut re = [0f32; N_FFT];
     let mut im = [0f32; N_FFT];
@@ -367,7 +365,7 @@ pub fn ear_only(pcm: &[f32], sample_rate: u32) -> [f32; SFB_LONG] {
 }
 
 #[must_use]
-pub fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
+pub(crate) fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
     let win = hann();
     let mut re = [0f32; N_FFT];
     let mut im = [0f32; N_FFT];
@@ -379,7 +377,7 @@ pub fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
 }
 
 #[must_use]
-pub fn ear_from_power(power: &[f32; N_FFT / 2 + 1], sample_rate: u32) -> [f32; SFB_LONG] {
+pub(crate) fn ear_from_power(power: &[f32; N_FFT / 2 + 1], sample_rate: u32) -> [f32; SFB_LONG] {
     ear_thresholds(
         power,
         sample_rate,
@@ -390,12 +388,12 @@ pub fn ear_from_power(power: &[f32; N_FFT / 2 + 1], sample_rate: u32) -> [f32; S
 }
 
 #[must_use]
-pub fn analyze_with(
+pub(crate) fn analyze_with(
     pcm: &[f32],
     sample_rate: u32,
     memory: Option<&mut Vec<f64>>,
     ear: bool,
-) -> PsyResult {
+) -> (PsyResult, [f32; SFB_LONG]) {
     let win = hann();
     let mut re = [0f32; N_FFT];
     let mut im = [0f32; N_FFT];
@@ -407,12 +405,12 @@ pub fn analyze_with(
     analyze_power(&power, sample_rate, memory, ear)
 }
 
-pub fn analyze_power(
+pub(crate) fn analyze_power(
     power: &[f32; N_FFT / 2 + 1],
     sample_rate: u32,
     memory: Option<&mut Vec<f64>>,
     ear: bool,
-) -> PsyResult {
+) -> (PsyResult, [f32; SFB_LONG]) {
     let power = *power;
     let sfb = tables::sfb_long_offsets(sample_rate);
     // Signal-independent geometry: cached for the MPEG rates, built on the spot
@@ -520,20 +518,26 @@ pub fn analyze_power(
         pe += lines * (1.0 + energy[b] / thresholds[b]).dlog2().max(0.0);
     }
 
-    PsyResult {
-        band_energy: energy,
-        block_type: BlockType::Long, // Q5 (block switching) deferred
-        thresholds: shaping.unwrap_or(thresholds),
-        perceptual_entropy: pe,
-        signal_energy: total_energy,
-    }
+    (
+        PsyResult {
+            block_type: BlockType::Long, // Q5 (block switching) deferred
+            thresholds: shaping.unwrap_or(thresholds),
+            perceptual_entropy: pe,
+            signal_energy: total_energy,
+        },
+        energy,
+    )
 }
 
 /// Allowed noise per long scalefactor band from an ITU-R BS.1387-style ear model:
 /// outer/middle-ear weighting, quarter-Bark bands, level-dependent spreading and
 /// the standard's mask offset, mapped back to unweighted FFT power per band.
 #[must_use]
-pub fn entropy_of(energy: &[f32; SFB_LONG], sample_rate: u32, thresholds: &[f32; SFB_LONG]) -> f32 {
+pub(crate) fn entropy_of(
+    energy: &[f32; SFB_LONG],
+    sample_rate: u32,
+    thresholds: &[f32; SFB_LONG],
+) -> f32 {
     let sfb = tables::sfb_long_offsets(sample_rate);
     let mut pe = 0f32;
     for b in 0..SFB_LONG {
@@ -546,51 +550,6 @@ pub fn entropy_of(energy: &[f32; SFB_LONG], sample_rate: u32, thresholds: &[f32;
     pe
 }
 
-#[must_use]
-pub fn entropy_against(pcm: &[f32], sample_rate: u32, thresholds: &[f32; SFB_LONG]) -> f32 {
-    let sfb = tables::sfb_long_offsets(sample_rate);
-    let win = hann();
-    let mut re = [0f32; N_FFT];
-    let mut im = [0f32; N_FFT];
-    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
-        *r = p * w;
-    }
-    let mut power = [0f32; N_FFT / 2 + 1];
-    fft::power_spectrum(&mut re, &mut im, &mut power);
-    let mut pe = 0f32;
-    for b in 0..SFB_LONG {
-        let lo = (f32::from(sfb[b]) * N_FFT as f32 / 1152.0) as usize;
-        let hi =
-            ((f32::from(sfb[b + 1]) * N_FFT as f32 / 1152.0) as usize).clamp(lo + 1, power.len());
-        let energy: f32 = power[lo.min(power.len() - 1)..hi].iter().sum();
-        let lines = f32::from(sfb[b + 1] - sfb[b]);
-        pe += lines * (1.0 + energy / thresholds[b].max(1e-20)).dlog2().max(0.0);
-    }
-    pe
-}
-
-pub fn ear_thresholds_with_memory(
-    pcm: &[f32],
-    sample_rate: u32,
-    memory: &mut Vec<f64>,
-) -> [f32; SFB_LONG] {
-    let win = hann();
-    let mut re = [0f32; N_FFT];
-    let mut im = [0f32; N_FFT];
-    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
-        *r = p * w;
-    }
-    let mut power = [0f32; N_FFT / 2 + 1];
-    fft::power_spectrum(&mut re, &mut im, &mut power);
-    ear_thresholds(
-        &power,
-        sample_rate,
-        tables::sfb_long_offsets(sample_rate),
-        Some(memory),
-        ear_cap(),
-    )
-}
-
 struct EarModel {
     bands: usize,
     band_of: Vec<usize>,
@@ -601,17 +560,17 @@ struct EarModel {
     offset: Vec<f64>,
 }
 
-fn ear_model(sample_rate: u32) -> &'static EarModel {
-    static MODELS: OnceLock<std::sync::Mutex<Vec<(u32, &'static EarModel)>>> = OnceLock::new();
-    let models = MODELS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let mut list = models.lock().expect("ear model cache");
-    if let Some((_, m)) = list.iter().find(|(r, _)| *r == sample_rate) {
-        return m;
-    }
+fn cached_ear_model(sample_rate: u32) -> Option<&'static EarModel> {
+    static MODELS: [OnceLock<EarModel>; 9] = [const { OnceLock::new() }; 9];
+    let i = MPEG_RATES.iter().position(|&r| r == sample_rate)?;
+    Some(MODELS[i].get_or_init(|| build_ear_model(sample_rate)))
+}
+
+fn build_ear_model(sample_rate: u32) -> EarModel {
     let dz: f64 = ear_dz();
     let bins = N_FFT / 2 + 1;
     let hz = |k: usize| k as f64 * f64::from(sample_rate) / N_FFT as f64;
-    let bark = |f: f64| 7.0 * (f / 650.0).asinh();
+    let bark = |f: f64| 7.0 * (f / 650.0).dasinh();
     let bands = (bark(f64::from(sample_rate) / 2.0) / dz) as usize + 1;
     let band_of: Vec<usize> = (0..bins)
         .map(|k| ((bark(hz(k)) / dz) as usize).min(bands - 1))
@@ -641,7 +600,7 @@ fn ear_model(sample_rate: u32) -> &'static EarModel {
             10f64.dpowf(-(if z <= 12.0 { 3.0 } else { 0.25 * z }) / 10.0)
         })
         .collect();
-    let model: &'static EarModel = Box::leak(Box::new(EarModel {
+    EarModel {
         bands,
         band_of,
         members,
@@ -649,9 +608,7 @@ fn ear_model(sample_rate: u32) -> &'static EarModel {
         fc,
         tau,
         offset,
-    }));
-    list.push((sample_rate, model));
-    model
+    }
 }
 
 fn apply_tonality(power: &[f32], bins: usize, band_of: &[usize], bands: usize, energy: &mut [f64]) {
@@ -697,7 +654,13 @@ fn ear_thresholds(
     cap: bool,
 ) -> [f32; SFB_LONG] {
     let dz: f64 = ear_dz();
-    let m = ear_model(sample_rate);
+    let uncached;
+    let m: &EarModel = if let Some(m) = cached_ear_model(sample_rate) {
+        m
+    } else {
+        uncached = build_ear_model(sample_rate);
+        &uncached
+    };
     let bins = power.len();
     let bands = m.bands;
     let band_of = &m.band_of;

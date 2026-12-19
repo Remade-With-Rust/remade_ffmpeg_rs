@@ -62,6 +62,11 @@ macro_rules! env_str {
 }
 
 pub(crate) mod dmath {
+    fn classic() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("MP3_PROFILE").as_deref() == Ok("classic"))
+    }
+
     pub trait Det {
         fn dpowf(self, y: Self) -> Self;
         fn dln(self) -> Self;
@@ -69,61 +74,91 @@ pub(crate) mod dmath {
         fn dlog2(self) -> Self;
         fn dexp(self) -> Self;
         fn dsinh(self) -> Self;
+        fn dasinh(self) -> Self;
+        fn datan(self) -> Self;
         fn dcos(self) -> Self;
         fn dsin(self) -> Self;
     }
-    impl Det for f64 {
-        fn dpowf(self, y: Self) -> Self {
-            libm::pow(self, y)
-        }
-        fn dln(self) -> Self {
-            libm::log(self)
-        }
-        fn dlog10(self) -> Self {
-            libm::log10(self)
-        }
-        fn dlog2(self) -> Self {
-            libm::log2(self)
-        }
-        fn dexp(self) -> Self {
-            libm::exp(self)
-        }
-        fn dsinh(self) -> Self {
-            libm::sinh(self)
-        }
-        fn dcos(self) -> Self {
-            libm::cos(self)
-        }
-        fn dsin(self) -> Self {
-            libm::sin(self)
-        }
+
+    macro_rules! det {
+        ($t:ty, $pow:ident, $log:ident, $log10:ident, $log2:ident, $exp:ident, $sinh:ident, $asinh:ident, $atan:ident, $cos:ident, $sin:ident) => {
+            impl Det for $t {
+                fn dpowf(self, y: $t) -> $t {
+                    if classic() {
+                        self.powf(y)
+                    } else {
+                        libm::$pow(self, y)
+                    }
+                }
+                fn dln(self) -> $t {
+                    if classic() {
+                        self.ln()
+                    } else {
+                        libm::$log(self)
+                    }
+                }
+                fn dlog10(self) -> $t {
+                    if classic() {
+                        self.log10()
+                    } else {
+                        libm::$log10(self)
+                    }
+                }
+                fn dlog2(self) -> $t {
+                    if classic() {
+                        self.log2()
+                    } else {
+                        libm::$log2(self)
+                    }
+                }
+                fn dexp(self) -> $t {
+                    if classic() {
+                        self.exp()
+                    } else {
+                        libm::$exp(self)
+                    }
+                }
+                fn dsinh(self) -> $t {
+                    if classic() {
+                        self.sinh()
+                    } else {
+                        libm::$sinh(self)
+                    }
+                }
+                fn dasinh(self) -> $t {
+                    if classic() {
+                        self.asinh()
+                    } else {
+                        libm::$asinh(self)
+                    }
+                }
+                fn datan(self) -> $t {
+                    if classic() {
+                        self.atan()
+                    } else {
+                        libm::$atan(self)
+                    }
+                }
+                fn dcos(self) -> $t {
+                    if classic() {
+                        self.cos()
+                    } else {
+                        libm::$cos(self)
+                    }
+                }
+                fn dsin(self) -> $t {
+                    if classic() {
+                        self.sin()
+                    } else {
+                        libm::$sin(self)
+                    }
+                }
+            }
+        };
     }
-    impl Det for f32 {
-        fn dpowf(self, y: Self) -> Self {
-            libm::powf(self, y)
-        }
-        fn dln(self) -> Self {
-            libm::logf(self)
-        }
-        fn dlog10(self) -> Self {
-            libm::log10f(self)
-        }
-        fn dlog2(self) -> Self {
-            libm::log2f(self)
-        }
-        fn dexp(self) -> Self {
-            libm::expf(self)
-        }
-        fn dsinh(self) -> Self {
-            libm::sinhf(self)
-        }
-        fn dcos(self) -> Self {
-            libm::cosf(self)
-        }
-        fn dsin(self) -> Self {
-            libm::sinf(self)
-        }
-    }
+
+    det!(f64, pow, log, log10, log2, exp, sinh, asinh, atan, cos, sin);
+    det!(f32, powf, logf, log10f, log2f, expf, sinhf, asinhf, atanf, cosf, sinf);
 }
 
 pub mod antialias;
@@ -475,7 +510,10 @@ fn lowpass_gains(kbps: u32, sample_rate: u32) -> Option<[f32; 32]> {
     if env_str!("MP3_LOWPASS") != "1" {
         return None;
     }
-    let cutoff = lowpass_hz(kbps).min(f64::from(sample_rate) / 2.0);
+    let cutoff = lowpass_hz(kbps);
+    if cutoff >= f64::from(sample_rate) / 2.0 {
+        return None;
+    }
     let edge = 2.0 * cutoff / f64::from(sample_rate);
     let stop = (0..32).find(|&b| f64::from(b) / 31.0 >= edge)?;
     let (low, high) = ((f64::from(stop) - 0.75) / 31.0, f64::from(stop) / 31.0);
@@ -953,7 +991,7 @@ impl Mp3Encode {
                 let timed = env_str!("MP3_PSY") == "ear" && env_str!("MP3_EAR_TIME") == "1";
                 let aligned =
                     (psy_align() && shared.is_none()).then(|| self.psy_window(raw, ch, use_ms, gr));
-                let mut psy = prof::time(&prof::PSY, || {
+                let (mut psy, band_energy) = prof::time(&prof::PSY, || {
                     if let Some(p) = &shared {
                         psychoacoustic::analyze_power(
                             &p[2 + ch],
@@ -976,7 +1014,7 @@ impl Mp3Encode {
                     psy.thresholds = *limit;
                     if env_str!("MP3_MSFIX_PE") == "1" {
                         psy.perceptual_entropy = psychoacoustic::entropy_of(
-                            &psy.band_energy,
+                            &band_energy,
                             fheader.sample_rate,
                             &psy.thresholds,
                         );
