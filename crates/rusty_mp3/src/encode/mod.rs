@@ -381,6 +381,7 @@ pub struct Mp3Encode {
     stereo_mode: StereoMode,
     ear_memory: [Vec<f64>; 2],
     psy_history: [Vec<f32>; 2],
+    vbr_long_bits: f32,
 }
 
 impl Default for Mp3Encode {
@@ -398,6 +399,7 @@ impl Default for Mp3Encode {
             stereo_mode: StereoMode::Joint,
             ear_memory: [Vec::new(), Vec::new()],
             psy_history: [vec![0.0; psy_lag()], vec![0.0; psy_lag()]],
+            vbr_long_bits: 0.0,
         }
     }
 }
@@ -698,6 +700,7 @@ impl Mp3Encode {
             stereo_mode,
             ear_memory,
             psy_history,
+            vbr_long_bits,
         } = self;
         let mut audio = 0u64;
         for pair in analysis_fifo
@@ -710,6 +713,7 @@ impl Mp3Encode {
             audio = (audio ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             audio ^= audio >> 32;
         }
+        audio = (audio ^ u64::from(vbr_long_bits.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         for value in psy_history.iter().flatten() {
             audio = (audio ^ u64::from(value.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             audio ^= audio >> 32;
@@ -786,9 +790,32 @@ impl Mp3Encode {
         quality: Option<f32>,
         budget_fn: impl FnOnce(f32) -> usize,
     ) -> (FrameHeader, SideInfo, Vec<u8>, f32) {
-        let fa = self.analyze_frame(header, channels);
+        let mut fa = self.analyze_frame(header, channels);
+        let mask = quality.is_some() && env_str!("MP3_VBR") == "mask";
+        if mask && self.vbr_long_bits > 0.0 {
+            let ratio: f32 = env_str!("MP3_VBR_SHORT_RATIO").parse().unwrap_or(1.0);
+            fa.short_budget = Some(((self.vbr_long_bits * ratio) as usize).min(MAX_GRANULE_BITS));
+        }
         let budget = budget_fn(fa.frame_pe);
         let (fheader, side, main_data) = Self::quantize_frame(&fa, budget, quality);
+        if mask {
+            let nch = fheader.channel_mode.channels();
+            let long: Vec<f32> = fa
+                .analyzed
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, bt))| *bt != BlockType::Short)
+                .map(|(i, _)| f32::from(side.granules[i / nch][i % nch].part2_3_length))
+                .collect();
+            if !long.is_empty() {
+                let mean = long.iter().sum::<f32>() / long.len() as f32;
+                self.vbr_long_bits = if self.vbr_long_bits > 0.0 {
+                    0.8 * self.vbr_long_bits + 0.2 * mean
+                } else {
+                    mean
+                };
+            }
+        }
         (fheader, side, main_data, fa.frame_pe)
     }
 
@@ -1068,6 +1095,7 @@ impl Mp3Encode {
             fheader,
             analyzed,
             frame_pe,
+            short_budget: None,
         }
     }
 
@@ -1143,8 +1171,23 @@ impl Mp3Encode {
         let per_gran = match quality {
             Some(target_kbps) => {
                 let mut h = fheader.clone();
-                h.bitrate_kbps = crate::snap_bitrate(h.version, target_kbps.round() as u32);
-                bitstream::region_capacity(&h) * 8 / n_units
+                let short_kbps = env_str!("MP3_VBR_SHORT").parse::<f32>().ok();
+                let any_short = fa.analyzed.iter().any(|(_, _, bt)| *bt == BlockType::Short);
+                let kbps = match short_kbps {
+                    Some(k) if env_str!("MP3_VBR") == "mask" && any_short => k,
+                    _ => target_kbps,
+                };
+                h.bitrate_kbps = crate::snap_bitrate(h.version, kbps.round() as u32);
+                match fa.short_budget {
+                    Some(b)
+                        if env_str!("MP3_VBR") == "mask"
+                            && env_str!("MP3_VBR_SHORT").is_empty()
+                            && fa.analyzed.iter().any(|(_, _, bt)| *bt == BlockType::Short) =>
+                    {
+                        b
+                    }
+                    _ => bitstream::region_capacity(&h) * 8 / n_units,
+                }
             }
             None => frame_budget / n_units,
         }
@@ -1306,6 +1349,7 @@ struct FrameAnalysis {
     fheader: FrameHeader,
     analyzed: Vec<([f32; GRANULE_LINES], psychoacoustic::PsyResult, BlockType)>,
     frame_pe: f32,
+    short_budget: Option<usize>,
 }
 
 #[cfg(test)]
