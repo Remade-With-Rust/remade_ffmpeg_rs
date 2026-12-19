@@ -1469,6 +1469,114 @@ fn bracket_gain(
     }
 }
 
+fn coarsest_masked_gain(
+    header: &FrameHeader,
+    spec: Spectrum<'_>,
+    b: usize,
+    floor: i32,
+    xmin: f32,
+) -> i32 {
+    let mut probe = [0i32; GRANULE_LINES];
+    let mut masked = |g: i32| {
+        quantize_band_in_place(header, spec.freq, spec.xrp, g, 0, b, &mut probe);
+        band_noise_one(header, spec.freq, &probe, g, 0, b) <= xmin
+    };
+    if !masked(floor) {
+        return floor;
+    }
+    let (mut lo, mut hi) = (floor, 255i32);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if masked(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+pub(crate) fn loops_mask(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    margin_db: f32,
+) -> QuantizedGranule {
+    let xrp = xrpow(freq);
+    let spec = Spectrum { freq, xrp: &xrp };
+    let mdct_energy: f32 = freq.iter().map(|x| x * x).sum();
+    let domain_scale = if psy.signal_energy > 1e-20 && mdct_energy > 1e-20 {
+        mdct_energy / psy.signal_energy
+    } else {
+        1.0
+    };
+    let fallback = || loops(header, freq, psy, bit_budget, block_type);
+    if !shaping_allowed(header) {
+        return fallback();
+    }
+    let floor = nonclip_floor(header, freq, &xrp);
+    let allow = 10f32.dpowf(margin_db / 10.0);
+    let ideal: [i32; 21] = std::array::from_fn(|b| {
+        coarsest_masked_gain(
+            header,
+            spec,
+            b,
+            floor,
+            (psy.thresholds[b] * domain_scale * allow).max(1e-20),
+        )
+    });
+    let top = ideal.iter().copied().max().unwrap_or(floor);
+    let plan = |scale: bool| {
+        let unit = if scale { 4 } else { 2 };
+        let reach = (0..21)
+            .map(|b| ideal[b] + unit * i32::from(max_sf(b)))
+            .min()
+            .unwrap_or(top);
+        let gain = top.min(reach).max(floor);
+        let mut sf = [0u8; 22];
+        for b in 0..21 {
+            let need = (gain - ideal[b]).max(0);
+            sf[b] = (((need + unit - 1) / unit) as u8).min(max_sf(b));
+        }
+        (gain, sf)
+    };
+    let (narrow_gain, narrow_sf) = plan(false);
+    let (scale, gain, sf) = if narrow_gain >= top {
+        (false, narrow_gain, narrow_sf)
+    } else {
+        let (wide_gain, wide_sf) = plan(true);
+        if wide_gain > narrow_gain {
+            (true, wide_gain, wide_sf)
+        } else {
+            (false, narrow_gain, narrow_sf)
+        }
+    };
+    let eff = effective_sf(&sf, scale, false);
+    let mut coeffs = [0i32; GRANULE_LINES];
+    quantize_into(header, freq, &xrp, gain, &eff, &mut coeffs);
+    if coeffs.iter().any(|&c| c.abs() > MAX_UNCLIPPED) {
+        return fallback();
+    }
+    let (compress, sf_bits) = choose_compress(&sf);
+    let (mut side, bits) = huff_cost(header, &coeffs, block_type);
+    if bits + sf_bits > bit_budget {
+        return fallback();
+    }
+    side.global_gain = gain.clamp(0, 255) as u8;
+    side.scalefac_compress = compress;
+    side.scalefac_scale = scale;
+    side.preflag = false;
+    let mut scalefactors = [0u8; 39];
+    scalefactors[..22].copy_from_slice(&sf);
+    QuantizedGranule {
+        coeffs,
+        side,
+        scalefactors,
+    }
+}
+
 fn gallop() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_str!("MP3_GALLOP") == "1")

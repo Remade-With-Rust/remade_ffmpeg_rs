@@ -1205,7 +1205,12 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    quantize::loops_seeded(&fheader, freq, psy, per_gran, bt, seeds[ch])
+                    if quality.is_some() && env_str!("MP3_VBR") == "mask" {
+                        let margin: f32 = env_str!("MP3_VBR_DB").parse().unwrap_or(0.0);
+                        quantize::loops_mask(&fheader, freq, psy, MAX_GRANULE_BITS, bt, margin)
+                    } else {
+                        quantize::loops_seeded(&fheader, freq, psy, per_gran, bt, seeds[ch])
+                    }
                 }
             });
 
