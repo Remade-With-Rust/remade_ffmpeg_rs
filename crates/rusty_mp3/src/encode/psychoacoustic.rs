@@ -35,87 +35,10 @@ const SMR_OFFSET_DB: f32 = 3.0;
 fn thr_cap_scale() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
     *V.get_or_init(|| {
-        crate::encode::knob("MP3_THR_CAP")
+        std::env::var("MP3_THR_CAP")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0)
-    })
-}
-
-fn ear_tonal_db() -> f64 {
-    static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_EAR_TONAL")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0)
-    })
-}
-
-fn ear_tau_scale() -> f64 {
-    static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_EAR_TAU")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.0)
-    })
-}
-
-fn ear_high_db() -> f32 {
-    static V: OnceLock<f32> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_EAR_HIGH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0)
-    })
-}
-
-fn ear_level_db() -> f64 {
-    static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_EAR_LEVEL")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0)
-    })
-}
-
-fn ear_dz() -> f64 {
-    static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_EAR_DZ")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.25)
-    })
-}
-
-fn ear_cap() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| env_str!("MP3_EAR_CAP") == "1")
-}
-
-/// Tuning knob: thresholds from a fixed noise-to-signal profile (`MP3_NSR_CURVE=1`).
-fn nsr_curve() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        matches!(
-            crate::encode::knob("MP3_NSR_CURVE").as_deref(),
-            Ok("1" | "min")
-        )
-    })
-}
-
-/// Tuning knob: lowers the absolute-threshold term by `MP3_ATH_DB` dB.
-fn ath_offset() -> f32 {
-    static V: OnceLock<f32> = OnceLock::new();
-    *V.get_or_init(|| {
-        crate::encode::knob("MP3_ATH_DB")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .map_or(1.0, |db| 10f32.dpowf(-db / 10.0))
     })
 }
 
@@ -139,7 +62,7 @@ fn smr_linear() -> f32 {
 fn smr_offset_db() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
     *V.get_or_init(|| {
-        crate::encode::knob("MP3_SMR_DB")
+        std::env::var("MP3_SMR_DB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(SMR_OFFSET_DB)
@@ -342,26 +265,7 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
 #[must_use]
 pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
-    analyze_with(pcm, sample_rate, None, true).0
-}
-
-#[must_use]
-pub(crate) fn ear_only(pcm: &[f32], sample_rate: u32) -> [f32; SFB_LONG] {
-    let win = hann();
-    let mut re = [0f32; N_FFT];
-    let mut im = [0f32; N_FFT];
-    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
-        *r = p * w;
-    }
-    let mut power = [0f32; N_FFT / 2 + 1];
-    fft::power_spectrum(&mut re, &mut im, &mut power);
-    ear_thresholds(
-        &power,
-        sample_rate,
-        tables::sfb_long_offsets(sample_rate),
-        None,
-        ear_cap(),
-    )
+    analyze_with(pcm, sample_rate, true).0
 }
 
 #[must_use]
@@ -377,27 +281,19 @@ pub(crate) fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
 }
 
 #[must_use]
-pub(crate) fn ear_from_power(power: &[f32; N_FFT / 2 + 1], sample_rate: u32) -> [f32; SFB_LONG] {
-    if env_str!("MP3_PSY") == "part" {
-        if let Some(t) = super::partition::thresholds(power, sample_rate) {
-            return t;
-        }
-    }
-    ear_thresholds(
-        power,
-        sample_rate,
-        tables::sfb_long_offsets(sample_rate),
-        None,
-        ear_cap(),
-    )
+pub(crate) fn thresholds_from_power(
+    power: &[f32; N_FFT / 2 + 1],
+    sample_rate: u32,
+) -> [f32; SFB_LONG] {
+    super::partition::thresholds(power, sample_rate)
+        .unwrap_or_else(|| analyze_power(power, sample_rate, true).0.thresholds)
 }
 
 #[must_use]
 pub(crate) fn analyze_with(
     pcm: &[f32],
     sample_rate: u32,
-    memory: Option<&mut Vec<f64>>,
-    ear: bool,
+    with_thresholds: bool,
 ) -> (PsyResult, [f32; SFB_LONG]) {
     let win = hann();
     let mut re = [0f32; N_FFT];
@@ -407,14 +303,13 @@ pub(crate) fn analyze_with(
     }
     let mut power = [0f32; N_FFT / 2 + 1];
     fft::power_spectrum(&mut re, &mut im, &mut power);
-    analyze_power(&power, sample_rate, memory, ear)
+    analyze_power(&power, sample_rate, with_thresholds)
 }
 
 pub(crate) fn analyze_power(
     power: &[f32; N_FFT / 2 + 1],
     sample_rate: u32,
-    memory: Option<&mut Vec<f64>>,
-    ear: bool,
+    with_thresholds: bool,
 ) -> (PsyResult, [f32; SFB_LONG]) {
     let power = *power;
     let sfb = tables::sfb_long_offsets(sample_rate);
@@ -446,7 +341,7 @@ pub(crate) fn analyze_power(
     // lower by the SMR offset, floor at the ATH.
     let smr = smr_linear();
     let total_energy: f32 = energy.iter().sum();
-    let ath_scale = (total_energy / N_FFT as f32).max(1e-9) * 1e-3 * ath_offset();
+    let ath_scale = (total_energy / N_FFT as f32).max(1e-9) * 1e-3;
     let mut thresholds = [0f32; SFB_LONG];
     for i in 0..SFB_LONG {
         let row = &model.spread[i];
@@ -486,38 +381,9 @@ pub(crate) fn analyze_power(
         let cap = energy[i] * thr_cap_scale();
         thresholds[i] = (masker * smr).max(ath).min(cap);
     }
-    if nsr_curve() {
-        let off = crate::tables::sfb_long_offsets(sample_rate);
-        for (b, t) in thresholds.iter_mut().enumerate() {
-            let hz =
-                (f32::from(off[b]) + f32::from(off[b + 1])) * 0.5 * sample_rate as f32 / 1152.0;
-            let db = match hz {
-                h if h < 2400.0 => -25.0,
-                h if h < 4000.0 => -20.0,
-                h if h < 6000.0 => -15.0,
-                h if h < 11000.0 => -12.0,
-                h if h < 14000.0 => -8.0,
-                _ => -5.0,
-            };
-            let cap = energy[b] * 10f32.dpowf(db / 10.0);
-            *t = if env_str!("MP3_NSR_CURVE") == "min" {
-                t.min(cap)
-            } else {
-                cap
-            };
-        }
-    }
-
-    let mut shaping = None;
-    if ear && env_str!("MP3_PSY") == "part" {
+    if with_thresholds {
         if let Some(t) = super::partition::thresholds(&power, sample_rate) {
             thresholds = t;
-        }
-    }
-    if ear && env_str!("MP3_PSY") == "ear" {
-        thresholds = ear_thresholds(&power, sample_rate, sfb, memory, false);
-        if ear_cap() {
-            shaping = Some(ear_thresholds(&power, sample_rate, sfb, None, true));
         }
     }
 
@@ -531,7 +397,7 @@ pub(crate) fn analyze_power(
     (
         PsyResult {
             block_type: BlockType::Long, // Q5 (block switching) deferred
-            thresholds: shaping.unwrap_or(thresholds),
+            thresholds,
             perceptual_entropy: pe,
             signal_energy: total_energy,
         },
@@ -558,215 +424,6 @@ pub(crate) fn entropy_of(
                 .max(0.0);
     }
     pe
-}
-
-struct EarModel {
-    bands: usize,
-    band_of: Vec<usize>,
-    members: Vec<usize>,
-    weight: Vec<f64>,
-    fc: Vec<f64>,
-    tau: Vec<f64>,
-    offset: Vec<f64>,
-}
-
-fn cached_ear_model(sample_rate: u32) -> Option<&'static EarModel> {
-    static MODELS: [OnceLock<EarModel>; 9] = [const { OnceLock::new() }; 9];
-    let i = MPEG_RATES.iter().position(|&r| r == sample_rate)?;
-    Some(MODELS[i].get_or_init(|| build_ear_model(sample_rate)))
-}
-
-fn build_ear_model(sample_rate: u32) -> EarModel {
-    let dz: f64 = ear_dz();
-    let bins = N_FFT / 2 + 1;
-    let hz = |k: usize| k as f64 * f64::from(sample_rate) / N_FFT as f64;
-    let bark = |f: f64| 7.0 * (f / 650.0).dasinh();
-    let bands = (bark(f64::from(sample_rate) / 2.0) / dz) as usize + 1;
-    let band_of: Vec<usize> = (0..bins)
-        .map(|k| ((bark(hz(k)) / dz) as usize).min(bands - 1))
-        .collect();
-    let mut members = vec![0usize; bands];
-    for &b in &band_of[1..] {
-        members[b] += 1;
-    }
-    let weight = (0..bins)
-        .map(|k| {
-            let f = (hz(k) / 1000.0).max(0.02);
-            let db = -0.6 * 3.64 * f.dpowf(-0.8) + 6.5 * (-0.6 * (f - 3.3).powi(2)).dexp()
-                - 1e-3 * f.dpowf(3.6);
-            10f64.dpowf(db / 10.0)
-        })
-        .collect();
-    let fc: Vec<f64> = (0..bands)
-        .map(|j| 650.0 * ((j as f64 + 0.5) * dz / 7.0).dsinh())
-        .collect();
-    let tau = fc
-        .iter()
-        .map(|f| 0.008 + 100.0 / f.max(20.0) * (0.030 - 0.008))
-        .collect();
-    let offset = (0..bands)
-        .map(|j| {
-            let z = (j as f64 + 0.5) * dz;
-            10f64.dpowf(-(if z <= 12.0 { 3.0 } else { 0.25 * z }) / 10.0)
-        })
-        .collect();
-    EarModel {
-        bands,
-        band_of,
-        members,
-        weight,
-        fc,
-        tau,
-        offset,
-    }
-}
-
-fn apply_tonality(power: &[f32], bins: usize, band_of: &[usize], bands: usize, energy: &mut [f64]) {
-    let tonal_db = ear_tonal_db();
-    if tonal_db > 0.0 {
-        let mut log_sum = vec![0f64; bands];
-        let mut lin_sum = vec![0f64; bands];
-        let mut count = vec![0usize; bands];
-        let lin: Vec<f64> = power.iter().map(|&p| f64::from(p) + 1e-12).collect();
-        let logs: Vec<f64> = lin.iter().map(|p| p.dln()).collect();
-        let mut cum_lin = vec![0f64; bins + 1];
-        let mut cum_log = vec![0f64; bins + 1];
-        for k in 0..bins {
-            cum_lin[k + 1] = cum_lin[k] + lin[k];
-            cum_log[k + 1] = cum_log[k] + logs[k];
-        }
-        for k in 1..bins {
-            let j = band_of[k];
-            let lo = k.saturating_sub(2).max(1);
-            let hi = (k + 3).min(bins);
-            let n = (hi - lo) as f64;
-            let mean = (cum_lin[hi] - cum_lin[lo]) / n;
-            let log_geo = (cum_log[hi] - cum_log[lo]) / n;
-            log_sum[j] += (log_geo - mean.dln()) * std::f64::consts::LOG10_E * f64::from(power[k]);
-            lin_sum[j] += f64::from(power[k]);
-            count[j] += 1;
-        }
-        for j in 0..bands {
-            if count[j] > 0 && lin_sum[j] > 0.0 {
-                let flatness_db = 10.0 * log_sum[j] / lin_sum[j];
-                let tonality = (flatness_db / -12.0).clamp(0.0, 1.0);
-                energy[j] *= (-tonality * tonal_db / 10.0 * std::f64::consts::LN_10).dexp();
-            }
-        }
-    }
-}
-
-fn ear_thresholds(
-    power: &[f32],
-    sample_rate: u32,
-    sfb: &[u16; 23],
-    memory: Option<&mut Vec<f64>>,
-    cap: bool,
-) -> [f32; SFB_LONG] {
-    let dz: f64 = ear_dz();
-    let uncached;
-    let m: &EarModel = if let Some(m) = cached_ear_model(sample_rate) {
-        m
-    } else {
-        uncached = build_ear_model(sample_rate);
-        &uncached
-    };
-    let bins = power.len();
-    let bands = m.bands;
-    let band_of = &m.band_of;
-    let members = &m.members;
-    let mut energy = vec![1e-12f64; bands];
-    for k in 1..bins {
-        energy[band_of[k]] += f64::from(power[k]) * m.weight[k];
-    }
-    apply_tonality(power, bins, band_of, bands, &mut energy);
-    let full_scale = 65536.0 * 1.5;
-    let power_law = env_str!("MP3_EAR_ADD") == "power";
-    let mut sums = vec![0f64; bands];
-    let mut norms = vec![0f64; bands];
-    let low_step = 10f64.dpowf(-27.0 * dz / 10.0);
-    let exponent = if power_law { 0.4 } else { 1.0 };
-    let (low_e, low_g) = (low_step.dpowf(exponent), low_step.dpowf(exponent));
-    for j in 0..bands {
-        let level = 92.0 + 10.0 * (energy[j] / full_scale).dlog10() + ear_level_db();
-        let upper = (24.0 + 230.0 / m.fc[j].max(20.0) - 0.2 * level).max(4.0);
-        let up_step = (-upper * dz / 10.0 * exponent * std::f64::consts::LN_10).dexp();
-        let source = if exponent == 1.0 {
-            energy[j]
-        } else {
-            (exponent * energy[j].dln()).dexp()
-        };
-        let mut g = 1.0;
-        for i in j..bands {
-            sums[i] += source * g;
-            norms[i] += g;
-            g *= up_step;
-        }
-        let mut g = low_g;
-        let _ = low_e;
-        for i in (0..j).rev() {
-            if g < 1e-12 {
-                break;
-            }
-            sums[i] += source * g;
-            norms[i] += g;
-            g *= low_g;
-        }
-    }
-    let mut spread: Vec<f64> = if power_law {
-        sums.iter()
-            .zip(&norms)
-            .map(|(s, n)| (2.5 * (s / n.max(1e-30)).dln()).dexp() + 1e-12)
-            .collect()
-    } else {
-        sums.iter().map(|s| s + 1e-12).collect()
-    };
-    if let Some(memory) = memory {
-        if memory.len() != bands {
-            memory.clone_from(&spread);
-        }
-        let dt = 576.0 / f64::from(sample_rate);
-        for (j, (now, past)) in spread.iter_mut().zip(memory.iter_mut()).enumerate() {
-            let a = (-dt / (m.tau[j] * ear_tau_scale())).dexp();
-            let smoothed = a * *past + (1.0 - a) * *now;
-            *past = smoothed;
-            *now = now.max(smoothed);
-        }
-    }
-    let mut per_bin = vec![0f64; bins];
-    for k in 1..bins {
-        let j = band_of[k];
-        per_bin[k] = spread[j] * m.offset[j] / members[j].max(1) as f64 / m.weight[k];
-    }
-    let mut out = [0f32; SFB_LONG];
-    for (b, t) in out.iter_mut().enumerate() {
-        let lo = (f64::from(sfb[b]) * N_FFT as f64 / 1152.0) as usize;
-        let hi = ((f64::from(sfb[b + 1]) * N_FFT as f64 / 1152.0) as usize).clamp(lo + 1, bins);
-        *t = per_bin[lo.min(bins - 1)..hi].iter().sum::<f64>().max(1e-20) as f32;
-        let centre =
-            (f64::from(sfb[b]) + f64::from(sfb[b + 1])) * 0.5 * f64::from(sample_rate) / 1152.0;
-        if centre > 4500.0 {
-            *t *= 10f32.dpowf(-ear_high_db() / 10.0);
-        }
-        if cap {
-            let energy: f64 = power[lo.min(bins - 1)..hi]
-                .iter()
-                .map(|&p| f64::from(p))
-                .sum();
-            let f =
-                (f64::from(sfb[b]) + f64::from(sfb[b + 1])) * 0.5 * f64::from(sample_rate) / 1152.0;
-            let db = match f {
-                f if f < 2400.0 => 0.0031622776601683794,
-                f if f < 4000.0 => 0.01,
-                f if f < 6000.0 => 0.03162277660168379,
-                f if f < 11000.0 => 0.06309573444801933,
-                f if f < 14000.0 => 0.15848931924611134,
-                _ => 0.31622776601683794,
-            };
-            *t = t.min((energy * db).max(1e-20) as f32);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

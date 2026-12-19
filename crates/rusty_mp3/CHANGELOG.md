@@ -17,15 +17,14 @@ are in [`docs/history.md`](docs/history.md).
   - an amplify-and-rerate noise-shaping loop.
 
   At 128 kbps it scores at or above LAME 3.100 on narration over music and speech
-  (PEAQ and ViSQOL). `MP3_PROFILE=classic` keeps 1.4.0's output.
+  (PEAQ and ViSQOL).
 - Streaming CBR encodes emit frames as they settle, so memory stays constant. A
   streamed CBR encode now ends with the completed Info tag, as VBR encodes already did.
 
 ### Added
 
 - Output is identical on every platform and architecture: the quality path uses
-  the pure-Rust `libm` crate for its maths. Tests pin the default and classic
-  outputs.
+  the pure-Rust `libm` crate for its maths. A test pins the output.
 
 ## [1.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.1...rusty_mp3-v1.4.0) - 2026-12-18
 

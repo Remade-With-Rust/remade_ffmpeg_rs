@@ -1163,6 +1163,10 @@ pub struct Mp3EncoderConfig {
     pub vbr_quality: Option<f32>,
 }
 
+pub(crate) const VBR_KBPS: [f32; 10] = [
+    245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
+];
+
 /// Map an ffmpeg/LAME-style VBR quality index (`-q:a`, 0 = best … 9 = smallest)
 /// to the peak-NMR target [`Mp3EncoderConfig::vbr_quality`] expects.
 #[must_use]
@@ -1178,9 +1182,7 @@ pub fn vbr_quality_index(q: f32) -> f32 {
     //
     // The ladder tracks LAME's own V0..V9 average rates, so `-q:a N` lands near
     // where users expect it to.
-    const KBPS: [f32; 10] = [
-        245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
-    ];
+    const KBPS: [f32; 10] = VBR_KBPS;
     let q = q.clamp(0.0, 9.0);
     let lo = q.floor() as usize;
     let hi = (lo + 1).min(9);
@@ -1253,11 +1255,6 @@ pub struct Mp3Encoder {
     assembler: encode::bitstream::Assembler,
     vbr_avail: usize,
     eof: bool,
-}
-
-fn vbr_reservoir() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::encode::knob("MP3_VBR_RESV").as_deref() == Ok("1"))
 }
 
 /// Snap a requested bitrate (kbps) to the nearest valid Layer III value for the
@@ -1481,13 +1478,13 @@ impl Mp3Encoder {
             let is_v1 = self.header.as_ref().unwrap().version == crate::header::MpegVersion::V1;
             self.reservoir = self.quality.is_none()
                 && is_v1
-                && match crate::encode::knob("MP3_RESERVOIR") {
+                && match std::env::var("MP3_RESERVOIR") {
                     Ok(v) => v != "0",              // explicit override (still V1/CBR only)
                     Err(_) => self.cbr_kbps <= 256, // default: on for common bitrates
                 };
             // gain 0.2 = the swept corpus optimum (mean ODG +0.029 vs flat, no clip
             // regressed); MP3_RESV_GAIN overrides (0 ⇒ flat, for the neutrality check).
-            self.resv_gain = crate::encode::knob("MP3_RESV_GAIN")
+            self.resv_gain = std::env::var("MP3_RESV_GAIN")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.2);
@@ -1496,7 +1493,7 @@ impl Mp3Encoder {
             // lookahead on the dynamic clip (vocal@128 −0.156 vs −0.205) — the 511 B
             // bank is a short-term smoother, so a LOCAL demand signal fits it better;
             // and causal is streaming-friendly (no full-file PCM buffer). See tune-quality.
-            self.resv_lookahead = crate::encode::knob("MP3_RESV_LOOKAHEAD").is_ok_and(|v| v != "0");
+            self.resv_lookahead = std::env::var("MP3_RESV_LOOKAHEAD").is_ok_and(|v| v != "0");
         }
         // Cannot fail: the block above either found `Some` or assigned it (an
         // unsupported rate returns `Err` from `encoder_header` before this).
@@ -1624,7 +1621,7 @@ impl Mp3Encoder {
                 self.emit(frame);
             }
         }
-        if !self.reservoir && self.quality.is_some() && vbr_reservoir() {
+        if !self.reservoir && self.quality.is_some() {
             let mut out = Vec::new();
             self.assembler.finish(&mut |f| out.push(f));
             for frame in out {
@@ -1806,10 +1803,7 @@ impl Mp3Encoder {
                         queue.push_back(f);
                     });
                 }
-            } else if self.quality.is_some()
-                && vbr_reservoir()
-                && header.version == header::MpegVersion::V1
-            {
+            } else if self.quality.is_some() && header.version == header::MpegVersion::V1 {
                 let (mut h, si, data) = self.state.encode_frame_vbr(&header, block, self.quality);
                 let mut chosen = 320;
                 for k in [
@@ -2126,7 +2120,7 @@ mod tests {
             mp3.extend_from_slice(&p);
         }
         assert!(!mp3.is_empty());
-        if let Ok(path) = crate::encode::knob("MP3_ENC_OUT") {
+        if let Ok(path) = std::env::var("MP3_ENC_OUT") {
             std::fs::write(path, &mp3).expect("write MP3_ENC_OUT");
         }
 
@@ -2168,7 +2162,7 @@ mod tests {
         ignore = "end-to-end / exhaustive: too slow to interpret under Miri (> 5 min)"
     )]
     fn encode_decode_mpeg2() {
-        let dump_dir = crate::encode::knob("MP3_ENC_DIR").ok();
+        let dump_dir = std::env::var("MP3_ENC_DIR").ok();
         for &sr in &[22050u32, 24000, 16000, 12000, 11025, 8000] {
             let n = 24 * 576; // MPEG-2: 576 samples/frame
             let input: Vec<f32> = (0..n)
@@ -2226,7 +2220,7 @@ mod tests {
 
         let mp3 = encode_mono(&input, sr);
         assert!(!mp3.is_empty());
-        if let Ok(path) = crate::encode::knob("MP3_ENC_OUT") {
+        if let Ok(path) = std::env::var("MP3_ENC_OUT") {
             std::fs::write(path, &mp3).expect("write MP3_ENC_OUT");
         }
 
@@ -2332,7 +2326,7 @@ mod tests {
             ),
         ];
 
-        let dump_dir = crate::encode::knob("MP3_ENC_DIR").ok();
+        let dump_dir = std::env::var("MP3_ENC_DIR").ok();
         for (name, sig, floor) in &corpus {
             let mp3 = encode_mono(sig, sr);
             assert!(!mp3.is_empty(), "{name}: no output");
@@ -2519,7 +2513,7 @@ mod tests {
         while let Ok(p) = enc.next_packet() {
             mp3.extend_from_slice(&p);
         }
-        if let Ok(path) = crate::encode::knob("MP3_ENC_OUT") {
+        if let Ok(path) = std::env::var("MP3_ENC_OUT") {
             std::fs::write(path, &mp3).expect("write MP3_ENC_OUT");
         }
 
@@ -2582,7 +2576,7 @@ mod tests {
         while let Ok(p) = enc.next_packet() {
             mp3.extend_from_slice(&p);
         }
-        if let Ok(path) = crate::encode::knob("MP3_ENC_OUT") {
+        if let Ok(path) = std::env::var("MP3_ENC_OUT") {
             std::fs::write(path, &mp3).expect("write MP3_ENC_OUT");
         }
 
@@ -2647,7 +2641,7 @@ mod tests {
         assert!(!mp3.is_empty(), "encoder produced no data");
         assert_eq!(mp3[0], 0xFF);
         assert_eq!(mp3[1] & 0xE0, 0xE0);
-        if let Ok(path) = crate::encode::knob("MP3_ENC_OUT") {
+        if let Ok(path) = std::env::var("MP3_ENC_OUT") {
             std::fs::write(path, &mp3).expect("write MP3_ENC_OUT");
         }
 
@@ -2665,7 +2659,7 @@ mod tests {
     /// the *structure* (frame count, sample count, no panics, finite samples).
     #[test]
     fn decode_real_mp3_structure() {
-        let Ok(path) = crate::encode::knob("MP3_REF") else {
+        let Ok(path) = std::env::var("MP3_REF") else {
             return; // self-skip when not running the reference harness
         };
         let data = std::fs::read(&path).expect("read MP3_REF");
@@ -2687,7 +2681,7 @@ mod tests {
         }
         eprintln!("[MP3] decoded frames={frames} samples={samples}");
         assert!(frames > 0, "must decode at least one frame from real data");
-        if let Ok(out) = crate::encode::knob("MP3_OUT") {
+        if let Ok(out) = std::env::var("MP3_OUT") {
             std::fs::write(out, &pcm).expect("write MP3_OUT");
         }
     }
@@ -2762,7 +2756,7 @@ mod tests {
     /// Used to verify LSF/MPEG-2.5 decode via the full pipeline without the CLI.
     #[test]
     fn decode_any_mp3_to_pcm() {
-        let Ok(path) = crate::encode::knob("MP3_REF2") else {
+        let Ok(path) = std::env::var("MP3_REF2") else {
             return;
         };
         let data = std::fs::read(&path).expect("read MP3_REF2");
@@ -2776,7 +2770,7 @@ mod tests {
             }
         }
         assert!(!pcm.is_empty());
-        if let Ok(out) = crate::encode::knob("MP3_OUT2") {
+        if let Ok(out) = std::env::var("MP3_OUT2") {
             std::fs::write(out, &pcm).expect("write MP3_OUT2");
         }
     }

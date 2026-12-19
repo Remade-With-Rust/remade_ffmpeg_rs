@@ -220,7 +220,7 @@ pub mod isa {
     /// `MP3_ISA=scalar` in the environment (`env-tuning` builds only).
     #[cfg(feature = "env-tuning")]
     fn forced_scalar() -> bool {
-        matches!(crate::encode::knob("MP3_ISA").as_deref(), Ok("scalar"))
+        matches!(std::env::var("MP3_ISA").as_deref(), Ok("scalar"))
     }
 
     /// Without `env-tuning` nothing can force the scalar kernels.
