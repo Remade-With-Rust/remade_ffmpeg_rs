@@ -17,9 +17,10 @@ use crate::decode::scalefactors::ScaleFactors;
 use crate::frame::{BlockType, GranuleSideInfo, SideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
-const BEST: [(&str, &str); 18] = [
+const BEST: [(&str, &str); 19] = [
     ("MP3_ALLOC", "pe"),
-    ("MP3_PSY", "ear"),
+    ("MP3_PSY", "part"),
+    ("MP3_PART_DB", "9"),
     ("MP3_EAR_ADD", "power"),
     ("MP3_EAR_TIME", "0"),
     ("MP3_MSFIX", "1"),
@@ -168,6 +169,7 @@ pub mod filterbank;
 pub mod huffman;
 pub mod lametag;
 pub mod mdct;
+pub(crate) mod partition;
 pub mod psychoacoustic;
 pub mod quantize;
 pub mod shortblock;

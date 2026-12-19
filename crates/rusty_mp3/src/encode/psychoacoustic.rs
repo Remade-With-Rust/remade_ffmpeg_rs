@@ -378,6 +378,11 @@ pub(crate) fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
 
 #[must_use]
 pub(crate) fn ear_from_power(power: &[f32; N_FFT / 2 + 1], sample_rate: u32) -> [f32; SFB_LONG] {
+    if env_str!("MP3_PSY") == "part" {
+        if let Some(t) = super::partition::thresholds(power, sample_rate) {
+            return t;
+        }
+    }
     ear_thresholds(
         power,
         sample_rate,
@@ -504,6 +509,11 @@ pub(crate) fn analyze_power(
     }
 
     let mut shaping = None;
+    if ear && env_str!("MP3_PSY") == "part" {
+        if let Some(t) = super::partition::thresholds(&power, sample_rate) {
+            thresholds = t;
+        }
+    }
     if ear && env_str!("MP3_PSY") == "ear" {
         thresholds = ear_thresholds(&power, sample_rate, sfb, memory, false);
         if ear_cap() {

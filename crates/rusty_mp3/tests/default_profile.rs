@@ -47,9 +47,9 @@ fn default_profile_is_identical_on_every_platform() {
     std::env::remove_var("MP3_PROFILE");
     let pcm = material(44_100 * 3);
     for (kbps, expect) in [
-        (96, 0xb922_c77f_dc39_6e26_u64),
-        (128, 0x97e3_8c57_02a0_281a),
-        (320, 0x1ad8_f5fa_27be_4a11),
+        (96, 0x3e42_ca65_57b3_422c_u64),
+        (128, 0x0255_3035_3b90_3931),
+        (320, 0xe86c_3aa1_2693_597a),
     ] {
         for threads in [1, 4] {
             assert_eq!(
