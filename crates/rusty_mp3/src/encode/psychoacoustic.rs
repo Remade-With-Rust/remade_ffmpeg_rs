@@ -12,6 +12,7 @@
 //! the dominant effect — noise tolerance proportional to per-band masking, spread
 //! across neighbouring bands — which is what the distortion loop needs.
 
+use super::dmath::Det;
 use std::sync::OnceLock;
 
 use crate::frame::{BlockType, SFB_LONG};
@@ -50,7 +51,7 @@ fn thr_cap_scale() -> f32 {
 /// computed once.
 fn smr_linear() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
-    *V.get_or_init(|| 10f32.powf(-smr_offset_db() / 10.0))
+    *V.get_or_init(|| 10f32.dpowf(-smr_offset_db() / 10.0))
 }
 
 /// Calibration override for [`SMR_OFFSET_DB`], via `MP3_SMR_DB`.
@@ -95,7 +96,7 @@ fn hann() -> &'static [f32; N_FFT] {
     W.get_or_init(|| {
         let mut w = [0f32; N_FFT];
         for (n, wn) in w.iter_mut().enumerate() {
-            *wn = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).cos());
+            *wn = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).dcos());
         }
         w
     })
@@ -103,7 +104,7 @@ fn hann() -> &'static [f32; N_FFT] {
 
 /// Zwicker's critical-band rate (Bark) for a frequency in Hz.
 fn bark(f: f32) -> f32 {
-    13.0 * (0.000_76 * f).atan() + 3.5 * (f / 7500.0).powi(2).atan()
+    13.0 * (0.000_76 * f).datan() + 3.5 * (f / 7500.0).powi(2).datan()
 }
 
 /// Schroeder's spreading function (dB) at a Bark distance `dz = bark_maskee −
@@ -116,7 +117,7 @@ fn spreading_db(dz: f32) -> f32 {
 /// Terhardt's absolute threshold of hearing (dB SPL) for a frequency in Hz.
 fn ath_db(f: f32) -> f32 {
     let k = (f / 1000.0).max(0.01);
-    3.64 * k.powf(-0.8) - 6.5 * (-0.6 * (k - 3.3).powi(2)).exp() + 1e-3 * k.powi(4)
+    3.64 * k.dpowf(-0.8) - 6.5 * (-0.6 * (k - 3.3).powi(2)).dexp() + 1e-3 * k.powi(4)
 }
 
 /// **Prometheus telemetry hooks** (feature-gated, off by default — the whole
@@ -183,12 +184,12 @@ impl BandModel {
                 ((f32::from(sfb[b + 1]) * bin_per_line).round() as usize).min(N_FFT / 2 + 1);
             let center_line = (f32::from(sfb[b]) + f32::from(sfb[b + 1])) * 0.5;
             center_bark[b] = bark(center_line * sample_rate as f32 / 1152.0);
-            ath_base[b] = 10f32.powf(ath_db(center_line * sample_rate as f32 / 1152.0) / 10.0);
+            ath_base[b] = 10f32.dpowf(ath_db(center_line * sample_rate as f32 / 1152.0) / 10.0);
         }
         let mut spread = [[0f32; SFB_LONG]; SFB_LONG];
         for i in 0..SFB_LONG {
             for j in 0..SFB_LONG {
-                spread[i][j] = 10f32.powf(spreading_db(center_bark[i] - center_bark[j]) / 10.0);
+                spread[i][j] = 10f32.dpowf(spreading_db(center_bark[i] - center_bark[j]) / 10.0);
             }
         }
         Self {
@@ -262,9 +263,56 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
 }
 
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
+#[must_use]
 pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
-    let sfb = tables::sfb_long_offsets(sample_rate);
+    analyze_with(pcm, sample_rate, true).0
+}
+
+#[must_use]
+pub(crate) fn spectrum(pcm: &[f32]) -> ([f32; N_FFT], [f32; N_FFT]) {
     let win = hann();
+    let mut re = [0f32; N_FFT];
+    let mut im = [0f32; N_FFT];
+    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
+        *r = p * w;
+    }
+    fft::fft(&mut re, &mut im);
+    (re, im)
+}
+
+#[must_use]
+pub(crate) fn thresholds_from_power(
+    power: &[f32; N_FFT / 2 + 1],
+    sample_rate: u32,
+) -> [f32; SFB_LONG] {
+    super::partition::thresholds(power, sample_rate)
+        .unwrap_or_else(|| analyze_power(power, sample_rate, true).0.thresholds)
+}
+
+#[must_use]
+pub(crate) fn analyze_with(
+    pcm: &[f32],
+    sample_rate: u32,
+    with_thresholds: bool,
+) -> (PsyResult, [f32; SFB_LONG]) {
+    let win = hann();
+    let mut re = [0f32; N_FFT];
+    let mut im = [0f32; N_FFT];
+    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
+        *r = p * w;
+    }
+    let mut power = [0f32; N_FFT / 2 + 1];
+    fft::power_spectrum(&mut re, &mut im, &mut power);
+    analyze_power(&power, sample_rate, with_thresholds)
+}
+
+pub(crate) fn analyze_power(
+    power: &[f32; N_FFT / 2 + 1],
+    sample_rate: u32,
+    with_thresholds: bool,
+) -> (PsyResult, [f32; SFB_LONG]) {
+    let power = *power;
+    let sfb = tables::sfb_long_offsets(sample_rate);
     // Signal-independent geometry: cached for the MPEG rates, built on the spot
     // (never leaked) for any other rate a direct caller passes.
     let uncached;
@@ -274,18 +322,6 @@ pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
         uncached = BandModel::new(sample_rate);
         &uncached
     };
-
-    // Q2 — windowed FFT power spectrum.
-    let mut re = [0f32; N_FFT];
-    let mut im = [0f32; N_FFT];
-    // Zip rather than index: the iterators stop at the shortest of the three,
-    // which IS `min(pcm.len(), N_FFT)`, so the bound is carried rather than
-    // re-checked per sample.
-    for ((r, &p), &w) in re.iter_mut().zip(pcm.iter()).zip(win.iter()) {
-        *r = p * w;
-    }
-    let mut power = [0f32; N_FFT / 2 + 1];
-    fft::power_spectrum(&mut re, &mut im, &mut power);
 
     // Per-band signal energy, over the cached bin ranges.
     let mut energy = [0f32; SFB_LONG];
@@ -345,20 +381,49 @@ pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
         let cap = energy[i] * thr_cap_scale();
         thresholds[i] = (masker * smr).max(ath).min(cap);
     }
+    if with_thresholds {
+        if let Some(t) = super::partition::thresholds(&power, sample_rate) {
+            thresholds = t;
+        }
+    }
 
     // Q4 — perceptual entropy: rough bit demand from the signal/threshold ratio.
     let mut pe = 0f32;
     for b in 0..SFB_LONG {
         let lines = f32::from(sfb[b + 1] - sfb[b]);
-        pe += lines * (1.0 + energy[b] / thresholds[b]).log2().max(0.0);
+        pe += lines * (1.0 + energy[b] / thresholds[b]).dlog2().max(0.0);
     }
 
-    PsyResult {
-        block_type: BlockType::Long, // Q5 (block switching) deferred
-        thresholds,
-        perceptual_entropy: pe,
-        signal_energy: total_energy,
+    (
+        PsyResult {
+            block_type: BlockType::Long, // Q5 (block switching) deferred
+            thresholds,
+            perceptual_entropy: pe,
+            signal_energy: total_energy,
+        },
+        energy,
+    )
+}
+
+/// Allowed noise per long scalefactor band from an ITU-R BS.1387-style ear model:
+/// outer/middle-ear weighting, quarter-Bark bands, level-dependent spreading and
+/// the standard's mask offset, mapped back to unweighted FFT power per band.
+#[must_use]
+pub(crate) fn entropy_of(
+    energy: &[f32; SFB_LONG],
+    sample_rate: u32,
+    thresholds: &[f32; SFB_LONG],
+) -> f32 {
+    let sfb = tables::sfb_long_offsets(sample_rate);
+    let mut pe = 0f32;
+    for b in 0..SFB_LONG {
+        let lines = f32::from(sfb[b + 1] - sfb[b]);
+        pe += lines
+            * (1.0 + energy[b] / thresholds[b].max(1e-20))
+                .dlog2()
+                .max(0.0);
     }
+    pe
 }
 
 #[cfg(test)]
@@ -432,12 +497,12 @@ mod tests {
                 assert_eq!(m.bin_hi[b], hi, "bin_hi b{b} sr{sr}");
                 let center_line = (f32::from(sfb[b]) + f32::from(sfb[b + 1])) * 0.5;
                 cb[b] = bark(center_line * sr as f32 / 1152.0);
-                let ath = 10f32.powf(ath_db(center_line * sr as f32 / 1152.0) / 10.0);
+                let ath = 10f32.dpowf(ath_db(center_line * sr as f32 / 1152.0) / 10.0);
                 assert_eq!(m.ath_base[b], ath, "ath_base b{b} sr{sr}");
             }
             for i in 0..SFB_LONG {
                 for j in 0..SFB_LONG {
-                    let s = 10f32.powf(spreading_db(cb[i] - cb[j]) / 10.0);
+                    let s = 10f32.dpowf(spreading_db(cb[i] - cb[j]) / 10.0);
                     assert_eq!(m.spread[i][j], s, "spread[{i}][{j}] sr{sr}");
                 }
             }
@@ -450,7 +515,7 @@ mod tests {
         // energy (masking can't exceed the masker) and stays finite/positive.
         let sr = 44100;
         let pcm: Vec<f32> = (0..N_FFT)
-            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin())
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).dsin())
             .collect();
         let psy = analyze(&pcm, sr);
         let peak_energy = {

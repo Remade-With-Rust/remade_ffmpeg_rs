@@ -18,10 +18,15 @@ and II). No C, no FFI, and no runtime dependencies.
   stereo and dual channel (chosen per encoder with
   `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block
   switching, per-band noise shaping, the bit reservoir, and gapless LAME-style
-  Info/Xing tags.
+  Info/Xing tags. Streaming encodes run in constant memory.
+- **Good.** At 128 kbps CBR the encoder scores at or above LAME 3.100 on narration
+  over music and on speech, by PEAQ (ODG) and ViSQOL v3, and above it on music by
+  ViSQOL. PEAQ still puts music 0.08 below LAME.
 - **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
   encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
-  native decoder, and encoding about 2× faster than LAME.
+  native decoder. Encoding on one core is about 1.35× faster than LAME (653 s of
+  stereo at 128 kbps: 3.1 s against 4.2 s on an Apple M4 Pro), and
+  `encode_f32_parallel` scales across cores.
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
   safe scalar reference that produces identical output, and the output buffers
   those kernels fill. The crate is fuzzed,
@@ -105,6 +110,11 @@ To encode a complete buffer on several threads, call
 finish and drain steps. The output is byte-identical to the streaming encoder's.
 CBR at 32 to 48 kHz and up to 256 kbps runs in parallel; everything else runs on
 the calling thread.
+
+### Deterministic output
+
+The encoder's output is the same on every platform, architecture and thread count;
+tests pin it.
 
 ## API overview
 

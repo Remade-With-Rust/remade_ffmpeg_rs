@@ -16,6 +16,7 @@
 //!   carries the whole MDCT constant: `1/9` for the 36-point transform (`N/4`,
 //!   N=36) and `1/3` for the 12-point one.
 
+use super::dmath::Det;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -42,16 +43,16 @@ fn kernels() -> &'static Kernels {
         let mut cos36 = [[0f32; 18]; 36];
         for (n, row) in cos36.iter_mut().enumerate() {
             for (k, c) in row.iter_mut().enumerate() {
-                *c = (PI / 72.0 * (2 * n + 1 + 18) as f64 * (2 * k + 1) as f64).cos() as f32;
+                *c = (PI / 72.0 * (2 * n + 1 + 18) as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
         let mut cos12 = [[0f32; 6]; 12];
         for (n, row) in cos12.iter_mut().enumerate() {
             for (k, c) in row.iter_mut().enumerate() {
-                *c = (PI / 24.0 * (2 * n + 1 + 6) as f64 * (2 * k + 1) as f64).cos() as f32;
+                *c = (PI / 24.0 * (2 * n + 1 + 6) as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
-        let sin = |x: f64| x.sin() as f32;
+        let sin = |x: f64| x.dsin() as f32;
         let mut win = [[0f32; 36]; 4];
         for n in 0..36 {
             win[0][n] = sin(PI / 36.0 * (n as f64 + 0.5)); // Long

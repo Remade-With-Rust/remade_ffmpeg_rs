@@ -7,6 +7,25 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [Unreleased]
+
+### Changed
+
+- Encoder output changes, to better quality at the same bitrate:
+  - a partition masking model and an alignment of the psychoacoustic analysis with the MDCT;
+  - a perceptual-entropy bit split that accounts for mid/side unmasking;
+  - an amplify-and-rerate noise-shaping loop.
+
+  At 128 kbps it scores at or above LAME 3.100 on narration over music and speech
+  (PEAQ and ViSQOL).
+- Streaming CBR encodes emit frames as they settle, so memory stays constant. A
+  streamed CBR encode now ends with the completed Info tag, as VBR encodes already did.
+
+### Added
+
+- Output is identical on every platform and architecture: the quality path uses
+  the pure-Rust `libm` crate for its maths. A test pins the output.
+
 ## [1.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.1...rusty_mp3-v1.4.0) - 2026-12-18
 
 ### Added

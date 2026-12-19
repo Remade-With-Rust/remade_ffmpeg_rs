@@ -17,6 +17,69 @@ use crate::decode::scalefactors::ScaleFactors;
 use crate::frame::{BlockType, GranuleSideInfo, SideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
+macro_rules! env_str {
+    ($name:literal) => {{
+        static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        V.get_or_init(|| std::env::var($name).unwrap_or_default())
+            .as_str()
+    }};
+}
+
+pub(crate) mod dmath {
+    pub trait Det {
+        fn dpowf(self, y: Self) -> Self;
+        fn dln(self) -> Self;
+        fn dlog10(self) -> Self;
+        fn dlog2(self) -> Self;
+        fn dexp(self) -> Self;
+        fn dsinh(self) -> Self;
+        fn dasinh(self) -> Self;
+        fn datan(self) -> Self;
+        fn dcos(self) -> Self;
+        fn dsin(self) -> Self;
+    }
+
+    macro_rules! det {
+        ($t:ty, $pow:ident, $log:ident, $log10:ident, $log2:ident, $exp:ident, $sinh:ident, $asinh:ident, $atan:ident, $cos:ident, $sin:ident) => {
+            impl Det for $t {
+                fn dpowf(self, y: $t) -> $t {
+                    libm::$pow(self, y)
+                }
+                fn dln(self) -> $t {
+                    libm::$log(self)
+                }
+                fn dlog10(self) -> $t {
+                    libm::$log10(self)
+                }
+                fn dlog2(self) -> $t {
+                    libm::$log2(self)
+                }
+                fn dexp(self) -> $t {
+                    libm::$exp(self)
+                }
+                fn dsinh(self) -> $t {
+                    libm::$sinh(self)
+                }
+                fn dasinh(self) -> $t {
+                    libm::$asinh(self)
+                }
+                fn datan(self) -> $t {
+                    libm::$atan(self)
+                }
+                fn dcos(self) -> $t {
+                    libm::$cos(self)
+                }
+                fn dsin(self) -> $t {
+                    libm::$sin(self)
+                }
+            }
+        };
+    }
+
+    det!(f64, pow, log, log10, log2, exp, sinh, asinh, atan, cos, sin);
+    det!(f32, powf, logf, log10f, log2f, expf, sinhf, asinhf, atanf, cosf, sinf);
+}
+
 pub mod antialias;
 pub mod bitstream;
 pub mod fft;
@@ -24,6 +87,7 @@ pub mod filterbank;
 pub mod huffman;
 pub mod lametag;
 pub mod mdct;
+pub(crate) mod partition;
 pub mod psychoacoustic;
 pub mod quantize;
 pub mod shortblock;
@@ -227,12 +291,9 @@ pub struct Mp3Encode {
     /// Whether a frame has been banked since the last assembly: the first
     /// frame seeds the smoothed perceptual entropy instead of blending in.
     resv_started: bool,
-    /// Reusable mid/side PCM scratch, `[mid, side]`. Persisting it across frames
-    /// keeps the joint-stereo path allocation-free in steady state — it used to
-    /// build two fresh zero-filled `Vec`s (plus an outer one) every frame.
-    ms_scratch: [Vec<f32>; 2],
     /// How a two-channel stream is coded ([`set_stereo_mode`](Self::set_stereo_mode)).
     stereo_mode: StereoMode,
+    psy_history: [Vec<f32>; 2],
 }
 
 impl Default for Mp3Encode {
@@ -246,8 +307,8 @@ impl Default for Mp3Encode {
             resv_bank: 0,
             resv_pe_avg: 0.0,
             resv_started: false,
-            ms_scratch: [Vec::new(), Vec::new()],
             stereo_mode: StereoMode::Joint,
+            psy_history: [vec![0.0; PSY_LAG], vec![0.0; PSY_LAG]],
         }
     }
 }
@@ -302,6 +363,8 @@ fn stereo_override() -> Option<StereoOverride> {
 /// average draws extra bits from the bank (capped by what's physically available),
 /// an easier one banks — sum-preserving around the CBR `base`, so the average bitrate
 /// holds and the bank never goes negative (⇒ B8's cumulative constraint is satisfied).
+const PSY_LAG: usize = 768;
+
 fn reservoir_budget(pe: f32, pe_avg: f32, base: usize, bank: usize, gain: f32) -> usize {
     if pe_avg <= 0.0 || gain <= 0.0 {
         return base;
@@ -311,6 +374,58 @@ fn reservoir_budget(pe: f32, pe_avg: f32, base: usize, bank: usize, gain: f32) -
     // draw at most the available bank; give back at most 30% of base (don't starve).
     let extra = extra.clamp(-(base as i64) * 3 / 10, bank.min(RESV_MAX_BANK) as i64);
     ((base as i64) + extra).max(base as i64 / 2) as usize
+}
+
+/// LAME's bandwidth for a total bitrate: the nearest entry of its table.
+fn lowpass_hz(kbps: u32) -> f64 {
+    const TABLE: [(u32, f64); 17] = [
+        (8, 2000.0),
+        (16, 3700.0),
+        (24, 3900.0),
+        (32, 5500.0),
+        (40, 7000.0),
+        (48, 7500.0),
+        (56, 10000.0),
+        (64, 11000.0),
+        (80, 13500.0),
+        (96, 15100.0),
+        (112, 15600.0),
+        (128, 17000.0),
+        (160, 17500.0),
+        (192, 18600.0),
+        (224, 19400.0),
+        (256, 19700.0),
+        (320, 20500.0),
+    ];
+    TABLE
+        .iter()
+        .min_by_key(|(k, _)| k.abs_diff(kbps))
+        .map_or(20500.0, |&(_, hz)| hz)
+}
+
+/// Per-subband gains for the analysis-filterbank lowpass, as LAME builds them
+/// (`lame_init_params_ppflt`): bands at or above the cutoff are zeroed and the
+/// band below fades over three quarters of a band with a quarter cosine.
+fn lowpass_gains(kbps: u32, sample_rate: u32) -> Option<[f32; 32]> {
+    let cutoff = lowpass_hz(kbps);
+    if cutoff >= f64::from(sample_rate) / 2.0 {
+        return None;
+    }
+    let edge = 2.0 * cutoff / f64::from(sample_rate);
+    let stop = (0..32).find(|&b| f64::from(b) / 31.0 >= edge)?;
+    let (low, high) = ((f64::from(stop) - 0.75) / 31.0, f64::from(stop) / 31.0);
+    let mut gains = [1.0f32; 32];
+    for (band, gain) in gains.iter_mut().enumerate() {
+        let x = (band as f64 / 31.0 - low) / (high - low + 1e-20);
+        *gain = if x > 1.0 {
+            0.0
+        } else if x <= 0.0 {
+            1.0
+        } else {
+            dmath::Det::dcos(std::f64::consts::FRAC_PI_2 * x) as f32
+        };
+    }
+    Some(gains)
 }
 
 impl Mp3Encode {
@@ -396,36 +511,47 @@ impl Mp3Encode {
         self.resv_started = true;
     }
 
+    fn psy_window(&self, raw: [&[f32]; 2], ch: usize, use_ms: bool, gr: usize) -> Vec<f32> {
+        let at = |c: usize, i: usize| -> f32 {
+            if i < PSY_LAG {
+                self.psy_history[c][i]
+            } else {
+                raw[c].get(i - PSY_LAG).copied().unwrap_or(0.0)
+            }
+        };
+        let start = gr * GRANULE_LINES;
+        (start..start + 1024)
+            .map(|i| {
+                if use_ms {
+                    let (l, r) = (at(0, i), at(1, i));
+                    if ch == 0 {
+                        (l + r) * std::f32::consts::FRAC_1_SQRT_2
+                    } else {
+                        (l - r) * std::f32::consts::FRAC_1_SQRT_2
+                    }
+                } else {
+                    at(ch, i)
+                }
+            })
+            .collect()
+    }
+
+    fn remember_pcm(&mut self, raw: [&[f32]; 2]) {
+        for (history, pcm) in self.psy_history.iter_mut().zip(raw) {
+            let mut joined: Vec<f32> = history.iter().copied().chain(pcm.iter().copied()).collect();
+            let cut = joined.len() - PSY_LAG;
+            *history = joined.split_off(cut);
+        }
+    }
+
     /// Take a frame into the running average of perceptual entropy as
     /// [`encode_frame_reservoir`](Self::encode_frame_reservoir) would, without
     /// encoding it. A frame's entropy is a function of its own samples, so this
     /// brings the average, which is the slowest state to settle, to the value
     /// an encoder that had coded the frames would have.
     pub(crate) fn skip_frame<C: AsRef<[f32]>>(&mut self, header: &FrameHeader, channels: &[C]) {
-        let nch = header.channel_mode.channels();
-        let granules = header.version.granules();
-        let mut ms = std::mem::take(&mut self.ms_scratch);
-        let use_ms = nch == 2
-            && self.stereo_mode == StereoMode::Joint
-            && Self::decide_stereo(channels, granules, header.sample_rate);
-        if use_ms {
-            let [m, s] = &mut ms;
-            stereo::mid_side_into(channels[0].as_ref(), channels[1].as_ref(), m, s);
-        }
-        let mut pe = 0f32;
-        for gr in 0..granules {
-            for ch in 0..nch {
-                let coded = if use_ms {
-                    ms[ch].as_slice()
-                } else {
-                    channels[ch].as_ref()
-                };
-                pe += psychoacoustic::analyze(&coded[gr * GRANULE_LINES..], header.sample_rate)
-                    .perceptual_entropy;
-            }
-        }
-        self.ms_scratch = ms;
-        self.track_pe(pe);
+        let fa = self.analyze_frame(header, channels);
+        self.track_pe(fa.frame_pe);
     }
 
     /// The running average of perceptual entropy, as its bits.
@@ -462,9 +588,8 @@ impl Mp3Encode {
             resv_bank,
             resv_pe_avg,
             resv_started,
-            // Written before it is read in every frame that uses it.
-            ms_scratch: _,
             stereo_mode,
+            psy_history,
         } = self;
         let mut audio = 0u64;
         for pair in analysis_fifo
@@ -475,6 +600,10 @@ impl Mp3Encode {
             // Each step can be undone, so a difference in one pair always shows.
             let x = u64::from(pair[0].to_bits()) << 32 | u64::from(pair[1].to_bits());
             audio = (audio ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            audio ^= audio >> 32;
+        }
+        for value in psy_history.iter().flatten() {
+            audio = (audio ^ u64::from(value.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             audio ^= audio >> 32;
         }
         Boundary {
@@ -509,15 +638,13 @@ impl Mp3Encode {
         bitstream::assemble_stream(&frames)
     }
 
-    /// [`finish_reservoir`](Self::finish_reservoir), one packet per frame: the
-    /// stream-level encoder emits frames as packets, and assembling them
-    /// directly saves cutting one contiguous stream back up with a copy apiece.
-    pub(crate) fn finish_reservoir_frames(&mut self) -> Vec<Vec<u8>> {
-        let frames = std::mem::take(&mut self.resv_frames);
+    /// Take the banked frames and reset the reservoir state, as
+    /// [`finish_reservoir`](Self::finish_reservoir) does before assembling.
+    pub(crate) fn end_bank(&mut self) -> Vec<BankedFrame> {
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
         self.resv_started = false;
-        bitstream::assemble_frames(&frames)
+        std::mem::take(&mut self.resv_frames)
     }
 
     /// Analyse every granule×channel of a frame (advancing the filterbank/MDCT state)
@@ -587,24 +714,14 @@ impl Mp3Encode {
     ) -> FrameAnalysis {
         let nch = header.channel_mode.channels();
         let granules = header.version.granules();
+        let lowpass = lowpass_gains(header.bitrate_kbps, header.sample_rate);
 
         // Mid/side is a joint-stereo tool: stereo and dual channel code left and
         // right in every frame, so the decision (and `MP3_STEREO`) is not consulted.
         let use_ms = nch == 2
             && self.stereo_mode == StereoMode::Joint
             && Self::decide_stereo(channels, granules, header.sample_rate);
-        // The psymodel below is the only consumer of the CODED domain. For L/R that
-        // IS `channels`, so borrow it; for M/S, fill scratch that persists across
-        // frames. Neither branch allocates in steady state — the L/R branch used to
-        // deep-copy both channels via `to_vec()` purely to match the M/S branch's
-        // `Vec<Vec<f32>>` type.
-        let mut ms = std::mem::take(&mut self.ms_scratch);
-        if use_ms {
-            let [m, s] = &mut ms;
-            stereo::mid_side_into(channels[0].as_ref(), channels[1].as_ref(), m, s);
-        }
-        // Bind the RAW channels into a fixed-size array too, exactly as `coded`
-        // below. `channels` is a slice, so every `channels[ch]` is a bounds
+        // Bind the RAW channels into a fixed-size array. `channels` is a slice, so every `channels[ch]` is a bounds
         // check against a length the compiler cannot know, and the granule slice
         // that follows is a second one -- paid per granule, per channel, in the
         // attack scan and again in the filterbank loop.
@@ -612,11 +729,6 @@ impl Mp3Encode {
             [channels[0].as_ref(), channels[1].as_ref()]
         } else {
             [channels[0].as_ref(), channels[0].as_ref()]
-        };
-        let coded: [&[f32]; 2] = if use_ms {
-            [ms[0].as_slice(), ms[1].as_slice()]
-        } else {
-            raw
         };
         let mut fheader = header.clone();
         // Every stereo frame is signalled JOINT stereo, with mode_extension
@@ -686,20 +798,63 @@ impl Mp3Encode {
             // only the PCM, never the spectrum, so running it first changes
             // nothing it computes; `frame_pe` still accumulates in channel order.
             let first = analyzed.len();
+            let shared: Option<[[f32; 513]; 4]> = (use_ms && nch == 2).then(|| {
+                let (lre, lim) = psychoacoustic::spectrum(&self.psy_window(raw, 0, false, gr));
+                let (rre, rim) = psychoacoustic::spectrum(&self.psy_window(raw, 1, false, gr));
+                let mut out = [[0f32; 513]; 4];
+                for k in 0..513 {
+                    let pl = lre[k] * lre[k] + lim[k] * lim[k];
+                    let pr = rre[k] * rre[k] + rim[k] * rim[k];
+                    let cross = lre[k] * rre[k] + lim[k] * rim[k];
+                    out[0][k] = pl;
+                    out[1][k] = pr;
+                    out[2][k] = ((pl + pr + 2.0 * cross) * 0.5).max(0.0);
+                    out[3][k] = ((pl + pr - 2.0 * cross) * 0.5).max(0.0);
+                }
+                out
+            });
+            let lr_limit = shared.as_ref().map(|[pl, pr, _, _]| {
+                let left = psychoacoustic::thresholds_from_power(pl, fheader.sample_rate);
+                let right = psychoacoustic::thresholds_from_power(pr, fheader.sample_rate);
+                std::array::from_fn::<f32, { crate::frame::SFB_LONG }, _>(|b| left[b].min(right[b]))
+            });
             for ch in 0..nch {
-                // Psymodel on the CODED domain (M/S or L/R): stateless and frame-local,
-                // so it follows the mode without the lapped-overlap constraint.
-                let mut psy = prof::time(&prof::PSY, || {
-                    psychoacoustic::analyze(&coded[ch][gr * GRANULE_LINES..], fheader.sample_rate)
+                let (mut psy, band_energy) = prof::time(&prof::PSY, || {
+                    if let Some(p) = &shared {
+                        psychoacoustic::analyze_power(&p[2 + ch], fheader.sample_rate, false)
+                    } else {
+                        psychoacoustic::analyze_with(
+                            &self.psy_window(raw, ch, use_ms, gr),
+                            fheader.sample_rate,
+                            true,
+                        )
+                    }
                 });
+                if let Some(limit) = &lr_limit {
+                    psy.thresholds = *limit;
+                    psy.perceptual_entropy = psychoacoustic::entropy_of(
+                        &band_energy,
+                        fheader.sample_rate,
+                        &psy.thresholds,
+                    );
+                }
                 if !matches!(fheader.version, crate::header::MpegVersion::V1) {
                     psy.thresholds = [f32::MAX; crate::frame::SFB_LONG];
                 }
                 frame_pe += psy.perceptual_entropy;
                 let gpcm = &raw[ch][gr * GRANULE_LINES..];
-                let sub = prof::time(&prof::FILTERBANK, || {
+                let mut sub = prof::time(&prof::FILTERBANK, || {
                     filterbank::analyze(gpcm, &mut self.analysis_fifo[ch])
                 });
+                if let Some(gains) = &lowpass {
+                    for (band, gain) in sub.iter_mut().zip(gains) {
+                        if *gain < 1.0 {
+                            for x in band.iter_mut() {
+                                *x *= gain;
+                            }
+                        }
+                    }
+                }
                 let freq = prof::time(&prof::MDCT, || {
                     let mut freq = mdct::forward(&sub, bt, &mut self.mdct_overlap[ch]);
                     antialias::expand(&block, &mut freq);
@@ -723,7 +878,7 @@ impl Mp3Encode {
         }
         // `coded`'s last use is inside the loop, so the borrow of `ms` has ended
         // and the scratch can go back for the next frame to reuse.
-        self.ms_scratch = ms;
+        self.remember_pcm(raw);
         FrameAnalysis {
             fheader,
             analyzed,
@@ -768,9 +923,29 @@ impl Mp3Encode {
         // The main-data region is capacity-bounded by the header, so the writer
         // never needs to grow.
         let mut main = BitWriter::with_capacity(bitstream::region_capacity(&fheader));
+        let mean_pe = fa
+            .analyzed
+            .iter()
+            .map(|(_, p, _)| p.perceptual_entropy)
+            .sum::<f32>()
+            / n_units as f32;
+        let blend = ((fheader.bitrate_kbps as f32 - 128.0) / 128.0).clamp(0.0, 1.0);
+        let weights: Vec<f32> = fa
+            .analyzed
+            .iter()
+            .map(|(_, p, _)| {
+                let w = p.perceptual_entropy.max(0.1 * mean_pe + 1.0);
+                (1.0 - blend) * w + blend * mean_pe.max(1.0)
+            })
+            .collect();
+        let mut remaining = per_gran * n_units;
+        let mut seeds: [Option<i32>; 2] = [None, None];
         for (idx, (freq, psy, bt)) in fa.analyzed.iter().enumerate() {
             let (gr, ch) = (idx / nch, idx % nch);
             let bt = *bt;
+            let rest: f32 = weights[idx..].iter().sum();
+            let per_gran =
+                ((remaining as f32 * weights[idx] / rest) as usize).min(MAX_GRANULE_BITS);
             let quant = prof::time(&prof::QUANT, || {
                 if bt == BlockType::Short {
                     prof::N_SHORT.fetch_add(1, Relaxed);
@@ -786,10 +961,13 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    quantize::loops(&fheader, freq, psy, per_gran, bt)
+                    quantize::loops_seeded(&fheader, freq, psy, per_gran, bt, seeds[ch])
                 }
             });
 
+            if bt != BlockType::Short {
+                seeds[ch] = Some(i32::from(quant.side.global_gain));
+            }
             side.granules[gr][ch] = quant.side.clone();
             let mut sfac = ScaleFactors::default();
             if bt == BlockType::Short {
@@ -808,6 +986,7 @@ impl Mp3Encode {
                 huffman::encode(&quant, &fheader, &mut main);
             });
             side.granules[gr][ch].part2_3_length = (main.bit_len() - part2_3_start) as u16;
+            remaining = remaining.saturating_sub(main.bit_len() - part2_3_start);
         }
         let main_data = main.finish();
         if quality.is_some() {
