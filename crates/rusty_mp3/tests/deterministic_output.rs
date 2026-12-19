@@ -43,13 +43,12 @@ fn encode(pcm: &[f32], kbps: u32, threads: usize) -> Vec<u8> {
 }
 
 #[test]
-fn classic_profile_reproduces_1_4_0() {
-    std::env::set_var("MP3_PROFILE", "classic");
+fn output_is_identical_on_every_platform() {
     let pcm = material(44_100 * 3);
     for (kbps, expect) in [
-        (96, 0xf0aa_2fea_603e_bed9_u64),
-        (128, 0x73e7_bd60_d08e_a69a),
-        (320, 0xd081_e4e9_c2b2_cc73),
+        (96, 0x3e42_ca65_57b3_422c_u64),
+        (128, 0x0255_3035_3b90_3931),
+        (320, 0xe86c_3aa1_2693_597a),
     ] {
         for threads in [1, 4] {
             assert_eq!(

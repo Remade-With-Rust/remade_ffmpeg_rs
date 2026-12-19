@@ -161,22 +161,9 @@ fn add(m1: f64, m2: f64, distance: i32, near: i32) -> f64 {
     m1.max(m2)
 }
 
-fn knob_db(name: &str) -> f64 {
-    super::knob(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0)
-}
-
 pub fn thresholds(power: &[f32], sample_rate: u32) -> Option<[f32; SFB_LONG]> {
-    static LEVEL: OnceLock<f64> = OnceLock::new();
-    static HIGH: OnceLock<f64> = OnceLock::new();
     let m = model(sample_rate)?;
-    let level =
-        *LEVEL.get_or_init(|| (-knob_db("MP3_PART_DB") * std::f64::consts::LN_10 / 10.0).dexp());
-    let high =
-        *HIGH.get_or_init(|| (-knob_db("MP3_PART_HIGH") * std::f64::consts::LN_10 / 10.0).dexp());
-    let offsets = crate::tables::sfb_long_offsets(sample_rate);
+    let level = (-9.0 * std::f64::consts::LN_10 / 10.0).dexp();
     let parts = m.first.len();
     let mut energy = vec![0f64; parts];
     let mut peak = vec![0f64; parts];
@@ -238,12 +225,8 @@ pub fn thresholds(power: &[f32], sample_rate: u32) -> Option<[f32; SFB_LONG]> {
         t = (1.0 - w) * thr[p];
         p += 1;
     }
-    for (b, o) in out.iter_mut().enumerate() {
-        let centre =
-            (f64::from(offsets[b]) + f64::from(offsets[b + 1])) * 0.5 * f64::from(sample_rate)
-                / 1152.0;
-        let gain = if centre > 4500.0 { level * high } else { level };
-        *o = (f64::from(*o) * gain).max(1e-20) as f32;
+    for o in &mut out {
+        *o = (f64::from(*o) * level).max(1e-20) as f32;
     }
     Some(out)
 }

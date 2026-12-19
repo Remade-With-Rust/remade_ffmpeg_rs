@@ -111,12 +111,10 @@ finish and drain steps. The output is byte-identical to the streaming encoder's.
 CBR at 32 to 48 kHz and up to 256 kbps runs in parallel; everything else runs on
 the calling thread.
 
-### Encoder profile
+### Deterministic output
 
 The encoder's output is the same on every platform, architecture and thread count;
-tests pin it. Setting the environment variable `MP3_PROFILE=classic` before the
-first encode reproduces the 1.4.0 encoder's output byte for byte. The `MP3_*`
-measurement switches, read once per process, override single parts of the encoder.
+tests pin it.
 
 ## API overview
 
