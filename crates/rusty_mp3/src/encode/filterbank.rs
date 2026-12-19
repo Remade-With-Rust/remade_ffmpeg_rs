@@ -33,35 +33,43 @@ fn window() -> &'static [f32; 512] {
     })
 }
 
-/// Analysis matrixing `M[k][i] = cos((2k+1)(i−16)·π/64)`, 32×64.
-fn matrix() -> &'static [[f32; 64]; SUBBANDS] {
-    static M: OnceLock<[[f32; 64]; SUBBANDS]> = OnceLock::new();
+/// Analysis matrixing, 32×32. The standard's is `cos((2k+1)(i−16)·π/64)` over 64
+/// inputs, where the cosine is even around `i = 16` and odd around `i = 48`: with
+/// [`halve`] adding up the inputs that share one, `M[k][j] = cos((2k+1)·j·π/64)`
+/// over 32 is all that is left to multiply.
+fn matrix() -> &'static [[f32; SUBBANDS]; SUBBANDS] {
+    static M: OnceLock<[[f32; SUBBANDS]; SUBBANDS]> = OnceLock::new();
     M.get_or_init(|| {
-        let mut m = [[0f32; 64]; SUBBANDS];
+        let mut m = [[0f32; SUBBANDS]; SUBBANDS];
         for (k, row) in m.iter_mut().enumerate() {
-            for (i, c) in row.iter_mut().enumerate() {
-                *c = (PI / 64.0 * (2 * k + 1) as f64 * (i as f64 - 16.0)).cos() as f32;
+            for (j, c) in row.iter_mut().enumerate() {
+                *c = (PI / 64.0 * ((2 * k + 1) * j) as f64).cos() as f32;
             }
         }
         m
     })
 }
 
-/// `M` transposed, `[i][k]`: the lane-per-output layout the SIMD matrix twins
+/// The 64 folded samples, those with the same cosine added up (or subtracted,
+/// where it changes sign). The one at 48 meets a cosine of zero.
+#[inline]
+fn halve(y: &[f32; 64]) -> [f32; SUBBANDS] {
+    std::array::from_fn(|j| match j {
+        0 => y[16],
+        1..=16 => y[16 - j] + y[16 + j],
+        _ => y[16 + j] - y[80 - j],
+    })
+}
+
+/// `M` transposed, `[j][k]`: the lane-per-output layout the SIMD matrix twins
 /// read, so each of the 32 outputs accumulates in its own lane with no
 /// horizontal reduction -- written as 32 dot products the compiler leaves it
 /// scalar (66 scalar / 2 packed float ops in the emitted asm).
-fn matrix_t() -> &'static [[f32; SUBBANDS]; 64] {
-    static T: OnceLock<[[f32; SUBBANDS]; 64]> = OnceLock::new();
+fn matrix_t() -> &'static [[f32; SUBBANDS]; SUBBANDS] {
+    static T: OnceLock<[[f32; SUBBANDS]; SUBBANDS]> = OnceLock::new();
     T.get_or_init(|| {
         let m = matrix();
-        let mut t = [[0f32; SUBBANDS]; 64];
-        for (k, row) in m.iter().enumerate() {
-            for (i, &v) in row.iter().enumerate() {
-                t[i][k] = v;
-            }
-        }
-        t
+        std::array::from_fn(|j| std::array::from_fn(|k| m[k][j]))
     })
 }
 
@@ -84,14 +92,14 @@ fn fold_scalar(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64] {
     y
 }
 
-/// Matrix 64 → 32: `S[k] = Σ_{i=0..63} M[k][i]·Y[i]`. The scalar ORACLE for
+/// Matrix 32 → 32: `S[k] = Σ_{j=0..31} M[k][j]·Y[j]`. The scalar ORACLE for
 /// [`matrix_simd`].
 #[inline]
-fn matrix_scalar(m: &[[f32; 64]; SUBBANDS], y: &[f32; 64]) -> [f32; SUBBANDS] {
+fn matrix_scalar(m: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> [f32; SUBBANDS] {
     let mut s = [0f32; SUBBANDS];
     for k in 0..SUBBANDS {
         let mut acc = 0f32;
-        for i in 0..64 {
+        for i in 0..SUBBANDS {
             acc += m[k][i] * y[i];
         }
         s[k] = acc;
@@ -145,7 +153,7 @@ unsafe fn fold_avx(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64] 
 /// AVX must be available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-unsafe fn matrix_avx(mt: &[[f32; SUBBANDS]; 64], y: &[f32; 64]) -> [f32; SUBBANDS] {
+unsafe fn matrix_avx(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> [f32; SUBBANDS] {
     use std::arch::x86_64::*;
     // SAFETY: a register constant -- no memory access; the ISA is this fn's contract. Redundant from Rust 1.86 (safe target-feature calls), required at the crate's MSRV (1.85).
     #[allow(unused_unsafe)]
@@ -211,7 +219,7 @@ unsafe fn fold_neon(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64]
 /// # Safety
 /// NEON is baseline on AArch64; fixed-size arrays only.
 #[cfg(target_arch = "aarch64")]
-unsafe fn matrix_neon(mt: &[[f32; SUBBANDS]; 64], y: &[f32; 64]) -> [f32; SUBBANDS] {
+unsafe fn matrix_neon(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> [f32; SUBBANDS] {
     use std::arch::aarch64::*;
     // SAFETY: a register constant -- no memory access; the ISA is this fn's contract. Redundant from Rust 1.86 (safe target-feature calls), required at the crate's MSRV (1.85).
     #[allow(unused_unsafe)]
@@ -259,7 +267,7 @@ unsafe fn fold_simd(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64]
 /// # Safety
 /// Caller checked [`crate::decode::isa::simd_available`].
 #[inline]
-unsafe fn matrix_simd(mt: &[[f32; SUBBANDS]; 64], y: &[f32; 64]) -> [f32; SUBBANDS] {
+unsafe fn matrix_simd(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> [f32; SUBBANDS] {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: forwards this fn's contract (the caller checked `simd_available()`).
     unsafe {
@@ -316,12 +324,12 @@ pub fn analyze(pcm: &[f32], fifo: &mut [f32; 512]) -> [[f32; SUBBAND_LINES]; SUB
             new[31 - t] = pcm[v * 32 + t];
         }
 
-        // Window + fold 512 → 64, then matrix 64 → 32.
+        // Window + fold 512 → 64 → 32, then matrix 32 → 32.
         let s = if simd {
             // SAFETY: `simd` came from `use_simd()`; `head` is a multiple of 32.
-            unsafe { matrix_simd(mt, &fold_simd(c, fifo, head)) }
+            unsafe { matrix_simd(mt, &halve(&fold_simd(c, fifo, head))) }
         } else {
-            matrix_scalar(m, &fold_scalar(c, fifo, head))
+            matrix_scalar(m, &halve(&fold_scalar(c, fifo, head)))
         };
         for k in 0..SUBBANDS {
             out[k][v] = s[k];
@@ -434,7 +442,7 @@ mod tests {
         }
         let mut r = rng(0x9E37_79B9);
         for trial in 0..128 {
-            let mut y = [0f32; 64];
+            let mut y = [0f32; SUBBANDS];
             for x in &mut y {
                 *x = r();
             }
@@ -442,6 +450,25 @@ mod tests {
             // SAFETY: gated on simd_available().
             let b = unsafe { matrix_simd(matrix_t(), &y) };
             assert_eq!(a, b, "matrix SIMD/scalar mismatch on trial {trial}");
+        }
+    }
+
+    /// The halved matrix gives what the standard's 64-input one does.
+    #[test]
+    fn halved_matrix_is_the_standards() {
+        let mut r = rng(0x1357_9BDF);
+        for _ in 0..16 {
+            let y: [f32; 64] = std::array::from_fn(|_| r());
+            let s = matrix_scalar(matrix(), &halve(&y));
+            for (k, got) in s.iter().enumerate() {
+                let want: f64 = (0..64)
+                    .map(|i| {
+                        let at = PI / 64.0 * (2 * k + 1) as f64 * (i as f64 - 16.0);
+                        f64::from(y[i]) * at.cos()
+                    })
+                    .sum();
+                assert!((f64::from(*got) - want).abs() < 2e-6, "{k}: {got} {want}");
+            }
         }
     }
 

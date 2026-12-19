@@ -82,7 +82,9 @@ thread_local! {
 
 /// One radix-2 butterfly on lanes `a` and `b` of an 8-lane block, with twiddle
 /// `(cr, ci)`: exactly the operations of the general stage loop.
-#[inline]
+// `always`: see [`fft_inline`].
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn butterfly8(re: &mut [f32; 8], im: &mut [f32; 8], a: usize, b: usize, cr: f32, ci: f32) {
     let tr = cr * re[b] - ci * im[b];
     let ti = cr * im[b] + ci * re[b];
@@ -98,6 +100,14 @@ fn butterfly8(re: &mut [f32; 8], im: &mut [f32; 8], a: usize, b: usize, cr: f32,
 /// # Panics
 /// If `re.len()` is not a power of two, or differs from `im.len()`.
 pub fn fft(re: &mut [f32], im: &mut [f32]) {
+    fft_inline(re, im);
+}
+
+/// [`fft`], for a caller compiled for wider lanes to take in.
+// `always`: as a call of its own it would be compiled for the baseline.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn fft_inline(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     assert!(n.is_power_of_two(), "FFT length must be a power of two");
     assert_eq!(n, im.len());

@@ -19,6 +19,8 @@ and II). No C, no FFI, and no runtime dependencies.
   `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block
   switching, per-band noise shaping, the bit reservoir, and gapless LAME-style
   Info/Xing tags.
+- **Good.** From 96 to 256 kbps stereo, the encoder is on average within 0.05 ODG of
+  LAME by PEAQ, and its VBR scores higher ([results](#conformance-and-quality)).
 - **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
   encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
   native decoder, and encoding about 2× faster than LAME.
@@ -127,20 +129,30 @@ CBR and VBR) the output matches FFmpeg bit for bit. There is one deliberate
 divergence: for MPEG-2 intensity stereo at positions FFmpeg does not
 implement, rusty_mp3 follows the standard and the ISO reference output.
 
-**Encoder.** Perceptual quality, measured with PEAQ against LAME at the same
-bitrate (ODG difference; positive means LAME scores higher). The clips are three
-24-second CC0 music recordings, 44.1 kHz mono:
+**Encoder.** PEAQ scores (ODG: 0 is no audible difference, −4 very annoying), the
+mean over 14 stereo clips of 10 seconds: music, speech, applause and a live
+recording, at 44.1 kHz. LAME is FFmpeg's `libmp3lame` at its defaults.
 
-| Clip | 96 kbps | 128 kbps | 160 kbps | 192 kbps |
-|---|--:|--:|--:|--:|
-| Guitar | +0.054 | +0.020 | −0.034 | +0.030 |
-| Piano | +0.564 | +0.322 | +0.134 | +0.096 |
-| Vocal | +0.295 | +0.334 | +0.174 | +0.125 |
-| **Mean** | **+0.304** | **+0.225** | **+0.091** | **+0.084** |
+| CBR | rusty_mp3 1.5.0 | LAME | rusty_mp3 1.4.0 |
+|---|--:|--:|--:|
+| 64 kbps | −2.59 | −2.52 | −3.18 |
+| 96 kbps | −1.06 | −1.08 | −2.03 |
+| 128 kbps | −0.41 | −0.44 | −1.40 |
+| 160 kbps | −0.17 | −0.16 | −1.29 |
+| 192 kbps | −0.06 | −0.01 | −0.99 |
 
-At 160 kbps and above, rusty_mp3 is within about 0.1 ODG of LAME, and it is
-ahead on the guitar clip at 160 kbps. The regeneration command and the full
-methodology are in the
+| VBR | rusty_mp3 1.5.0 | LAME |
+|---|--:|--:|
+| `-q 0` | +0.02 at 251 kbps | −0.04 at 238 kbps |
+| `-q 2` | −0.06 at 191 kbps | −0.09 at 189 kbps |
+| `-q 4` | −0.18 at 161 kbps | −0.40 at 158 kbps |
+| `-q 6` | −0.67 at 112 kbps | −1.22 at 117 kbps |
+
+A mean hides the spread: at 128 kbps rusty_mp3 scores higher on 8 of the 14 clips
+and LAME on 6. LAME stays ahead at 48 and 64 kbps, and with MPEG-2 sample rates
+(22.05 kHz at 64 and 96 kbps, by 0.12 and 0.25). Ten of the clips were used to
+tune the encoder; on the other four the two are within 0.07 from 128 kbps up, and
+LAME is 0.15 ahead at 96. The method is in the
 [development history](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/crates/rusty_mp3/docs/history.md).
 
 ## Performance
@@ -195,6 +207,9 @@ the encoder and 14–16% for the decoder.
 These are from Windows on the same processor (8 performance and 8 efficiency
 cores): medians of 11 rounds, the lower of two runs, with about 17% of the
 machine in use by other programs.
+
+**1.5.0** encodes as fast as 1.4.0 (a median of 1.00× over 21 paired runs) with the
+new masking model and noise shaping.
 
 A two-stage threaded decoder, `decode_pipelined`, is also available for
 spreading one stream over two cores.

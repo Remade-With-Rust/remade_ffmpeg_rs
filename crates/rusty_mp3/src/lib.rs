@@ -14,8 +14,8 @@
 //!   [`bitio`] (MSB-first bit I/O), [`tables`] (ISO constant tables)
 //! * [`decode`]: side-info → reservoir → Huffman → scalefactors → requantize →
 //!   stereo → antialias → IMDCT → synthesis filterbank → PCM
-//! * [`encode`]: analysis filterbank → MDCT → psychoacoustic model → two-loop
-//!   quantizer → Huffman → bitstream
+//! * [`encode`]: analysis filterbank → MDCT → masking model → noise
+//!   shaping → Huffman → bitstream
 //! * [`layer12`]: Layer I / Layer II decode (allocation → scalefactors →
 //!   grouped samples → requantize → the same synthesis filterbank)
 //!
@@ -1173,8 +1173,7 @@ pub fn vbr_quality_index(q: f32) -> f32 {
     // That search was measured at 3.5 ODG behind LAME at matched bitrate, and
     // worse at 268 kbps than the CBR path was at 192 kbps -- the criterion was
     // dimensionless but unanchored, so it settled on a globally too-coarse
-    // quantizer. Rate now drives quality through the SAME two-loop quantizer CBR
-    // uses, which PEAQ puts within ~0.3 ODG of LAME.
+    // quantizer. Rate now drives quality through the same quantizer CBR uses.
     //
     // The ladder tracks LAME's own V0..V9 average rates, so `-q:a N` lands near
     // where users expect it to.

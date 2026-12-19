@@ -7,6 +7,26 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.4.0...rusty_mp3-v1.5.0) - 2026-12-19
+
+### Changed
+
+- **Encoded files sound better at the same size.** On stereo music the encoder is now
+  level with LAME by PEAQ from 96 kbps up (1.4.0 was about 1 ODG behind), and ahead
+  of it in VBR. Its output changes for every setting; the speed does not.
+  - A new masking model, aligned with the transform it serves.
+  - Every band gets the same distance between its noise and what it hides.
+  - Mid and side are judged by both speakers, and used where they save bits.
+  - Nothing is coded above a cutoff that follows the bitrate (17 kHz at 128 kbps).
+
+  Thanks to @ishubham21, who showed how large the gap was and found the misaligned
+  analysis ([#339](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/339)).
+
+### Removed
+
+- The encoder no longer reads `MP3_STEREO`, `MP3_SHAPE`, `MP3_PICK` and `MP3_PSY_DOMAIN`
+  from the environment. `Mp3Encoder::with_stereo_mode` sets the stereo mode.
+
 ## [1.4.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.3.1...rusty_mp3-v1.4.0) - 2026-12-18
 
 ### Added
