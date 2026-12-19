@@ -40,8 +40,12 @@ The two obligations, and how each is discharged:
 | `src/decode/synthesis.rs` | `polyphase_stereo_avx`, `matrixing2_avx`, `window2_avx` | as above per channel, `out: [MaybeUninit<f32>; 64]` per pass | `polyphase_stereo_matches_two_mono_passes` |
 | `src/encode/huffman.rs` | `pair_cells` (SSE2, baseline on x86_64, so no detection) | `lines: [i32; 16]`, `cells: [u8; 8]` | `pair_cells_matches_scalar` (`i32::MIN`/`MAX` included) |
 | `src/lib.rs` | `within_output_bound_avx` (no intrinsics: the safe loop compiled for AVX) | a slice, iterated | the same source as the scalar path |
-| `src/encode/filterbank.rs` | `fold_avx/_neon/_simd`, `matrix_avx/_neon/_simd` | `c, fifo: [f32; 512]`, `matrix_t: [[f32; 32]; 64]`, `y: [f32; 64]` | `fold_simd_matches_scalar` (every legal `head`), `matrix_simd_matches_scalar` |
+| `src/encode/filterbank.rs` | `fold_avx/_neon/_simd`, `matrix_avx/_neon/_simd` | `c, fifo: [f32; 512]`, `matrix_t: [[f32; 32]; 32]`, `y: [f32; 64]` folded to `[f32; 32]` | `fold_simd_matches_scalar` (every legal `head`), `matrix_simd_matches_scalar` |
 | `src/encode/quantize.rs` | `quantize_lines_avx/_neon/_simd` | `freq: [f32; 576]`, `xrp: [f64; 576]`, `out: [i32; 576]`, `off: [u16; 23]`, `steps: [f64; 22]` | `quantize_lines_simd_matches_scalar` (rounding seams, saturation, `-0.0`) |
+| `src/encode/quantize.rs` | `error_sum_avx` | `freq`, `xrp` by `chunks_exact(4)`, `levels: [f64; 8207]` by checked index | `error_sum_avx_matches_scalar` |
+| `src/encode/masking.rs` | `judge_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_change_nothing` |
+| `src/encode/mdct.rs` | `transform_avx` (no intrinsics: the safe code compiled for AVX) | arrays, bounds-checked | `wider_lanes_change_nothing` |
+| `src/encode/quantize.rs` | `three_quarter_powers_avx` (no intrinsics: the safe loop compiled for AVX) | `freq: [f32; 576]`, `p: [f64; 576]`, iterated | `xrpow_path_matches_powf_reference` |
 
 `src/lab/` (the opt-in `lab` feature) mentions `unsafe` only in documentation.
 

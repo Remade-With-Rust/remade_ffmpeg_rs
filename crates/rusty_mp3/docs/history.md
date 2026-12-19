@@ -50,6 +50,47 @@ verified under qemu-aarch64; speed on real ARM hardware has not been measured.
 `MP3_ISA=scalar` forces the scalar path (now only in a build with the
 `env-tuning` cargo feature: a default build does not read the environment).
 
+## Encoder quality, rebuilt (1.5.0)
+
+1.4.0 was about 1 ODG behind LAME on stereo music at every bitrate from 96 to
+192 kbps. The three mono clips this file and the README quoted until then had
+hidden it. [@ishubham21](https://github.com/ishubham21) showed it, and found that
+the masking analysis looked at samples some 768 later than those the MDCT codes.
+
+What the gap was made of, in the order it was found (PEAQ, 128 kbps, mean of the
+tuning clips; each on top of the ones before):
+
+| change | gain |
+| ------ | ---: |
+| nothing coded above 17 kHz: the bits bought nothing audible | +0.45 |
+| every band at the same noise-to-mask distance, in place of one gain and leftovers; bass no longer taken for inaudible (the formula for the threshold in quiet runs away under 200 Hz) | +0.27 |
+| noise in mid and side judged by the speaker that masks it least, and the coding that needs fewer bits chosen | +0.22 |
+| each band judged by its least masked part | +0.05 |
+
+The alignment is worth 0.12 to 0.15 at every bitrate, once noise is put where the
+analysis says.
+
+**The model** (`encode/masking.rs`) is written from published work, named there:
+ITU-R BS.1387 for spreading, Johnston 1988 for tones against noise, Johnston and
+Ferreira 1992 for mid and side, and ISO/IEC 11172-3 for a least offset in the bass.
+**The shaping** (`shape` in `encode/quantize.rs`) solves for one unknown, the
+distance, rather than raising bands one at a time.
+
+**Method.** 14 stereo clips of 10 s at 44.1 kHz, coded, decoded with this crate's
+decoder, aligned, resampled to 48 kHz and scored per channel by the basic PEAQ
+model, `tools/quality/PEAQ_python` ported. Constants were set on ten clips
+(`applause guitar guitar3 loud piano piano3 rock speech vocal vocal3`) and checked
+on four (`guitar2 vocal2 piano2 live`). PEAQ is one judge; no listening test has
+been made.
+
+**Speed.** The first version took 2.2 times as long as 1.4.0. It read the spectrum 12
+to 16 times a granule to pick 21 step sizes; noise follows the step closely enough
+to work most of that out. The analysis matrix and the MDCT did twice the products
+they needed, here and in every version before.
+
+**Still open:** short blocks are shaped against thresholds made for long ones, and
+MPEG-2 granules take one gain for all bands.
+
 ## Encoder quality (0.8.0)
 
 PEAQ ODG against LAME at matched bitrate, per clip and per rate, on three real

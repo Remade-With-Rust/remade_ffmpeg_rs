@@ -122,9 +122,9 @@ impl<'a> BitReader<'a> {
 #[derive(Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
-    /// Bits filled in the in-progress final byte (0..8).
-    nbits: u8,
-    cur: u8,
+    /// Bits pending in the low end of `cur`, fewer than 32.
+    nbits: u32,
+    cur: u64,
 }
 
 impl BitWriter {
@@ -150,22 +150,21 @@ impl BitWriter {
 
     /// Append the low `n` bits of `v` (`n <= 32`), MSB-first.
     ///
-    /// The whole field joins the pending bits in one 64-bit accumulator and
-    /// leaves as complete bytes, instead of one bit, one shift and one byte test
-    /// per bit. Same bytes and the same `(nbits, cur)` state as the bit loop.
-    // `total` is below 8 + 32, and each byte pushed is the low 8 bits of a shift.
+    /// The whole field joins the pending bits in one 64-bit accumulator, which
+    /// hands them on four bytes at a time: one test a field, and a store of fixed
+    /// size when it is time for one.
+    // The four bytes are the low 32 bits of a shift.
     #[allow(clippy::cast_possible_truncation)]
+    #[inline]
     pub fn write(&mut self, v: u32, n: u32) {
         debug_assert!(n <= 32, "write takes at most 32 bits");
-        let field = u64::from(v) & ((1u64 << n) - 1);
-        let acc = (u64::from(self.cur) << n) | field;
-        let mut total = u32::from(self.nbits) + n;
-        while total >= 8 {
-            total -= 8;
-            self.bytes.push((acc >> total) as u8);
+        self.cur = (self.cur << n) | (u64::from(v) & ((1u64 << n) - 1));
+        self.nbits += n;
+        if self.nbits >= 32 {
+            self.nbits -= 32;
+            let full = (self.cur >> self.nbits) as u32;
+            self.bytes.extend_from_slice(&full.to_be_bytes());
         }
-        self.cur = (acc & ((1u64 << total) - 1)) as u8;
-        self.nbits = total as u8;
     }
 
     /// Bits written so far.
@@ -174,12 +173,17 @@ impl BitWriter {
         self.bytes.len() * 8 + self.nbits as usize
     }
 
-    /// Flush the final partial byte (zero-padded) and return the buffer.
+    /// Flush the pending bits, the last byte zero-padded, and return the buffer.
     #[must_use]
+    // Each byte pushed is the low 8 bits of a shift.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn finish(mut self) -> Vec<u8> {
+        while self.nbits >= 8 {
+            self.nbits -= 8;
+            self.bytes.push((self.cur >> self.nbits) as u8);
+        }
         if self.nbits > 0 {
-            self.cur <<= 8 - self.nbits;
-            self.bytes.push(self.cur);
+            self.bytes.push((self.cur << (8 - self.nbits)) as u8);
         }
         self.bytes
     }

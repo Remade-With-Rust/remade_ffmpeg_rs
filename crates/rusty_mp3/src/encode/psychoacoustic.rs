@@ -240,7 +240,7 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
     // per-call range check on `pcm[b * bs..(b + 1) * bs]`.
     let mut blocks = pcm[..n]
         .chunks_exact(bs)
-        .map(|c| c.iter().map(|x| x * x).sum::<f32>() / bs as f32)
+        .map(|c| super::masking::sum_of(c, |x| x * x) / bs as f32)
         .take(BLOCKS);
     // **Quality fix:** seed the running baseline from the FIRST sub-block, not a
     // ~zero constant. The old `running = 1e-6` meant block 0's energy (any audible

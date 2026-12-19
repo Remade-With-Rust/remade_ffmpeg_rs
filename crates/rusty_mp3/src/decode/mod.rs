@@ -235,6 +235,22 @@ pub mod isa {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| simd_available() && !forced_scalar())
     }
+
+    /// Whether to run the copies of safe code compiled for AVX2: [`use_simd`], on an
+    /// x86-64 CPU that has it. They give the same bits; lanes are all that differs.
+    #[inline]
+    #[must_use]
+    pub fn use_avx2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *V.get_or_init(|| use_simd() && std::arch::is_x86_feature_detected!("avx2"))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
 }
 
 /// The transform half of the decoder's persistent state.

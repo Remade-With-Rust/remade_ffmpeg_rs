@@ -70,14 +70,26 @@ fn pair_emit(t: &PairTable, x: i32, y: i32, w: &mut BitWriter) {
     let cy = y.abs().min(maxc) as usize;
     let idx = cx * t.dim as usize + cy;
     let (code, len) = t.book.code_len(idx).expect("pair index in book");
+    if t.linbits == 0 {
+        // The codeword and the signs behind it, as one field.
+        let mut field = u32::from(code);
+        let mut bits = u32::from(len);
+        for c in [x, y] {
+            let coded = u32::from(c != 0);
+            field = (field << coded) | u32::from(c < 0);
+            bits += coded;
+        }
+        w.write(field, bits);
+        return;
+    }
     w.write(u32::from(code), u32::from(len));
-    if t.linbits > 0 && x.abs() >= maxc {
+    if x.abs() >= maxc {
         w.write((x.abs() - maxc) as u32, u32::from(t.linbits));
     }
     if x != 0 {
         w.write(u32::from(x < 0), 1);
     }
-    if t.linbits > 0 && y.abs() >= maxc {
+    if y.abs() >= maxc {
         w.write((y.abs() - maxc) as u32, u32::from(t.linbits));
     }
     if y != 0 {

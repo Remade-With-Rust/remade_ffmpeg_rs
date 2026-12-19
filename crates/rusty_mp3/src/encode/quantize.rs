@@ -1,10 +1,9 @@
-//! The two-loop quantizer — rate control + noise shaping.
+//! The quantizer: which step every band gets, for the bits a granule has.
 //!
-//! * **Inner loop (rate):** raise the quantization step until the Huffman-coded
-//!   spectrum fits the granule's bit budget.
-//! * **Outer loop (distortion):** raise per-band scalefactors where quantization
-//!   noise exceeds the psychoacoustic threshold, re-running the inner loop, until
-//!   noise is masked everywhere or no scalefactor budget remains.
+//! For one noise-to-mask distance, each band's step follows from what it can hide
+//! (`shape`); the smallest distance that fits the budget is the granule's. One
+//! unknown is solved for, rather than bands amplified one after another and the
+//! rate loop run again for each.
 //!
 //! Produces the quantized integer spectrum plus the side-info fields (global
 //! gain, scalefactors, `scalefac_compress`, block flags) that describe it.
@@ -14,6 +13,7 @@ use std::sync::OnceLock;
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
+use super::masking::{log2, sum_of};
 use super::psychoacoustic::PsyResult;
 
 // ── Brick N4: the nonuniform quantizer power law ──────────────────────────────
@@ -34,16 +34,23 @@ pub const MAX_LEVEL: i32 = 8206;
 /// `nint` recovers the intended level.
 pub const QUANT_BIAS: f64 = 0.0946;
 
+/// `level^(4/3)` for every level.
+fn requant_table() -> &'static [f64; MAX_LEVEL as usize + 1] {
+    static T: OnceLock<Box<[f64; MAX_LEVEL as usize + 1]>> = OnceLock::new();
+    T.get_or_init(|| {
+        let all: Vec<f64> = (0..=MAX_LEVEL)
+            .map(|i| f64::from(i).powf(4.0 / 3.0))
+            .collect();
+        all.try_into().expect("one entry a level")
+    })
+}
+
 /// `|level|^(4/3)`, table-backed for the `0..=MAX_LEVEL` magnitudes — the
 /// requantization power law (the same curve the decoder applies, factored out so
 /// the encoder's rate loop can predict what the decoder will reconstruct).
+#[must_use]
 pub fn requant_magnitude(level: i32) -> f64 {
-    static T: OnceLock<Vec<f64>> = OnceLock::new();
-    let t = T.get_or_init(|| {
-        (0..=MAX_LEVEL as usize)
-            .map(|i| (i as f64).powf(4.0 / 3.0))
-            .collect()
-    });
+    let t = requant_table();
     let a = level.unsigned_abs() as usize;
     t.get(a)
         .copied()
@@ -134,15 +141,37 @@ pub fn xrpow(freq: &[f32; GRANULE_LINES]) -> [f64; GRANULE_LINES] {
             *pi = f64::from(f.abs()).powf(0.75); // the scalar `powf` oracle
         }
     } else {
-        for (pi, &f) in p.iter_mut().zip(freq.iter()) {
-            // x^0.75 = x^0.5 · x^0.25 = √(x·√x). 1 ULP vs powf, absorbed by the
-            // quantizer's integer rounding. `sqrt` is SSE2-baseline so this loop
-            // auto-vectorizes for free (see perf003 prune above).
-            let a = f64::from(f.abs());
-            *pi = (a * a.sqrt()).sqrt();
+        #[cfg(target_arch = "x86_64")]
+        if crate::decode::isa::use_simd() {
+            // SAFETY: `use_simd()` means AVX here. Safe code otherwise.
+            unsafe { three_quarter_powers_avx(freq, &mut p) };
+            return p;
         }
+        three_quarter_powers(freq, &mut p);
     }
     p
+}
+
+#[allow(clippy::inline_always)] // compiled a second time in `three_quarter_powers_avx`
+#[inline(always)]
+fn three_quarter_powers(freq: &[f32; GRANULE_LINES], p: &mut [f64; GRANULE_LINES]) {
+    for (pi, &f) in p.iter_mut().zip(freq.iter()) {
+        // x^0.75 = x^0.5 · x^0.25 = √(x·√x). 1 ULP vs powf, absorbed by the
+        // quantizer's integer rounding. `sqrt` is SSE2-baseline so this loop
+        // auto-vectorizes for free (see perf003 prune above).
+        let a = f64::from(f.abs());
+        *pi = (a * a.sqrt()).sqrt();
+    }
+}
+
+/// [`three_quarter_powers`] compiled for AVX: the same operations, four at a time.
+///
+/// # Safety
+/// The CPU must have AVX.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn three_quarter_powers_avx(freq: &[f32; GRANULE_LINES], p: &mut [f64; GRANULE_LINES]) {
+    three_quarter_powers(freq, p);
 }
 
 /// Whether to use the original `powf` path (the oracle). Read once — an env
@@ -654,15 +683,12 @@ fn inner_gain(
     }
 }
 
-/// **C2 + Q6 — the two-loop quantizer.** The inner loop (`inner_gain`) hits the
-/// bit budget; the outer distortion loop raises the scalefactor of the worst
-/// over-threshold band, re-runs the inner loop, and keeps the lowest-peak-NMR
-/// result. With a flat threshold (C1) it degrades to pure rate control; with the
-/// real psymodel (Q1–Q4) it shapes quantization noise under the masking curve.
+/// Quantize one granule of long blocks within `bit_budget`, scalefactors
+/// included.
 ///
-/// # Panics
-/// Never: the `expect` reads the best result of a search loop that always
-/// runs at least one iteration.
+/// MPEG-1 granules are shaped (`shape`). MPEG-2 and 2.5 ones take one gain for
+/// all bands (`flat`), see `shaping_allowed`.
+#[must_use]
 pub fn loops(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
@@ -670,114 +696,34 @@ pub fn loops(
     bit_budget: usize,
     block_type: BlockType,
 ) -> QuantizedGranule {
-    let mut sf = [0u8; 22];
-    let mut best: Option<(f32, QuantizedGranule)> = None;
-    let mut best_iter = 0usize;
-    let xrp = xrpow(freq);
+    loops_from(header, freq, psy, bit_budget, block_type, &mut 0)
+}
 
-    // Put the thresholds in the SAME domain as the noise before comparing them --
-    // the correction `loops_vbr` has carried since 0.6.0, which this path never
-    // got. `psy.thresholds` are unnormalized 1024-point FFT power; `band_noise`
-    // is squared error on MDCT coefficients. Measured on real music the two
-    // scales differ by 10^4.90 (~79,000x, 49 dB) and, being a units mismatch
-    // rather than a property of the signal, that ratio reads the same on every
-    // clip. Uncorrected, `n > psy.thresholds[b]` was false for EVERY band of
-    // EVERY granule: 98.7% of bands scored more than six decades under their
-    // mask, the outer loop broke on its first iteration in 100% of granules, and
-    // we shipped one global gain per granule where LAME shapes 71-77% of them.
-    let mdct_energy: f32 = freq.iter().map(|x| x * x).sum();
-    let domain_scale = if domain_correction() && psy.signal_energy > 1e-20 && mdct_energy > 1e-20 {
-        mdct_energy / psy.signal_energy
+/// [`loops`], told how far off the first guess was for the granule before of the
+/// same channel, and telling the next.
+pub(crate) fn loops_from(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    off_by: &mut i32,
+) -> QuantizedGranule {
+    let xrp = xrpow(freq);
+    if !shaping_allowed(header) {
+        return flat(header, freq, &xrp, bit_budget, block_type);
+    }
+    // The thresholds in the domain of the spectrum: `psy` gives them on the scale
+    // of its own `signal_energy`.
+    let energy = sum_of(freq, |x| x * x);
+    let scale = if psy.signal_energy > 1e-20 && energy > 1e-20 {
+        energy / psy.signal_energy
     } else {
         1.0
     };
-
-    if shape_slack() {
-        return loops_slack(
-            header,
-            freq,
-            psy,
-            bit_budget,
-            block_type,
-            domain_scale,
-            &xrp,
-        );
-    }
-
-    for outer in 0..MAX_OUTER {
-        super::prof::OUTER_ITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (compress, sf_bits) = choose_compress(&sf);
-        let huff_budget = bit_budget.saturating_sub(sf_bits);
-
-        let mut coeffs = [0i32; GRANULE_LINES];
-        let (gain, inner) = inner_gain(
-            header,
-            freq,
-            &xrp,
-            &sf,
-            huff_budget,
-            block_type,
-            &mut coeffs,
-        );
-        // Reuse the quantization + Huffman selection the rate loop already did at
-        // the winning gain (perf004); recompute only in the rare uncached case.
-        let mut side = if let Some(side) = inner {
-            side
-        } else {
-            quantize_into(header, freq, &xrp, gain, &sf, &mut coeffs);
-            huff_cost(header, &coeffs, block_type).0
-        };
-        side.global_gain = gain as u8;
-        side.scalefac_compress = compress;
-        let mut scalefactors = [0u8; 39];
-        scalefactors[..22].copy_from_slice(&sf);
-        let granule = QuantizedGranule {
-            coeffs,
-            side,
-            scalefactors,
-        };
-
-        // Score: peak noise-to-mask ratio across the coded bands. (Floor 3 NOTE: the
-        // calibration says ODG tracks TOTAL `% audible`, not peak — but changing this
-        // to a total-audible objective made ZERO difference, because the loop kept
-        // iteration 0 in 100% of granules: at a hard per-granule CBR budget, amplifying
-        // any band forces the rate loop to coarsen everything, so no shaping step ever
-        // beats iter 0. Effective bit allocation needs a reservoir-aware RD redesign,
-        // not a scoring tweak — see the OUTER_KEPT0 diagnostic.)
-        if outer == 0 {
-            super::prof::note_domain(psy.signal_energy, mdct_energy);
-        }
-        let noise = band_noise(header, freq, &granule.coeffs, gain, &sf);
-        let mut peak_nmr = f32::NEG_INFINITY;
-        let mut worst: Option<usize> = None;
-        let mut worst_nmr = f32::NEG_INFINITY;
-        for (b, &n) in noise.iter().enumerate() {
-            let thr = (psy.thresholds[b] * domain_scale).max(1e-20);
-            let nmr = n / thr;
-            if outer == 0 {
-                super::prof::note_nmr(nmr);
-            }
-            peak_nmr = peak_nmr.max(nmr);
-            if n > thr && sf[b] < max_sf(b) && nmr > worst_nmr && shaping_allowed(header) {
-                worst_nmr = nmr;
-                worst = Some(b);
-            }
-        }
-        if best.as_ref().is_none_or(|(bn, _)| peak_nmr < *bn) {
-            best = Some((peak_nmr, granule));
-            best_iter = outer;
-        }
-        match worst {
-            Some(b) => sf[b] += 1, // amplify the worst band, then re-quantize
-            None => break,         // every band already masked, or all saturated
-        }
-    }
-
-    super::prof::OUTER_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if best_iter == 0 {
-        super::prof::OUTER_KEPT0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    best.expect("at least one iteration runs").1
+    let hidden = psy.thresholds.map(|t| t * scale);
+    shape(header, freq, &xrp, &hidden, bit_budget, block_type, off_by)
+        .unwrap_or_else(|| flat(header, freq, &xrp, bit_budget, block_type))
 }
 
 /// Whether this stream's scalefactors can carry per-band shaping at all.
@@ -794,250 +740,487 @@ fn shaping_allowed(header: &FrameHeader) -> bool {
     header.version == crate::header::MpegVersion::V1
 }
 
-/// Cap on refinement steps. Each one costs a quantize + Huffman table selection,
-/// and the budget test stops it long before this on real content (LAME's own
-/// streams shape 2.5-3.8 bands by ~2.5 scalefactor units).
-const MAX_REFINE: usize = 24;
-
-/// **Shape the granule by spending the bits the rate loop could not.**
-///
-/// The classic outer loop amplifies a band and then re-runs the rate loop, which
-/// raises `global_gain` — so one band gets 3 dB finer and the other twenty get
-/// 1.5 dB coarser. That is a minimax trade under a hard budget, it almost never
-/// improves the peak, and measured on the corpus it is worth about −0.01 ODG.
-///
-/// This does the opposite: it holds `global_gain` FIXED at what the rate loop
-/// chose and amplifies bands only while the result still fits the budget. No
-/// band ever gets coarser — each band's coefficients depend only on the gain and
-/// its own scalefactor — so every accepted step is a strict improvement rather
-/// than a trade, and it is paid for out of bits that were otherwise emitted as
-/// stuffing.
-///
-/// The slack is real and was measured from the bitstream: at 192 kbps we left
-/// **63-89 bits per granule** unspent where LAME left 5-7. A global gain is a
-/// 1.5 dB knob and cannot land on a bit budget exactly; per-band scalefactors are
-/// precisely the finer knob MPEG provides to spend the remainder, and we were
-/// using them in 0.0% of granules.
-#[allow(clippy::too_many_arguments)]
-fn loops_slack(
+/// One gain for every band: the finest that fits.
+fn flat(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
-    psy: &PsyResult,
+    xrp: &[f64; GRANULE_LINES],
     bit_budget: usize,
     block_type: BlockType,
-    domain_scale: f32,
-    xrp: &[f64; GRANULE_LINES],
 ) -> QuantizedGranule {
-    let mut sf = [0u8; 22];
-
-    // Rate loop once, flat -- this is the gain every step below keeps.
-    let (mut compress, sf_bits) = choose_compress(&sf);
+    let sf = [0u8; 22];
+    let (compress, sf_bits) = choose_compress(&sf);
     let mut coeffs = [0i32; GRANULE_LINES];
-    let (gain, inner) = inner_gain(
-        header,
-        freq,
-        xrp,
-        &sf,
-        bit_budget.saturating_sub(sf_bits),
-        block_type,
-        &mut coeffs,
-    );
-    let mut side = if let Some(side) = inner {
-        side
-    } else {
+    let budget = bit_budget.saturating_sub(sf_bits);
+    let (gain, side) = inner_gain(header, freq, xrp, &sf, budget, block_type, &mut coeffs);
+    // The rate loop has usually quantized at the winning gain already.
+    let mut side = side.unwrap_or_else(|| {
         quantize_into(header, freq, xrp, gain, &sf, &mut coeffs);
         huff_cost(header, &coeffs, block_type).0
-    };
-
-    // Per-band noise, kept incrementally: a refinement step changes exactly one
-    // band, so recomputing all 21 every iteration is the classic once-per-candidate
-    // redundancy.
-    let mut noise = band_noise(header, freq, &coeffs, gain, &sf);
-    let off = crate::tables::sfb_long_offsets(header.sample_rate);
-
-    for _ in 0..MAX_REFINE {
-        if !shaping_allowed(header) {
-            break; // LSF: scalefactors must stay flat, see `shaping_allowed`
-        }
-        // Worst-masked band that can still be amplified.
-        //
-        // `audible_only` decides whether a band must actually be OVER its
-        // threshold to be worth refining. Spending the slack indiscriminately is
-        // free in bits -- they would be stuffing otherwise -- but it is not free
-        // perceptually: at 192 kbps this corpus is already transparent, so the
-        // refinement is then just moving noise between inaudible bands on the
-        // strength of a threshold ranking that has no headroom left to be right
-        // about.
-        let audible_only = shape_audible_only();
-        let pick = pick_rule();
-        let mut worst = None;
-        let mut worst_score = f32::NEG_INFINITY;
-        for (b, &n) in noise.iter().enumerate() {
-            let thr = (psy.thresholds[b] * domain_scale).max(1e-20);
-            // Candidate ranking signals for "which band gets the next bit". The
-            // psymodel-driven one is the default; the others exist to answer
-            // whether the model contributes anything to the decision at all -- if
-            // ranking by raw noise ties ranking by noise-to-mask, the masking
-            // curve is not informing the allocation.
-            let score = match pick {
-                Pick::Nmr => n / thr,
-                Pick::Noise => n,
-                Pick::Widest => n / (band_width(header, b) as f32),
-                Pick::LowFirst => -(b as f32),
-            };
-            if sf[b] < max_sf(b) && score > worst_score && (!audible_only || n > thr) {
-                worst_score = score;
-                worst = Some(b);
-            }
-        }
-        // Census: would the ranking have preferred a band that is already capped?
-        {
-            let mut any_best = None;
-            let mut any_score = f32::NEG_INFINITY;
-            for (bb, &n) in noise.iter().enumerate() {
-                let thr = (psy.thresholds[bb] * domain_scale).max(1e-20);
-                let sc = n / thr;
-                if sc > any_score && (!audible_only || n > thr) {
-                    any_score = sc;
-                    any_best = Some(bb);
-                }
-            }
-            if let Some(bb) = any_best {
-                if sf[bb] >= max_sf(bb) {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    if bb < 11 {
-                        super::prof::CAP_BLOCK_LO.fetch_add(1, Relaxed);
-                    } else {
-                        super::prof::CAP_BLOCK_HI.fetch_add(1, Relaxed);
-                    }
-                }
-            }
-        }
-        let Some(b) = worst else { break };
-
-        let mut trial = sf;
-        trial[b] += 1;
-        let (t_compress, t_sf_bits) = choose_compress(&trial);
-        // Only band `b` moves; `coeffs` holds the accepted state for the rest.
-        quantize_band_in_place(header, freq, xrp, gain, trial[b], b, &mut coeffs);
-        let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
-        let clipped = coeffs[lo..hi].iter().any(|&c| c.abs() > MAX_UNCLIPPED);
-        let (t_side, t_bits) = if clipped {
-            (side.clone(), usize::MAX)
-        } else {
-            huff_cost(header, &coeffs, block_type)
-        };
-        // A finer step means larger integers. Either saturation or running out of
-        // budget ends the refinement -- put band `b` back the way it was and stop.
-        if clipped || t_bits + t_sf_bits > bit_budget {
-            quantize_band_in_place(header, freq, xrp, gain, sf[b], b, &mut coeffs);
-            break;
-        }
-
-        noise[b] = band_noise_one(header, freq, &coeffs, gain, trial[b], b);
-        sf = trial;
-        side = t_side;
-        compress = t_compress;
-        super::prof::REFINE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
+    });
     side.global_gain = gain as u8;
     side.scalefac_compress = compress;
-    let mut scalefactors = [0u8; 39];
-    scalefactors[..22].copy_from_slice(&sf);
-
-    let relaxed = std::sync::atomic::Ordering::Relaxed;
-    super::prof::OUTER_TOTAL.fetch_add(1, relaxed);
-    if sf.iter().all(|&v| v == 0) {
-        super::prof::OUTER_KEPT0.fetch_add(1, relaxed);
-    } else if (11..21).all(|b| sf[b] >= crate::tables::PRETAB[b]) {
-        super::prof::PREFLAG_OK.fetch_add(1, relaxed);
-    }
-
     QuantizedGranule {
         coeffs,
         side,
-        scalefactors,
+        scalefactors: [0; 39],
     }
 }
 
-/// Lines in long-block scalefactor band `b`.
-fn band_width(header: &FrameHeader, b: usize) -> usize {
-    let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    (off[b + 1] as usize).min(GRANULE_LINES) - off[b] as usize
-}
-
-/// Candidate band-ranking signals for the refinement (great-gate P1 signal audit).
-#[derive(Clone, Copy, PartialEq)]
-enum Pick {
-    /// Noise-to-mask ratio -- the psychoacoustic ranking (default).
-    Nmr,
-    /// Raw quantization-noise energy; ignores the masking model entirely.
-    Noise,
-    /// Noise per line, so wide high bands do not win on width alone.
-    Widest,
-    /// Lowest frequency first -- a model-free ordering, the null hypothesis.
-    LowFirst,
-}
-
-fn pick_rule() -> Pick {
-    static V: std::sync::OnceLock<Pick> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("MP3_PICK").as_deref() {
-        Ok("noise") => Pick::Noise,
-        Ok("perline") => Pick::Widest,
-        Ok("lowfirst") => Pick::LowFirst,
-        _ => Pick::Nmr,
+/// `2^(-3/16 (g - 210))`, the quantizer's factor on `|x|^(3/4)`, and
+/// `2^(1/4 (g - 210))`, the decoder's on `level^(4/3)`, for every gain.
+fn gain_tables() -> &'static ([f64; 256], [f64; 256]) {
+    static T: OnceLock<([f64; 256], [f64; 256])> = OnceLock::new();
+    T.get_or_init(|| {
+        let at = |g: usize| 0.25 * (g as f64 - 210.0);
+        (
+            std::array::from_fn(|g| 2f64.powf(-0.75 * at(g))),
+            std::array::from_fn(|g| 2f64.powf(at(g))),
+        )
     })
 }
 
-/// Whether refinement only targets bands whose noise is actually above the
-/// masking threshold (`MP3_SHAPE=audible`), rather than the worst-ranked band
-/// regardless. Read once.
-fn shape_audible_only() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_SHAPE").as_deref() == Ok("audible"))
+/// The squared error of quantizing lines with the encoder's factor `step` and the
+/// decoder's `scale`, in four sums side by side, so no addition waits for the one
+/// before. The scalar ORACLE for [`error_sum_avx`].
+fn error_sum_scalar(
+    freq: &[f32],
+    xrp: &[f64],
+    step: f64,
+    scale: f64,
+    levels: &[f64; MAX_LEVEL as usize + 1],
+) -> f64 {
+    let error = |x: f32, p: f64| {
+        let level = level_from(p * step) as usize;
+        let d = f64::from(x.abs()) - levels[level.min(MAX_LEVEL as usize)] * scale;
+        d * d
+    };
+    let mut sums = [0f64; 4];
+    let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
+    let mut rest = 0f64;
+    for (x, p) in x4.remainder().iter().zip(p4.remainder()) {
+        rest += error(*x, *p);
+    }
+    for (x, p) in x4.zip(p4) {
+        for (sum, (x, p)) in sums.iter_mut().zip(x.iter().zip(p)) {
+            *sum += error(*x, *p);
+        }
+    }
+    (sums[0] + sums[1]) + (sums[2] + sums[3]) + rest
 }
 
-/// Which shaping strategy the CBR path uses. `slack` (the default) refines bands
-/// inside the rate loop's leftover bits at a fixed gain; `MP3_SHAPE=outer`
-/// restores the classic amplify-and-re-rate loop.
-fn shape_slack() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_SHAPE").as_deref() != Ok("outer"))
+/// AVX twin of [`error_sum_scalar`]: the same operations on four lines at once, the
+/// table read one by one -- bit-identical.
+///
+/// # Safety
+/// AVX must be available. All loads are from `chunks_exact(4)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn error_sum_avx(
+    freq: &[f32],
+    xrp: &[f64],
+    step: f64,
+    scale: f64,
+    levels: &[f64; MAX_LEVEL as usize + 1],
+) -> f64 {
+    use std::arch::x86_64::*;
+    let vstep = _mm256_set1_pd(step);
+    let vscale = _mm256_set1_pd(scale);
+    let (bias, zero, max, half) = (
+        _mm256_set1_pd(QUANT_BIAS),
+        _mm256_setzero_pd(),
+        _mm256_set1_pd(f64::from(MAX_LEVEL)),
+        _mm256_set1_pd(0.5),
+    );
+    let sign = _mm_set1_ps(-0.0);
+    let mut sums = _mm256_setzero_pd();
+    let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
+    let (rest_x, rest_p) = (x4.remainder(), p4.remainder());
+    for (x, p) in x4.zip(p4) {
+        // SAFETY: both chunks are four long.
+        let (x, p) = unsafe { (_mm_loadu_ps(x.as_ptr()), _mm256_loadu_pd(p.as_ptr())) };
+        let m = _mm256_sub_pd(_mm256_mul_pd(p, vstep), bias);
+        let c = _mm256_min_pd(_mm256_max_pd(m, zero), max);
+        let level = _mm256_cvttpd_epi32(_mm256_add_pd(c, half));
+        // Between 0 and MAX_LEVEL by the clamp; `min` is for the compiler.
+        let at = |i: i32| levels[(i as usize).min(MAX_LEVEL as usize)];
+        let value = _mm256_set_pd(
+            at(_mm_extract_epi32::<3>(level)),
+            at(_mm_extract_epi32::<2>(level)),
+            at(_mm_extract_epi32::<1>(level)),
+            at(_mm_cvtsi128_si32(level)),
+        );
+        let x = _mm256_cvtps_pd(_mm_andnot_ps(sign, x));
+        let d = _mm256_sub_pd(x, _mm256_mul_pd(value, vscale));
+        sums = _mm256_add_pd(sums, _mm256_mul_pd(d, d));
+    }
+    let mut lanes = [0f64; 4];
+    // SAFETY: four lanes into four.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), sums) };
+    let rest = error_sum_scalar(rest_x, rest_p, step, scale, levels);
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + rest
 }
 
-/// Whether the CBR distortion loop rescales the psychoacoustic thresholds into
-/// the noise's domain before comparing. On (the default) is correct; `MP3_PSY_DOMAIN=0`
-/// restores the pre-fix behaviour, where the comparison was off by ~10^4.9 and the
-/// loop therefore never shaped a band. Kept as an A/B toggle, read once.
-fn domain_correction() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MP3_PSY_DOMAIN").as_deref() != Ok("0"))
+/// [`error_sum_scalar`] by this CPU's kernel.
+#[inline]
+fn error_sum(
+    freq: &[f32],
+    xrp: &[f64],
+    step: f64,
+    scale: f64,
+    levels: &[f64; MAX_LEVEL as usize + 1],
+) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_simd() {
+        // SAFETY: `use_simd()` means AVX here.
+        return unsafe { error_sum_avx(freq, xrp, step, scale, levels) };
+    }
+    error_sum_scalar(freq, xrp, step, scale, levels)
+}
+
+/// How fast noise rises with the gain, in powers of two: a step `d` makes noise
+/// `d * d / 12`, and the power law gives a line of size `x` the step
+/// `4/3 * 2^(3/16 gain) * x^(1/4)`.
+const RISE: f32 = 0.375;
+
+/// The lookup tables [`Noise`] reads, fetched once a granule.
+#[derive(Clone, Copy)]
+struct Tables {
+    gains: &'static ([f64; 256], [f64; 256]),
+    levels: &'static [f64; MAX_LEVEL as usize + 1],
+}
+
+/// The noise one band makes, measured at a few gains and worked out between them.
+///
+/// To quantize a band at every gain in question costs more than the rest of the
+/// encoder together, and tells little: the noise follows [`RISE`] closely while
+/// steps are fine, and bends smoothly as lines start to fall to zero.
+struct Noise<'a> {
+    freq: &'a [f32],
+    xrp: &'a [f64],
+    tables: Tables,
+    /// Gains measured, lowest first, and `log2` of the noise there.
+    known: [(i32, f32); 16],
+    count: usize,
+}
+
+impl<'a> Noise<'a> {
+    fn new(freq: &'a [f32], xrp: &'a [f64], tables: Tables) -> Self {
+        Self {
+            freq,
+            xrp,
+            tables,
+            known: [(0, 0.0); 16],
+            count: 0,
+        }
+    }
+
+    /// `log2` of the noise at `gain`, by quantizing there.
+    fn measure(&self, gain: i32) -> f32 {
+        let Tables { gains, levels } = self.tables;
+        let g = gain.clamp(0, 255) as usize;
+        let (step, scale) = (gains.0[g], gains.1[g]);
+        let sum = error_sum(self.freq, self.xrp, step, scale, levels);
+        log2(sum as f32 + 1e-30)
+    }
+
+    /// The coarsest gain up to two past `about` that keeps the noise at or under
+    /// `2^most`, by measuring; down to two before it. Where the lines happen to lie
+    /// makes some gains cleaner than their neighbours, and this finds those.
+    fn settle(&self, most: f32, about: i32, floor: i32) -> i32 {
+        let known = &self.known[..self.count];
+        for gain in (about - 1..=about + 2).rev() {
+            let noise = known.iter().find(|k| k.0 == gain).map(|k| k.1);
+            if (floor..=255).contains(&gain) && noise.unwrap_or_else(|| self.measure(gain)) <= most
+            {
+                return gain;
+            }
+        }
+        (about - 2).max(floor)
+    }
+
+    /// The coarsest gain of at least `floor` that keeps the noise at or under
+    /// `2^most`, to a step or so.
+    fn coarsest(&mut self, most: f32, floor: i32) -> i32 {
+        /// Gains this far from a measured one are worked out from it.
+        const NEAR: f32 = 3.0;
+        if self.count == 0 {
+            // `4/27 * sum sqrt(x)`, the noise of fine steps at gain 210.
+            let roots = sum_of(self.freq, |x| x.abs().sqrt());
+            let first = 210.0 + (most - log2(4.0 / 27.0 * roots + 1e-30)) / RISE;
+            let first = (first as i32).clamp(floor, 255);
+            self.known[0] = (first, self.measure(first));
+            self.count = 1;
+        }
+        loop {
+            let known = &self.known[..self.count];
+            let below = known.iter().rposition(|k| k.1 <= most).map(|i| known[i]);
+            let over = known
+                .iter()
+                .find(|k| k.1 > most && below.is_none_or(|lo| k.0 > lo.0))
+                .copied();
+            // Between two measured gains, or on from the last.
+            let (from, slope, room) = match (below, over) {
+                (Some(lo), Some(hi)) => {
+                    let wide = (hi.0 - lo.0) as f32;
+                    (lo, (hi.1 - lo.1) / wide, wide)
+                }
+                (Some(from), None) | (None, Some(from)) => (from, RISE, f32::MAX),
+                (None, None) => return floor,
+            };
+            let ahead = ((most - from.1) / slope.max(0.05)).clamp(-256.0, 256.0);
+            let gain = (from.0 as f32 + ahead).floor() as i32;
+            let gain = gain.clamp(floor, 255);
+            let moved = (gain - from.0).abs() as f32;
+            let near = moved <= NEAR || room - moved <= NEAR;
+            if near || self.count == self.known.len() || known.iter().any(|k| k.0 == gain) {
+                return gain;
+            }
+            let noise = self.measure(gain);
+            let at = known.partition_point(|k| k.0 < gain);
+            self.known.copy_within(at..self.count, at + 1);
+            self.known[at] = (gain, noise);
+            self.count += 1;
+        }
+    }
+}
+
+/// The part of a band's noise target that follows what it can hide; the rest
+/// follows its own energy. Fitted.
+const BY_MASK: f32 = 0.7;
+/// The most noise an audible band may get, as a part of its energy, while there
+/// are bits for that: with more, it drops out of some granules and comes back in
+/// others, which is heard as warbling. Fitted.
+const MOST_NOISE: f32 = 0.4;
+
+/// **Shape the noise**: give every band the same distance between its noise and
+/// what it can hide, and find by bisection the smallest distance that fits the
+/// budget.
+///
+/// For one distance, each band takes the coarsest step that stays under its
+/// target. The global gain then has to be within the scalefactors' reach of every
+/// band's step, and the scalefactors make up the difference. `None` when nothing
+/// fits, which only a budget of a few bits brings about.
+fn shape(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    hidden: &[f32; 22],
+    bit_budget: usize,
+    block_type: BlockType,
+    off_by: &mut i32,
+) -> Option<QuantizedGranule> {
+    let off = crate::tables::sfb_long_offsets(header.sample_rate);
+    let energy: [f32; 21] = std::array::from_fn(|b| {
+        let lines = usize::from(off[b])..usize::from(off[b + 1]).min(GRANULE_LINES);
+        sum_of(&freq[lines], |x| x * x)
+    });
+    let used = energy.map(|e| e > 1e-12);
+    // In powers of two from here on: the target, and what a band has.
+    let whole = energy.map(|e| log2(e + 1e-30));
+    let target: [f32; 21] =
+        std::array::from_fn(|b| BY_MASK * log2(hidden[b].max(1e-30)) + (1.0 - BY_MASK) * whole[b]);
+    let tables = Tables {
+        gains: gain_tables(),
+        levels: requant_table(),
+    };
+    let mut noise: [Noise; 21] = std::array::from_fn(|b| {
+        let lines = usize::from(off[b])..usize::from(off[b + 1]).min(GRANULE_LINES);
+        Noise::new(&freq[lines.clone()], &xrp[lines], tables)
+    });
+    let floor = nonclip_floor(xrp);
+
+    // Bits for a distance before anything is quantized: half a bit a line for every
+    // power of two its band has over its noise, and something for the sign and the
+    // table. It only has to start the search near its end.
+    let bits_for = |far: i32| -> f32 {
+        (0..21)
+            .filter(|&b| used[b])
+            .map(|b| {
+                let width = f32::from(off[b + 1] - off[b]);
+                let over = whole[b] - target[b] - far as f32 * QUARTER_DB;
+                width * (0.5 * over + 0.85).max(0.0)
+            })
+            .sum()
+    };
+    let (mut near, mut far) = (NEAREST, FARTHEST);
+    while near < far {
+        let mid = (near + far).div_euclid(2);
+        if bits_for(mid) <= bit_budget as f32 {
+            far = mid;
+        } else {
+            near = mid + 1;
+        }
+    }
+    let guess = near;
+    let start = guess + *off_by;
+
+    // At low bitrates there may be no keeping every band: then the most masked
+    // ones go.
+    [MOST_NOISE.log2(), f32::INFINITY]
+        .into_iter()
+        .find_map(|most| {
+            let (mut near, mut far) = (NEAREST, FARTHEST);
+            let mut best = None;
+            let mut settled = None;
+            let mut mid = start;
+            let mut last: Option<(i32, i32)> = None;
+            for tries in 0.. {
+                if near > far {
+                    break;
+                }
+                // Where the last try says the budget is met, or the middle once that
+                // has had its chance.
+                mid = if tries < 6 {
+                    mid.clamp(near, far)
+                } else {
+                    (near + far).div_euclid(2)
+                };
+                // Whether any band would still take more noise at a greater distance.
+                let mut gives = false;
+                let allowed: [f32; 21] = std::array::from_fn(|b| {
+                    let allowed = target[b] + mid as f32 * QUARTER_DB;
+                    if target[b] < whole[b] && allowed > whole[b] + most {
+                        return whole[b] + most;
+                    }
+                    gives |= used[b];
+                    allowed
+                });
+                let want: [i32; 21] = std::array::from_fn(|b| {
+                    if used[b] {
+                        noise[b].coarsest(allowed[b], floor)
+                    } else {
+                        255
+                    }
+                });
+                let granule = with_steps(header, freq, xrp, &want, &used, floor, block_type);
+                // A line that is coded at all costs a bit more for every 6 dB, so this
+                // many bits a quarter of a decibel -- or what the last two tries say.
+                let (over, coded) = granule.as_ref().map_or((576, 96), |(granule, bits)| {
+                    let coded = granule.coeffs.iter().filter(|&&c| c != 0).count();
+                    (*bits as i32 - bit_budget as i32, coded.max(24) as i32)
+                });
+                let expected = coded as f32 / 24.0;
+                let slope = match last {
+                    Some((at, then)) if at != mid => {
+                        let seen = (then - over) as f32 / (mid - at) as f32;
+                        seen.clamp(expected / 3.0, expected * 3.0)
+                    }
+                    _ => expected,
+                };
+                last = Some((mid, over));
+                let step = (over as f32 / slope).ceil() as i32;
+                if over <= 0 {
+                    best = granule.map(|(granule, _)| granule);
+                    settled = Some((want, allowed));
+                    *off_by = mid - guess;
+                    // The next granule gets what this one leaves, so a little does not
+                    // matter.
+                    if step >= 0 || -over * 32 <= bit_budget as i32 {
+                        break;
+                    }
+                    far = mid - 1;
+                } else {
+                    if !gives {
+                        break; // no distance saves another bit
+                    }
+                    near = mid + 1;
+                }
+                mid += step;
+            }
+            // The search went by estimates; now each band's step to the gain.
+            let (about, allowed) = settled?;
+            let want: [i32; 21] = std::array::from_fn(|b| {
+                if used[b] {
+                    noise[b].settle(allowed[b], about[b], floor)
+                } else {
+                    about[b]
+                }
+            });
+            match with_steps(header, freq, xrp, &want, &used, floor, block_type) {
+                Some((granule, bits)) if bits <= bit_budget => Some(granule),
+                _ => best,
+            }
+        })
+}
+
+/// A quarter of a decibel, the unit of noise-to-mask distances, in powers of two.
+const QUARTER_DB: f32 = 0.025 * std::f32::consts::LOG2_10;
+/// The least and the greatest distance.
+const NEAREST: i32 = -120;
+const FARTHEST: i32 = 240;
+
+/// The granule whose bands take gains as near to `want` as one global gain and
+/// the scalefactors allow, never coarser than `want` unless out of reach, and its
+/// bits. `None` if a line would clip.
+fn with_steps(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    want: &[i32; 21],
+    used: &[bool; 21],
+    floor: i32,
+    block_type: BlockType,
+) -> Option<(QuantizedGranule, usize)> {
+    let top = (0..21).filter(|&b| used[b]).map(|b| want[b]).max();
+    let top = top.unwrap_or(255);
+    // A scalefactor is worth two gain steps, or four with `scalefac_scale`.
+    let plan = |unit: i32| {
+        let reach = (0..21).map(|b| want[b] + unit * i32::from(max_sf(b))).min();
+        let gain = top.min(reach.unwrap_or(top)).max(floor);
+        let sf: [u8; 22] = std::array::from_fn(|b| {
+            if b == 21 {
+                return 0;
+            }
+            let steps = ((gain - want[b]).max(0) + unit - 1) / unit;
+            steps.min(i32::from(max_sf(b))) as u8
+        });
+        (gain, sf)
+    };
+    let (mut gain, mut sf) = plan(2);
+    let mut doubled = false;
+    if gain < top {
+        let wide = plan(4);
+        if wide.0 > gain {
+            (gain, sf) = wide;
+            doubled = true;
+        }
+    }
+    let (compress, sf_bits) = choose_compress(&sf);
+    let steps = sf.map(|v| v << u8::from(doubled));
+    let mut coeffs = [0i32; GRANULE_LINES];
+    quantize_into(header, freq, xrp, gain, &steps, &mut coeffs);
+    if coeffs.iter().any(|c| c.abs() > MAX_UNCLIPPED) {
+        return None;
+    }
+    let (mut side, bits) = huff_cost(header, &coeffs, block_type);
+    side.global_gain = gain as u8;
+    side.scalefac_compress = compress;
+    side.scalefac_scale = doubled;
+    let mut scalefactors = [0u8; 39];
+    scalefactors[..22].copy_from_slice(&sf);
+    let granule = QuantizedGranule {
+        coeffs,
+        side,
+        scalefactors,
+    };
+    Some((granule, bits + sf_bits))
 }
 
 /// Smallest gain whose flat-scalefactor quantization doesn't clip — the finest
 /// representable step for this spectrum.
-fn nonclip_floor(
-    header: &FrameHeader,
-    freq: &[f32; GRANULE_LINES],
-    xrp: &[f64; GRANULE_LINES],
-) -> i32 {
-    let flat = [0u8; 22];
-    let ok = |g: i32| {
-        quantize_with_sf(header, freq, xrp, g, &flat)
-            .iter()
-            .all(|&c| c.abs() <= MAX_UNCLIPPED)
-    };
-    let (mut lo, mut hi) = (0i32, 255i32);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if ok(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+fn nonclip_floor(xrp: &[f64; GRANULE_LINES]) -> i32 {
+    // Levels rise with `|x|`, so the loudest line decides.
+    let mut peaks = [0f64; 8];
+    for chunk in xrp.chunks_exact(8) {
+        for (peak, &x) in peaks.iter_mut().zip(chunk) {
+            *peak = if x > *peak { x } else { *peak };
         }
     }
-    lo
+    let peak = peaks.into_iter().fold(0.0, f64::max);
+    let steps = &gain_tables().0;
+    let clips = |s: &f64| level_from(peak * s) > MAX_UNCLIPPED;
+    steps.partition_point(clips).min(255) as i32
 }
 
 /// **R2 (VBR)** — quantize to a *quality* target instead of a bit budget. Picks the
@@ -1089,7 +1272,7 @@ pub fn loops_vbr(
             hi = mid - 1;
         }
     }
-    let floor = nonclip_floor(header, freq, &xrp);
+    let floor = nonclip_floor(&xrp);
     let gain = lo.max(floor);
     // TEMPORARY VBR DIAGNOSTIC (removed after the fix is characterised).
     {
@@ -1314,7 +1497,9 @@ mod q6_tests {
         thresholds: &[f32; 22],
     ) -> f32 {
         let mut sf = [0u8; 22];
-        sf.copy_from_slice(&g.scalefactors[..22]);
+        for (steps, v) in sf.iter_mut().zip(&g.scalefactors) {
+            *steps = v << u8::from(g.side.scalefac_scale);
+        }
         let noise = band_noise(header, freq, &g.coeffs, i32::from(g.side.global_gain), &sf);
         let mut peak = f32::NEG_INFINITY;
         for (b, &n) in noise.iter().enumerate() {
@@ -1347,12 +1532,8 @@ mod q6_tests {
         super::super::antialias::expand(&GranuleSideInfo::default(), &mut freq);
 
         let budget = 1600;
-        let flat = PsyResult {
-            thresholds: [f32::MAX; 22], // never over threshold → no shaping (pure rate)
-            ..psy.clone()
-        };
         let shaped = loops(&header, &freq, &psy, budget, BlockType::Long);
-        let plain = loops(&header, &freq, &flat, budget, BlockType::Long);
+        let plain = flat(&header, &freq, &xrpow(&freq), budget, BlockType::Long);
 
         let nmr_shaped = peak_nmr_db(&header, &freq, &shaped, &psy.thresholds);
         let nmr_plain = peak_nmr_db(&header, &freq, &plain, &psy.thresholds);
@@ -1455,6 +1636,38 @@ mod n4_tests {
         }
     }
 
+    /// Every band length there is, at gains from silence to clipping.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn error_sum_avx_matches_scalar() {
+        if !crate::decode::isa::simd_available() {
+            eprintln!("no AVX on this host, gate skipped");
+            return;
+        }
+        let mut st = 0x1234_5677u32;
+        let freq: [f32; GRANULE_LINES] = std::array::from_fn(|i| {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            if i % 11 == 0 {
+                -0.0
+            } else {
+                x * 10f32.powi((i % 7) as i32 - 5)
+            }
+        });
+        let xrp = xrpow(&freq);
+        for len in 0..80 {
+            for g in (0..256).step_by(5) {
+                let (step, scale) = (gain_tables().0[g], gain_tables().1[g]);
+                let from = len * 3;
+                let (x, p) = (&freq[from..from + len], &xrp[from..from + len]);
+                let plain = error_sum_scalar(x, p, step, scale, requant_table());
+                // SAFETY: gated on AVX above.
+                let wide = unsafe { error_sum_avx(x, p, step, scale, requant_table()) };
+                assert_eq!(plain.to_bits(), wide.to_bits(), "{len} lines at gain {g}");
+            }
+        }
+    }
+
     #[test]
     fn level_from_matches_guarded() {
         // The reference: the pre-optimisation guarded implementation.
@@ -1529,5 +1742,132 @@ mod sf_range_tests {
             .max()
             .unwrap();
         assert_eq!(max_slen2, 3, "slen2 ceiling moved; revisit max_sf()");
+    }
+
+    /// A granule whose bands fall by 3 dB each, with noise-like lines.
+    fn falling() -> ([f32; GRANULE_LINES], [f32; 22]) {
+        let off = crate::tables::sfb_long_offsets(44_100);
+        let mut seed = 77u32;
+        let mut freq = [0f32; GRANULE_LINES];
+        let mut hidden = [0f32; 22];
+        for b in 0..22 {
+            let level = 0.5 * 10f32.powf(-0.15 * b as f32);
+            for x in &mut freq[usize::from(off[b])..usize::from(off[b + 1])] {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *x = ((seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0) * level;
+            }
+            let lines = f32::from(off[b + 1] - off[b]);
+            // Every other band hides ten times as much.
+            hidden[b] = lines * level * level * if b % 2 == 0 { 0.003 } else { 0.03 };
+        }
+        (freq, hidden)
+    }
+
+    /// The noise a decoder would hear in each band.
+    fn heard(header: &FrameHeader, freq: &[f32; GRANULE_LINES], q: &QuantizedGranule) -> [f32; 21] {
+        let off = crate::tables::sfb_long_offsets(header.sample_rate);
+        std::array::from_fn(|b| {
+            let steps = i32::from(q.scalefactors[b]) << u8::from(q.side.scalefac_scale);
+            let scale =
+                2f64.powf(0.25 * f64::from(i32::from(q.side.global_gain) - 210 - 2 * steps));
+            (usize::from(off[b])..usize::from(off[b + 1]))
+                .map(|i| {
+                    let level = f64::from(q.coeffs[i].signum()) * requant_magnitude(q.coeffs[i]);
+                    (f64::from(freq[i]) - level * scale).powi(2) as f32
+                })
+                .sum()
+        })
+    }
+
+    #[test]
+    fn shaping_puts_the_noise_where_it_hides_and_uses_more_bits_for_less_of_it() {
+        let header = crate::encoder_header(44_100, 2, 128).unwrap();
+        let (freq, hidden) = falling();
+        let xrp = xrpow(&freq);
+        let mut before = f32::MAX;
+        for budget in [700, 1100, 1600, 2400] {
+            let q = shape(
+                &header,
+                &freq,
+                &xrp,
+                &hidden,
+                budget,
+                BlockType::Long,
+                &mut 0,
+            )
+            .unwrap();
+            let (_, bits) = huff_cost(&header, &q.coeffs, BlockType::Long);
+            let (_, sf_bits) = choose_compress(&std::array::from_fn(|b| q.scalefactors[b]));
+            assert!(bits + sf_bits <= budget);
+            let noise = heard(&header, &freq, &q);
+            let total: f32 = noise.iter().zip(&hidden).map(|(n, h)| n / h).sum();
+            assert!(total < before, "{budget}: {total} against {before}");
+            before = total;
+            if budget < 1600 {
+                continue; // every band is near the most noise it may get
+            }
+            // Neighbours differ by how much they hide, not by their energy.
+            let of = |odd: usize| -> f32 {
+                (0..20)
+                    .filter(|b| b % 2 == odd)
+                    .map(|b| (noise[b] / hidden[b] * if odd == 0 { 0.003 } else { 0.03 }).log10())
+                    .sum::<f32>()
+                    / 10.0
+            };
+            assert!(of(1) - of(0) > 0.2, "{budget}: {} and {}", of(0), of(1));
+        }
+    }
+
+    #[test]
+    fn nothing_audible_is_dropped_when_there_are_bits_for_it() {
+        let header = crate::encoder_header(44_100, 2, 128).unwrap();
+        let (freq, hidden) = falling();
+        let q = shape(
+            &header,
+            &freq,
+            &xrpow(&freq),
+            &hidden,
+            1600,
+            BlockType::Long,
+            &mut 0,
+        )
+        .unwrap();
+        let off = crate::tables::sfb_long_offsets(44_100);
+        for b in 0..21 {
+            let lines = usize::from(off[b])..usize::from(off[b + 1]);
+            assert!(q.coeffs[lines].iter().any(|&c| c != 0), "band {b} is empty");
+        }
+    }
+
+    #[test]
+    fn silence_and_budgets_of_nothing_still_give_a_granule() {
+        let header = crate::encoder_header(44_100, 2, 128).unwrap();
+        let psy = PsyResult {
+            block_type: BlockType::Long,
+            thresholds: [1e-6; 22],
+            perceptual_entropy: 0.0,
+            signal_energy: 0.0,
+        };
+        let silent = loops(&header, &[0.0; GRANULE_LINES], &psy, 1000, BlockType::Long);
+        assert!(silent.coeffs.iter().all(|&c| c == 0));
+        let (freq, _) = falling();
+        for budget in [0, 1, 40] {
+            let q = loops(&header, &freq, &psy, budget, BlockType::Long);
+            assert!(huff_cost(&header, &q.coeffs, BlockType::Long).1 <= budget.max(40));
+        }
+    }
+
+    #[test]
+    fn the_finest_gain_that_does_not_clip_is_the_one_a_search_finds() {
+        for peak in [1e-6f32, 0.02, 1.0, 8.0, 3000.0] {
+            let mut freq = [0f32; GRANULE_LINES];
+            freq[40] = -peak;
+            let xrp = xrpow(&freq);
+            let clips = |g: i32| level_from(xrp[40] * gain_tables().0[g as usize]) > MAX_UNCLIPPED;
+            let floor = nonclip_floor(&xrp);
+            assert!(!clips(floor) && (floor == 0 || clips(floor - 1)), "{peak}");
+        }
     }
 }

@@ -27,7 +27,9 @@ const ALPHA_LONG: f32 = 1.0 / 9.0;
 const ALPHA_SHORT: f32 = 1.0 / 3.0;
 
 struct Kernels {
-    cos36: [[f32; 18]; 36],
+    /// The 36-point cosine over 18 inputs ([`forward`] folds the rest onto them):
+    /// rows 0 to 8, then 18 to 26, with six columns of zeros to fill whole vectors.
+    cos18: [[f32; 24]; 18],
     cos12: [[f32; 6]; 12],
     /// Long(0), Start(1), Stop(3) windows; index 2 unused (short handled apart).
     win: [[f32; 36]; 4],
@@ -39,9 +41,10 @@ struct Kernels {
 fn kernels() -> &'static Kernels {
     static T: OnceLock<Kernels> = OnceLock::new();
     T.get_or_init(|| {
-        let mut cos36 = [[0f32; 18]; 36];
-        for (n, row) in cos36.iter_mut().enumerate() {
-            for (k, c) in row.iter_mut().enumerate() {
+        let mut cos18 = [[0f32; 24]; 18];
+        for (j, row) in cos18.iter_mut().enumerate() {
+            let n = if j < 9 { j } else { j + 9 };
+            for (k, c) in row.iter_mut().enumerate().take(18) {
                 *c = (PI / 72.0 * (2 * n + 1 + 18) as f64 * (2 * k + 1) as f64).cos() as f32;
             }
         }
@@ -79,7 +82,7 @@ fn kernels() -> &'static Kernels {
             *w = sin(PI / 12.0 * (n as f64 + 0.5));
         }
         Kernels {
-            cos36,
+            cos18,
             cos12,
             win,
             win_short,
@@ -95,6 +98,47 @@ pub fn forward(
     subbands: &[[f32; SUBBAND_LINES]; SUBBANDS],
     block_type: BlockType,
     overlap: &mut [f32; GRANULE_LINES],
+) -> [f32; GRANULE_LINES] {
+    forward_below(subbands, block_type, overlap, SUBBANDS)
+}
+
+/// [`forward`] for the subbands below `upto`; the lines of the others are zero.
+pub(crate) fn forward_below(
+    subbands: &[[f32; SUBBAND_LINES]; SUBBANDS],
+    block_type: BlockType,
+    overlap: &mut [f32; GRANULE_LINES],
+    upto: usize,
+) -> [f32; GRANULE_LINES] {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_simd() {
+        // SAFETY: `use_simd()` means AVX here. Safe code otherwise.
+        return unsafe { transform_avx(subbands, block_type, overlap, upto) };
+    }
+    transform(subbands, block_type, overlap, upto)
+}
+
+/// [`transform`] compiled for AVX: the same operations, eight at a time.
+///
+/// # Safety
+/// The CPU must have AVX.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn transform_avx(
+    subbands: &[[f32; SUBBAND_LINES]; SUBBANDS],
+    block_type: BlockType,
+    overlap: &mut [f32; GRANULE_LINES],
+    upto: usize,
+) -> [f32; GRANULE_LINES] {
+    transform(subbands, block_type, overlap, upto)
+}
+
+#[allow(clippy::inline_always)] // compiled a second time in `transform_avx`
+#[inline(always)]
+fn transform(
+    subbands: &[[f32; SUBBAND_LINES]; SUBBANDS],
+    block_type: BlockType,
+    overlap: &mut [f32; GRANULE_LINES],
+    upto: usize,
 ) -> [f32; GRANULE_LINES] {
     let t = kernels();
     let mut lines = [0f32; GRANULE_LINES];
@@ -112,6 +156,11 @@ pub fn forward(
                 cur[i] = -cur[i];
                 i += 2;
             }
+        }
+
+        if sb >= upto {
+            overlap[base..base + 18].copy_from_slice(&cur);
+            continue;
         }
 
         // The 36-sample lapped frame: previous granule (older) then current.
@@ -146,13 +195,17 @@ pub fn forward(
             for n in 0..36 {
                 z[n] = u[n] * t.win[wt][n];
             }
+            // Inputs `n` and `17 - n` meet cosines of opposite sign, `n` and
+            // `53 - n` from 18 on the same one: half the products are left.
+            let mut half = [0f32; 18];
+            for n in 0..9 {
+                half[n] = z[n] - z[17 - n];
+                half[9 + n] = z[18 + n] + z[35 - n];
+            }
             // All 18 outputs accumulate together, one input sample at a time, so
-            // the inner loop runs along a contiguous `cos36` row and vectorizes.
-            // Each output still sums `z[0]*c[0][k] + z[1]*c[1][k] + ...` from 0
-            // in the same order as a per-output loop, so the result is
-            // bit-identical to it.
-            let mut acc = [0f32; 18];
-            for (&zn, row) in z.iter().zip(t.cos36.iter()) {
+            // the inner loop runs along a contiguous row and vectorizes.
+            let mut acc = [0f32; 24];
+            for (&zn, row) in half.iter().zip(t.cos18.iter()) {
                 for (a, &c) in acc.iter_mut().zip(row.iter()) {
                     *a += zn * c;
                 }
@@ -220,6 +273,82 @@ mod tests {
             }
         }
         errs
+    }
+
+    /// The copy compiled for AVX gives the same bits.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn wider_lanes_change_nothing() {
+        if !crate::decode::isa::simd_available() {
+            eprintln!("no AVX on this host, gate skipped");
+            return;
+        }
+        let subbands: [[f32; SUBBAND_LINES]; SUBBANDS] = std::array::from_fn(|sb| {
+            std::array::from_fn(|i| ((sb * 37 + i * 101) % 211) as f32 / 105.0 - 1.0)
+        });
+        for block in [
+            BlockType::Long,
+            BlockType::Start,
+            BlockType::Short,
+            BlockType::Stop,
+        ] {
+            let mut a: [f32; GRANULE_LINES] = std::array::from_fn(|i| (i % 13) as f32 * 0.07);
+            let mut b = a;
+            let plain = transform(&subbands, block, &mut a, 27);
+            // SAFETY: gated on AVX above.
+            let wide = unsafe { transform_avx(&subbands, block, &mut b, 27) };
+            assert_eq!((plain, a), (wide, b));
+        }
+    }
+
+    /// The folded transform gives what the defining sum does, and leaving out the
+    /// upper subbands changes nothing below them nor in what is carried on.
+    #[test]
+    fn folded_matches_the_definition() {
+        let mut seed = 99u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let subbands = [(); SUBBANDS].map(|()| [(); SUBBAND_LINES].map(|()| noise()));
+        let before = [(); GRANULE_LINES].map(|()| noise());
+        for (block, window) in [
+            (BlockType::Long, 0),
+            (BlockType::Start, 1),
+            (BlockType::Stop, 3),
+        ] {
+            let (mut after, mut after_part) = (before, before);
+            let got = forward(&subbands, block, &mut after);
+            let part = forward_below(&subbands, block, &mut after_part, 20);
+            assert_eq!(after, after_part);
+            assert_eq!(got[..360], part[..360]);
+            assert!(part[360..].iter().all(|&x| x == 0.0));
+            for sb in 0..SUBBANDS {
+                for k in 0..18 {
+                    let want: f64 = (0..36)
+                        .map(|n| {
+                            let x = if n < 18 {
+                                before[sb * 18 + n]
+                            } else if sb % 2 == 1 && n % 2 == 1 {
+                                -subbands[sb][n - 18]
+                            } else {
+                                subbands[sb][n - 18]
+                            };
+                            let at = PI / 72.0 * (2 * n + 19) as f64 * (2 * k + 1) as f64;
+                            f64::from(x * kernels().win[window][n]) * at.cos()
+                        })
+                        .sum();
+                    let x = f64::from(got[sb * 18 + k]);
+                    assert!(
+                        (x - want / 9.0).abs() < 1e-6,
+                        "{sb} {k}: {x} {}",
+                        want / 9.0
+                    );
+                }
+            }
+        }
     }
 
     #[test]
