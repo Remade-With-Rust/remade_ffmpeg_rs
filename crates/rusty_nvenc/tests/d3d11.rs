@@ -9,8 +9,8 @@
 #![cfg(all(target_arch = "x86_64", target_os = "windows"))]
 
 use rusty_nvenc::{
-    Bitrate, Codec, Config, D3d11Device, D3d11Texture, Encoder, Error, Frame, PixelFormat, Preset,
-    RateControl, Sample, TextureFrame, Tuning,
+    Bitrate, Codec, Config, D3d11Device, D3d11Texture, Encoder, EntropyCoding, Error, Frame,
+    PixelFormat, Preset, Profile, RateControl, Sample, TextureFrame, Tuning,
 };
 
 const W: u32 = 640;
@@ -351,6 +351,72 @@ fn the_encoder_moves_between_threads() {
             .expect("thread")
         });
     }
+}
+
+/// What a remote desktop host runs: BGRA in, H.264 Baseline with CAVLC out,
+/// a packet from every call, and an IDR exactly where one is asked for.
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn bgra_to_baseline_with_a_packet_per_call_and_idrs_on_request() {
+    let device = D3d11Device::create().expect("device");
+    let mut c = Config::h264(W, H);
+    c.preset = Preset::P1;
+    c.tuning = Tuning::UltraLowLatency;
+    c.profile = Profile::H264Baseline;
+    c.h264.entropy_coding = Some(EntropyCoding::Cavlc);
+    c.rate_control = RateControl::const_qp(26);
+    c.gop_length = Some(Config::INFINITE_GOP);
+    c.b_frames = Some(0);
+    c.output_delay = Some(0);
+    c.pixel_format = PixelFormat::Bgra8;
+    let mut e = Encoder::with_d3d11(&c, &device).expect("encoder");
+    let textures: Vec<_> = (0..3)
+        .map(|_| {
+            device
+                .create_texture(PixelFormat::Bgra8, W, H)
+                .expect("texture")
+        })
+        .collect();
+    let mut stream = Vec::new();
+    for i in 0..60usize {
+        let t = &textures[i % 3];
+        let data: Vec<u8> = (0..(W * H) as usize)
+            .flat_map(|k| [(k + 9 * i) as u8, (k / 640 + i) as u8, (k / 7) as u8, 255])
+            .collect();
+        t.write(&data, W as usize * 4).expect("write");
+        let mut f = TextureFrame::new(t, i as u64);
+        f.force_keyframe = [17, 18, 40].contains(&i);
+        let p = e
+            .encode_texture(&f)
+            .expect("encode")
+            .expect("a packet per call");
+        assert_eq!((p.pts, p.frame_index as usize), (i as u64, i));
+        assert_eq!(p.keyframe, i == 0 || f.force_keyframe, "frame {i}");
+        let nals: Vec<u8> = p
+            .data
+            .windows(4)
+            .filter(|w| w[..3] == [0, 0, 1])
+            .map(|w| w[3] & 31)
+            .collect();
+        assert_eq!(
+            nals.contains(&7) && nals.contains(&8),
+            p.keyframe,
+            "SPS and PPS, frame {i}"
+        );
+        if i == 0 {
+            let sps = p
+                .data
+                .windows(5)
+                .find(|w| w[..4] == [0, 0, 1, 0x67])
+                .expect("SPS");
+            assert_eq!(sps[4], 66, "Baseline");
+        }
+        stream.extend(p.data);
+    }
+    let frames = rusty_h264::Decoder::new()
+        .decode_stream(&stream)
+        .expect("decode");
+    assert_eq!(frames.len(), 60);
 }
 
 /// BGRA: the right colours, converted by the GPU.

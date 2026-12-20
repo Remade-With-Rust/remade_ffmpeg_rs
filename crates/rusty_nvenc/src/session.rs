@@ -309,11 +309,12 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`Error::Driver`] with call `nvEncOpenEncodeSessionEx`: the driver
-    /// refused the session, for example because the device is not on an NVIDIA
-    /// GPU (a laptop's default device usually is not).
+    /// [`Error::NotNvidia`] if the device is on another vendor's GPU;
+    /// [`Error::Driver`] with call `nvEncOpenEncodeSessionEx` if the driver
+    /// refuses the session.
     #[cfg(target_os = "windows")]
     pub fn open_d3d11(driver: Arc<Driver>, device: &crate::D3d11Device) -> Result<Self, Error> {
+        device.require_nvidia()?;
         Self::open_on(driver, Device::D3d11(device.clone()))
     }
 

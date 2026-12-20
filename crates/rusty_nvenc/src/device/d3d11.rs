@@ -36,6 +36,12 @@ const IID_MULTITHREAD: Iid = Iid(
     0x4106,
     [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0],
 );
+const IID_DXGI_DEVICE: Iid = Iid(
+    0x54EC_77FA,
+    0x1377,
+    0x44E6,
+    [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C],
+);
 const IID_DXGI_FACTORY1: Iid = Iid(
     0x770A_AE78,
     0xF26F,
@@ -63,6 +69,8 @@ mod slot {
     pub const MULTITHREAD_SET_PROTECTED: usize = 5;
     pub const FACTORY1_ENUM_ADAPTERS1: usize = 12;
     pub const ADAPTER1_GET_DESC1: usize = 10;
+    pub const ADAPTER_GET_DESC: usize = 8;
+    pub const DXGI_DEVICE_GET_ADAPTER: usize = 7;
     pub const DEVICE_CREATE_TEXTURE_2D: usize = 5;
     pub const DEVICE_GET_CREATION_FLAGS: usize = 38;
     pub const DEVICE_GET_IMMEDIATE_CONTEXT: usize = 40;
@@ -89,7 +97,7 @@ struct TextureDesc {
     misc_flags: u32,
 }
 
-/// `DXGI_ADAPTER_DESC1`.
+/// `DXGI_ADAPTER_DESC1`; `DXGI_ADAPTER_DESC` is the same without `flags`.
 #[repr(C)]
 struct AdapterDesc {
     description: [u16; 128],
@@ -192,6 +200,11 @@ impl D3d11Device {
     /// [`Error::Unsupported`] with no NVIDIA GPU; [`Error::D3d11`] if a
     /// Direct3D or DXGI call fails.
     pub fn create() -> Result<Self, Error> {
+        Self::create_on(|vendor| vendor == VENDOR_NVIDIA)
+    }
+
+    /// Creates a device on the first GPU whose PCI vendor `wanted` accepts.
+    fn create_on(wanted: impl Fn(u32) -> bool) -> Result<Self, Error> {
         let dxgi = system_library(c"dxgi.dll")?;
         let d3d11 = system_library(c"d3d11.dll")?;
         let create_factory = export(
@@ -266,7 +279,7 @@ impl D3d11Device {
                     &mut desc
                 )
             };
-            if code < 0 || desc.vendor_id != VENDOR_NVIDIA {
+            if code < 0 || !wanted(desc.vendor_id) {
                 continue;
             }
             let mut raw = core::ptr::null_mut();
@@ -358,6 +371,59 @@ impl D3d11Device {
             )
         };
         Ok(Self { device, context })
+    }
+
+    /// The PCI vendor of the GPU the device is on: 0x10DE is NVIDIA.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::D3d11`] if DXGI does not say.
+    pub fn vendor(&self) -> Result<u32, Error> {
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: a live object; writes one counted pointer to a live local.
+        let code = unsafe {
+            com!(
+                self.device,
+                slot::QUERY_INTERFACE,
+                fn(*const Iid, *mut *mut c_void) -> Hresult,
+                &IID_DXGI_DEVICE,
+                &mut raw
+            )
+        };
+        let dxgi = Com::owned("QueryInterface(IDXGIDevice)", code, raw)?;
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: a live `IDXGIDevice`; writes one counted pointer to a local.
+        let code = unsafe {
+            com!(
+                dxgi,
+                slot::DXGI_DEVICE_GET_ADAPTER,
+                fn(*mut *mut c_void) -> Hresult,
+                &mut raw
+            )
+        };
+        let adapter = Com::owned("IDXGIDevice::GetAdapter", code, raw)?;
+        // SAFETY: `AdapterDesc` is integers, so all zero is a value of it.
+        let mut desc: AdapterDesc = unsafe { core::mem::zeroed() };
+        // SAFETY: a live `IDXGIAdapter`, which fills in a `DXGI_ADAPTER_DESC`:
+        // the live struct without its last field.
+        let code = unsafe {
+            com!(
+                adapter,
+                slot::ADAPTER_GET_DESC,
+                fn(*mut AdapterDesc) -> Hresult,
+                &mut desc
+            )
+        };
+        check("IDXGIAdapter::GetDesc", code)?;
+        Ok(desc.vendor_id)
+    }
+
+    /// [`Error::NotNvidia`] unless the device is on an NVIDIA GPU.
+    pub(crate) fn require_nvidia(&self) -> Result<(), Error> {
+        match self.vendor()? {
+            VENDOR_NVIDIA => Ok(()),
+            vendor => Err(Error::NotNvidia { vendor }),
+        }
     }
 
     /// The `ID3D11Device`, not counted: valid while `self` lives.
@@ -687,3 +753,46 @@ const _: () = {
     assert!(core::mem::size_of::<AdapterDesc>() == 312);
     assert!(core::mem::size_of::<Iid>() == 16);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any GPU but NVIDIA's, or Windows' software renderer: no NVIDIA GPU is
+    /// touched.
+    #[test]
+    fn another_vendors_device_is_named_as_such() {
+        let Ok(device) = D3d11Device::create_on(|v| v != VENDOR_NVIDIA) else {
+            println!("skipped: no Direct3D 11 here");
+            return;
+        };
+        let vendor = device.vendor().expect("vendor");
+        assert_ne!(vendor, VENDOR_NVIDIA);
+        assert_eq!(device.require_nvidia(), Err(Error::NotNvidia { vendor }));
+        println!("vendor {vendor:#06x}");
+
+        // Wrapping, textures and reference counts, on the same device.
+        // SAFETY: a live device.
+        let again = unsafe { D3d11Device::from_raw(device.as_raw()) }.expect("wrap");
+        let t = again
+            .create_texture(PixelFormat::Bgra8, 64, 32)
+            .expect("texture");
+        // SAFETY: a live texture.
+        let t = unsafe { D3d11Texture::from_raw(t.as_raw()) }.expect("wrap");
+        assert_eq!(
+            (t.width(), t.height(), t.format()),
+            (64, 32, PixelFormat::Bgra8)
+        );
+        assert_eq!(t.device().as_raw(), device.as_raw());
+        t.write(&[7; 64 * 32 * 4], 256).expect("write");
+        assert!(t.write(&[7; 64 * 32 * 4 - 1], 256).is_err());
+        t.copy_from(
+            &again
+                .create_texture(PixelFormat::Bgra8, 64, 32)
+                .expect("texture"),
+        )
+        .expect("copy");
+        // SAFETY: null is allowed and refused.
+        assert!(unsafe { D3d11Device::from_raw(core::ptr::null_mut()) }.is_err());
+    }
+}

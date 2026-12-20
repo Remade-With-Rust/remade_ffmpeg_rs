@@ -159,11 +159,14 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// As [`Encoder::new`]. A device that is not on an NVIDIA GPU (a laptop's
-    /// default device usually is not) ends in [`Error::Driver`].
+    /// As [`Encoder::new`], and [`Error::NotNvidia`] if the device is on
+    /// another vendor's GPU (a laptop's default device usually is): use
+    /// [`Encoder::new`] and frames in CPU memory for that screen.
     #[cfg(target_os = "windows")]
     pub fn with_d3d11(config: &Config, device: &crate::D3d11Device) -> Result<Self, Error> {
         config.validate()?;
+        // Before loading the driver: the answer is the same without one.
+        device.require_nvidia()?;
         let driver = Arc::new(Driver::load()?);
         Self::with_session(Session::open_d3d11(driver, device)?, config)
     }

@@ -150,6 +150,14 @@ pub enum Error {
         /// The `CUresult` it returned.
         code: i32,
     },
+    /// The Direct3D 11 device is on a GPU that is not NVIDIA's, so NVENC cannot
+    /// read its textures. On a laptop with two GPUs each screen is captured on
+    /// the GPU it is wired to: send those frames from CPU memory instead
+    /// (`Encoder::new`).
+    NotNvidia {
+        /// The PCI vendor of the device's GPU (0x8086 is Intel, 0x1002 AMD).
+        vendor: u32,
+    },
     /// A Direct3D 11 or DXGI call failed (Windows).
     D3d11 {
         /// The function or method that failed.
@@ -219,6 +227,10 @@ impl fmt::Display for Error {
                 write!(f, "no CUDA driver: cannot open {library}: {detail}")
             }
             Self::Cuda { call, code } => write!(f, "{call} failed: CUresult {code}"),
+            Self::NotNvidia { vendor } => write!(
+                f,
+                "the Direct3D 11 device is not on an NVIDIA GPU (PCI vendor {vendor:#06x})"
+            ),
             Self::D3d11 { call, code } => write!(f, "{call} failed: HRESULT {code:#010x}"),
             Self::InvalidConfig { reason } => write!(f, "invalid encoder configuration: {reason}"),
             Self::UnsupportedConfig { reason } => {
