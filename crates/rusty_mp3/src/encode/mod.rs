@@ -390,15 +390,16 @@ impl Mp3Encode {
     }
 
     /// What each granule of a frame can hide, `[granule][channel]`, and whether
-    /// that is for mid and side: they are coded if they need fewer bits than left
-    /// and right do.
+    /// that is for mid and side: they are coded unless they need over a ninth more
+    /// bits than left and right do.
     fn listen<C: AsRef<[f32]>>(
         &mut self,
         header: &FrameHeader,
         channels: &[C],
     ) -> (bool, [[masking::Hidden; 2]; 2]) {
-        /// Mid and side have to look this much cheaper. Fitted.
-        const MARGIN: f32 = 1.0 / 0.9;
+        /// How much more mid and side may cost and still be chosen: their
+        /// entropy is an estimate, and they win ties. Fitted.
+        const MS_ALLOWANCE: f32 = 1.0 / 0.9;
         for (heard, pcm) in self.heard.iter_mut().zip(channels) {
             let pcm = pcm.as_ref();
             heard.resize(masking::LAG + pcm.len(), 0.0);
@@ -421,7 +422,7 @@ impl Mp3Encode {
             |h: &[[masking::Hidden; 2]; 2]| h.iter().flatten().map(|h| h.entropy).sum::<f32>();
         let use_ms = nch == 2
             && self.stereo_mode == StereoMode::Joint
-            && bits(&sum_difference) < bits(&sides) * MARGIN;
+            && bits(&sum_difference) < bits(&sides) * MS_ALLOWANCE;
         (use_ms, if use_ms { sum_difference } else { sides })
     }
 
@@ -505,7 +506,7 @@ impl Mp3Encode {
     }
 
     /// Replace the banked frames with `frames`, ready for
-    /// [`finish_reservoir_frames`](Self::finish_reservoir_frames).
+    /// [`end_bank`](Self::end_bank).
     pub(crate) fn set_banked(&mut self, frames: Vec<BankedFrame>) {
         self.resv_frames = frames;
     }
@@ -520,15 +521,13 @@ impl Mp3Encode {
         bitstream::assemble_stream(&frames)
     }
 
-    /// [`finish_reservoir`](Self::finish_reservoir), one packet per frame: the
-    /// stream-level encoder emits frames as packets, and assembling them
-    /// directly saves cutting one contiguous stream back up with a copy apiece.
-    pub(crate) fn finish_reservoir_frames(&mut self) -> Vec<Vec<u8>> {
-        let frames = std::mem::take(&mut self.resv_frames);
+    /// Take the banked frames and reset the reservoir state, as
+    /// [`finish_reservoir`](Self::finish_reservoir) does before assembling.
+    pub(crate) fn end_bank(&mut self) -> Vec<BankedFrame> {
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
         self.resv_started = false;
-        bitstream::assemble_frames(&frames)
+        std::mem::take(&mut self.resv_frames)
     }
 
     /// Analyse every granule×channel of a frame (advancing the filterbank/MDCT state)

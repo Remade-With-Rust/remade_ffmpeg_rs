@@ -508,24 +508,21 @@ mod tests {
         frame.len() > 25 && matches!(&frame[21..25], b"Info" | b"Xing")
     }
 
-    /// A stream whose packets left before `flush` (VBR emits frames as they
-    /// are encoded) ends with the COMPLETED tag frame, the length of the
-    /// placeholder it began with, for the mp3 muxer to write back over it. The
-    /// buffered CBR path emits nothing before `flush`, so its leading tag is
-    /// already complete and none follows.
+    /// A stream whose packets left before `flush` ends with the COMPLETED tag
+    /// frame, the length of the placeholder it began with, for the mp3 muxer
+    /// to write back over it. VBR and CBR both emit frames as they settle, so
+    /// both begin with the placeholder and end with the completed tag.
     #[test]
     #[cfg_attr(miri, ignore = "runs real encodes: too slow to interpret under Miri")]
     fn streamed_encode_ends_with_the_completed_tag() {
-        let vbr = streamed_packets(&[("q", "2")], 4);
-        let (first, last) = (&vbr[0], &vbr[vbr.len() - 1]);
-        assert!(is_tag(first) && is_tag(last));
-        assert_eq!(first.len(), last.len());
-        assert_ne!(first, last, "the placeholder's counts are filled in");
-        assert_eq!(vbr.iter().filter(|p| is_tag(p)).count(), 2);
-
-        let cbr = streamed_packets(&[("b", "128k")], 4);
-        assert!(is_tag(&cbr[0]));
-        assert_eq!(cbr.iter().filter(|p| is_tag(p)).count(), 1);
+        for options in [&[("q", "2")][..], &[("b", "128k")][..]] {
+            let packets = streamed_packets(options, 4);
+            let (first, last) = (&packets[0], &packets[packets.len() - 1]);
+            assert!(is_tag(first) && is_tag(last));
+            assert_eq!(first.len(), last.len());
+            assert_ne!(first, last, "the placeholder's counts are filled in");
+            assert_eq!(packets.iter().filter(|p| is_tag(p)).count(), 2);
+        }
     }
 
     #[test]

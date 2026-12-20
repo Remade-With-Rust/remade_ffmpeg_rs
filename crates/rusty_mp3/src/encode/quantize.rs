@@ -15,6 +15,7 @@ use crate::header::FrameHeader;
 
 use super::masking::{log2, sum_of};
 use super::psychoacoustic::PsyResult;
+use crate::dmath::Det;
 
 // ── Brick N4: the nonuniform quantizer power law ──────────────────────────────
 //
@@ -39,7 +40,7 @@ fn requant_table() -> &'static [f64; MAX_LEVEL as usize + 1] {
     static T: OnceLock<Box<[f64; MAX_LEVEL as usize + 1]>> = OnceLock::new();
     T.get_or_init(|| {
         let all: Vec<f64> = (0..=MAX_LEVEL)
-            .map(|i| f64::from(i).powf(4.0 / 3.0))
+            .map(|i| f64::from(i).dpowf(4.0 / 3.0))
             .collect();
         all.try_into().expect("one entry a level")
     })
@@ -54,7 +55,7 @@ pub fn requant_magnitude(level: i32) -> f64 {
     let a = level.unsigned_abs() as usize;
     t.get(a)
         .copied()
-        .unwrap_or_else(|| (a as f64).powf(4.0 / 3.0))
+        .unwrap_or_else(|| (a as f64).dpowf(4.0 / 3.0))
 }
 
 /// Forward-quantize a (positive) frequency-line magnitude to its integer level
@@ -62,7 +63,7 @@ pub fn requant_magnitude(level: i32) -> f64 {
 /// The sign is carried separately, exactly as the bitstream does.
 #[must_use]
 pub fn quantize_level(xr: f64) -> i32 {
-    level_from(xr.abs().powf(0.75))
+    level_from(xr.abs().dpowf(0.75))
 }
 
 /// Round a pre-powered magnitude `p = |xr|^(3/4)` to its quantized level:
@@ -138,7 +139,7 @@ pub fn xrpow(freq: &[f32; GRANULE_LINES]) -> [f64; GRANULE_LINES] {
     let mut p = [0f64; GRANULE_LINES];
     if xrpow_use_powf() {
         for (pi, &f) in p.iter_mut().zip(freq.iter()) {
-            *pi = f64::from(f.abs()).powf(0.75); // the scalar `powf` oracle
+            *pi = f64::from(f.abs()).dpowf(0.75); // the scalar `powf` oracle
         }
     } else {
         #[cfg(target_arch = "x86_64")]
@@ -179,7 +180,7 @@ unsafe fn three_quarter_powers_avx(freq: &[f32; GRANULE_LINES], p: &mut [f64; GR
 /// the fast `sqrt` identity; `RFF_MP3_XRPOW=powf` forces the oracle.
 fn xrpow_use_powf() -> bool {
     static USE_POWF: OnceLock<bool> = OnceLock::new();
-    *USE_POWF.get_or_init(|| std::env::var("RFF_MP3_XRPOW").is_ok_and(|v| v == "powf"))
+    *USE_POWF.get_or_init(|| crate::tuning("RFF_MP3_XRPOW").is_ok_and(|v| v == "powf"))
 }
 
 /// One granule's quantized output.
@@ -228,7 +229,7 @@ fn sf_step_lut() -> &'static [f64; 256] {
     T.get_or_init(|| {
         let mut t = [0f64; 256];
         for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.powf(0.75 * SF_MULT * s as f64);
+            *v = 2f64.dpowf(0.75 * SF_MULT * s as f64);
         }
         t
     })
@@ -240,7 +241,7 @@ fn sf_inv_lut() -> &'static [f64; 256] {
     T.get_or_init(|| {
         let mut t = [0f64; 256];
         for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.powf(-SF_MULT * s as f64);
+            *v = 2f64.dpowf(-SF_MULT * s as f64);
         }
         t
     })
@@ -315,7 +316,7 @@ fn quantize_into(
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
     let base = -0.25 * f64::from(gain - 210);
     // One `exp2` for the granule; the per-band factor is a table lookup.
-    let step_base = 2f64.powf(0.75 * base);
+    let step_base = 2f64.dpowf(0.75 * base);
     let sf_step = sf_step_lut();
     // Band 21 is uncoded, i.e. always scalefactor 0. Expressing that as
     // `if b < 21 { sf[b] } else { 0 }` puts two compares and a branch INSIDE the
@@ -332,11 +333,11 @@ fn quantize_into(
         // Prometheus `perf002` (PRUNED 2026-07-08): factoring this into
         // `2^(0.75·base)·LUT[sf]` (per-band `powf`→LUT) was byte-identical but NOT
         // measurably faster (delta within run-to-run noise). Unlike xrpow's
-        // `powf(0.75)` (arbitrary exponent → a real libm call → 8×), `2f64.powf(y)`
+        // `powf(0.75)` (arbitrary exponent → a real libm call → 8×), `2f64.dpowf(y)`
         // is base-2 and LLVM already lowers it to a fast `exp2` — so a LUT saves
         // nothing. Reverted; recorded in the Prometheus ledger.
         // VERIFIED 2026-07-08 at the asm level: rewriting these four base-2
-        // `2f64.powf(x)` sites as explicit `x.exp2()` left the emitted call
+        // `2f64.dpowf(x)` sites as explicit `x.exp2()` left the emitted call
         // counts identical (exp2=15/pow=10/powf=4 both ways) — the compiler
         // already does it, so `powf→exp2` is a genuine no-op. Don't re-try it.
         steps[b] = step_base * sf_step[s as usize];
@@ -522,7 +523,7 @@ fn quantize_band_in_place(
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
     let base = -0.25 * f64::from(gain - 210);
     let s = f64::from(if b < 21 { sf_b } else { 0 });
-    let step = 2f64.powf(0.75 * (base + SF_MULT * s));
+    let step = 2f64.dpowf(0.75 * (base + SF_MULT * s));
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     for i in lo..hi {
         let mag = level_from(xrp[i] * step);
@@ -541,7 +542,7 @@ fn band_noise_one(
     b: usize,
 ) -> f32 {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    let scale = 2f64.powf(0.25 * f64::from(gain - 210)) * sf_inv_lut()[sf_b as usize];
+    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210)) * sf_inv_lut()[sf_b as usize];
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     let mut e = 0f64;
     for i in lo..hi {
@@ -565,7 +566,7 @@ fn band_noise(
     let mut noise = [0f32; 21];
     // Same factoring as `quantize_with_sf`: the granule term is one `exp2`, the
     // per-band term is a table lookup on the integer scalefactor.
-    let scale_base = 2f64.powf(0.25 * f64::from(gain - 210));
+    let scale_base = 2f64.dpowf(0.25 * f64::from(gain - 210));
     let sf_inv = sf_inv_lut();
     for (b, n) in noise.iter_mut().enumerate() {
         let scale = scale_base * sf_inv[sf[b] as usize];
@@ -774,8 +775,8 @@ fn gain_tables() -> &'static ([f64; 256], [f64; 256]) {
     T.get_or_init(|| {
         let at = |g: usize| 0.25 * (g as f64 - 210.0);
         (
-            std::array::from_fn(|g| 2f64.powf(-0.75 * at(g))),
-            std::array::from_fn(|g| 2f64.powf(at(g))),
+            std::array::from_fn(|g| 2f64.dpowf(-0.75 * at(g))),
+            std::array::from_fn(|g| 2f64.dpowf(at(g))),
         )
     })
 }
@@ -1057,7 +1058,7 @@ fn shape(
 
     // At low bitrates there may be no keeping every band: then the most masked
     // ones go.
-    [MOST_NOISE.log2(), f32::INFINITY]
+    [crate::dmath::log2f(MOST_NOISE), f32::INFINITY]
         .into_iter()
         .find_map(|most| {
             let (mut near, mut far) = (NEAREST, FARTHEST);
@@ -1274,43 +1275,6 @@ pub fn loops_vbr(
     }
     let floor = nonclip_floor(&xrp);
     let gain = lo.max(floor);
-    // TEMPORARY VBR DIAGNOSTIC (removed after the fix is characterised).
-    {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        pub static N: AtomicU64 = AtomicU64::new(0);
-        pub static SUM_LO: AtomicU64 = AtomicU64::new(0);
-        pub static SUM_FLOOR: AtomicU64 = AtomicU64::new(0);
-        pub static CLAMPED: AtomicU64 = AtomicU64::new(0);
-        pub static SATURATED: AtomicU64 = AtomicU64::new(0);
-        N.fetch_add(1, Relaxed);
-        SUM_LO.fetch_add(lo.max(0) as u64, Relaxed);
-        SUM_FLOOR.fetch_add(floor.max(0) as u64, Relaxed);
-        if floor > lo {
-            CLAMPED.fetch_add(1, Relaxed);
-        }
-        if lo >= 255 {
-            SATURATED.fetch_add(1, Relaxed);
-        }
-        let n = N.load(Relaxed);
-        if n % 2000 == 0 {
-            // What does the NMR actually read at the extremes?
-            let p_floor = peak(floor);
-            let p_max = peak(255);
-            let thr_min = psy.thresholds.iter().copied().fold(f32::MAX, f32::min);
-            let thr_max = psy.thresholds.iter().copied().fold(0f32, f32::max);
-            let sig: f32 = freq.iter().map(|x| x * x).sum();
-            eprintln!(
-                "[nmr] peak(floor={floor})={p_floor:.6e} peak(255)={p_max:.6e} thr[min={thr_min:.3e} max={thr_max:.3e}] sig_energy={sig:.3e}"
-            );
-            eprintln!(
-                "[vbr] n={n} target_nmr={target_nmr:.4} mean_lo={:.1} mean_floor={:.1} clamped={:.1}% saturated={:.1}%",
-                SUM_LO.load(Relaxed) as f64 / n as f64,
-                SUM_FLOOR.load(Relaxed) as f64 / n as f64,
-                100.0 * CLAMPED.load(Relaxed) as f64 / n as f64,
-                100.0 * SATURATED.load(Relaxed) as f64 / n as f64,
-            );
-        }
-    }
 
     // Distortion loop at the fixed gain: raise the worst over-threshold band.
     let mut sf = [0u8; 22];

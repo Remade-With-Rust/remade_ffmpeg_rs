@@ -19,6 +19,7 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
+use crate::dmath::Det;
 use crate::frame::{BlockType, GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
 
 /// Forward MDCT reconstruction constants (`N/4`): the decoder's IMDCT is
@@ -45,16 +46,16 @@ fn kernels() -> &'static Kernels {
         for (j, row) in cos18.iter_mut().enumerate() {
             let n = if j < 9 { j } else { j + 9 };
             for (k, c) in row.iter_mut().enumerate().take(18) {
-                *c = (PI / 72.0 * (2 * n + 1 + 18) as f64 * (2 * k + 1) as f64).cos() as f32;
+                *c = (PI / 72.0 * (2 * n + 1 + 18) as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
         let mut cos12 = [[0f32; 6]; 12];
         for (n, row) in cos12.iter_mut().enumerate() {
             for (k, c) in row.iter_mut().enumerate() {
-                *c = (PI / 24.0 * (2 * n + 1 + 6) as f64 * (2 * k + 1) as f64).cos() as f32;
+                *c = (PI / 24.0 * (2 * n + 1 + 6) as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
-        let sin = |x: f64| x.sin() as f32;
+        let sin = |x: f64| x.dsin() as f32;
         let mut win = [[0f32; 36]; 4];
         for n in 0..36 {
             win[0][n] = sin(PI / 36.0 * (n as f64 + 0.5)); // Long

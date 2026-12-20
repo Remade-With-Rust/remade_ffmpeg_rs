@@ -15,13 +15,14 @@ use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
 
 use super::scalefactors::ScaleFactors;
+use crate::dmath::Det;
 
 /// `|n|^(4/3)` table for the `0..=8206` Huffman magnitudes (linbits reach 8206).
 /// Returned by reference so the per-line loop indexes it directly instead of
 /// re-checking the `OnceLock` and making a call 576× per granule.
 pub(crate) fn pow43_table() -> &'static [f64] {
     static T: OnceLock<Vec<f64>> = OnceLock::new();
-    T.get_or_init(|| (0..8207).map(|i| f64::from(i).powf(4.0 / 3.0)).collect())
+    T.get_or_init(|| (0..8207).map(|i| f64::from(i).dpowf(4.0 / 3.0)).collect())
 }
 
 /// Lowest quarter-exponent a band scale can take: `gain_w - 4 * scalefac` with
@@ -42,14 +43,14 @@ pub(crate) fn pow2_quarter_table() -> &'static [f64] {
     static T: OnceLock<Vec<f64>> = OnceLock::new();
     T.get_or_init(|| {
         (Q_MIN..=Q_MAX)
-            .map(|q| 2f64.powf(0.25 * f64::from(q)))
+            .map(|q| 2f64.dpowf(0.25 * f64::from(q)))
             .collect()
     })
 }
 
 /// The band scale `2^exp` for `exp = 0.25 * gain - sf_mult * sf`, where `sf` is
 /// the scalefactor (plus pretab) and `sf_mult` is 0.5, or 1.0 with
-/// `scalefac_scale`. Returns exactly what `2f64.powf(exp)` returns.
+/// `scalefac_scale`. Returns exactly what `2f64.dpowf(exp)` returns.
 #[inline]
 pub(crate) fn band_scale(pow2q: &[f64], gain: i32, scalefac_scale: bool, sf: i32) -> f64 {
     let q = gain - if scalefac_scale { 4 * sf } else { 2 * sf };
@@ -57,7 +58,7 @@ pub(crate) fn band_scale(pow2q: &[f64], gain: i32, scalefac_scale: bool, sf: i32
         Some(&s) => s,
         // Unreachable for side information the parser can produce; evaluated
         // directly so an out-of-range exponent still gets the reference value.
-        None => 2f64.powf(0.25 * f64::from(q)),
+        None => 2f64.dpowf(0.25 * f64::from(q)),
     }
 }
 
@@ -115,7 +116,7 @@ pub(crate) fn apply_coded(
     // It was already being computed and handed to us as `_nz`, then ignored: the
     // stage dequantized all 576 lines on every granule. On real music the rzero
     // boundary typically sits well below 576, so this also skips those bands'
-    // per-band `2f64.powf(exp)` entirely.
+    // per-band `2f64.dpowf(exp)` entirely.
     if is_short {
         // Short block: dequant per (band, window) and reorder into subband order.
         //
@@ -269,6 +270,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "exhaustive: millions of powf calls")]
     fn band_scale_matches_powf_exactly() {
+        use crate::dmath::Det;
         let pow2q = pow2_quarter_table();
         for global_gain in 0..=255i32 {
             for sub in 0..=7i32 {
@@ -279,7 +281,7 @@ mod tests {
                             let sf_mult = if scalefac_scale { 1.0f64 } else { 0.5 };
                             let exp =
                                 0.25 * f64::from(gain) - sf_mult * (f64::from(sf) + f64::from(pre));
-                            let want = 2f64.powf(exp);
+                            let want = 2f64.dpowf(exp);
                             let got = band_scale(pow2q, gain, scalefac_scale, sf + pre);
                             assert_eq!(
                                 got.to_bits(),

@@ -19,6 +19,7 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::decode::synth_window::SYNTH_D;
+use crate::dmath::Det;
 use crate::frame::{SUBBANDS, SUBBAND_LINES};
 
 /// Analysis window `C[i] = D[i] / 32` (ISO identity vs. the synthesis window).
@@ -43,7 +44,7 @@ fn matrix() -> &'static [[f32; SUBBANDS]; SUBBANDS] {
         let mut m = [[0f32; SUBBANDS]; SUBBANDS];
         for (k, row) in m.iter_mut().enumerate() {
             for (j, c) in row.iter_mut().enumerate() {
-                *c = (PI / 64.0 * ((2 * k + 1) * j) as f64).cos() as f32;
+                *c = (PI / 64.0 * ((2 * k + 1) * j) as f64).dcos() as f32;
             }
         }
         m
