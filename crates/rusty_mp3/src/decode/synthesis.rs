@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use crate::frame::{GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
 
 use super::synth_window::SYNTH_D;
+use crate::encode::dmath::Det;
 
 /// Matrixing coefficients `N[i][k] = cos((16+i)·(2k+1)·π/64)`, 64×32. The dense
 /// reference — still the source of truth that [`matrixing_fast`] is gated against.
@@ -21,7 +22,7 @@ fn matrix() -> &'static [[f32; SUBBANDS]; 64] {
         let mut n = [[0f32; SUBBANDS]; 64];
         for (i, row) in n.iter_mut().enumerate() {
             for (k, c) in row.iter_mut().enumerate() {
-                *c = (PI / 64.0 * (16 + i) as f64 * (2 * k + 1) as f64).cos() as f32;
+                *c = (PI / 64.0 * (16 + i) as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
         n
@@ -36,7 +37,7 @@ fn half_dct() -> &'static [[f32; 16]; 32] {
         let mut c = [[0f32; 16]; 32];
         for (m, row) in c.iter_mut().enumerate() {
             for (k, e) in row.iter_mut().enumerate() {
-                *e = (PI / 64.0 * m as f64 * (2 * k + 1) as f64).cos() as f32;
+                *e = (PI / 64.0 * m as f64 * (2 * k + 1) as f64).dcos() as f32;
             }
         }
         c

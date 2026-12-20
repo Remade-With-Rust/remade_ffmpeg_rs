@@ -12,6 +12,7 @@ use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
 
 use super::scalefactors::ScaleFactors;
+use crate::encode::dmath::Det;
 
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -53,7 +54,7 @@ fn is_table_lsf() -> &'static [[[f32; 32]; 2]; 2] {
         for i in 0..32 {
             for (j, tj) in t.iter_mut().enumerate() {
                 let e = -((j as i32 + 1) * ((i as i32 + 1) >> 1));
-                let f = 2f64.powf(f64::from(e) / 4.0) as f32;
+                let f = 2f64.dpowf(f64::from(e) / 4.0) as f32;
                 let k = i & 1;
                 tj[k ^ 1][i] = f;
                 tj[k][i] = 1.0;

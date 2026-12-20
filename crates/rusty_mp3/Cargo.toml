@@ -20,7 +20,7 @@ rust-version = "1.85"
 exclude = ["lab-results/", "supply-chain/"]
 
 [dependencies]
-libm = "0.2"
+libm = "=0.2.16"
 
 [features]
 # Decode stage clock (`decode::prof::time` / `dump`): two `Instant::now()` per
