@@ -523,6 +523,10 @@ With several frames in flight the encoder engine is the limit and textures gain 
 **A light, steady load is slower.** At 30 frames a second the GPU drops to its low clocks after 2 to 8
 seconds (2,340 to 200-500 MHz here) and a 2560x1600 picture then takes 10 to 21 ms instead of 3 to 4.
 That is the driver's power management, for any encoder on a GPU with nothing else to do.
+What it costs a remote desktop, measured by mydesk in one 45-second run (RTX 4060 Laptop, driver
+616.64, H.264 Baseline P1 at 2560x1600 and 30 fps, PC to a MacBook over the LAN): capture to decoded
+picture rose from about 20 ms to 28-32 ms once the clocks dropped, and the GPU drew about 8 W instead
+of 20.
 
 ## Errors
 

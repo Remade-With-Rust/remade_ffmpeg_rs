@@ -1,0 +1,18 @@
+[package]
+name = "rusty_nvpower"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+authors = ["Mata Network <https://www.mata.network>"]
+description = "Keeps an NVIDIA GPU at full clocks while your program runs: sets the driver's per-application \"prefer maximum performance\" power mode for the running executable, through NVAPI loaded at run time. For hardware video encoders and decoders, which otherwise slow down three- to four-fold at light, steady loads. Windows; pure Rust, no -sys crate."
+readme = "README.md"
+keywords = ["nvidia", "nvapi", "gpu", "power", "nvenc"]
+categories = ["hardware-support", "os::windows-apis"]
+# Not on crates.io until Tim says so.
+publish = false
+
+# No dependencies: nvapi64.dll is opened at run time.
+[dependencies]
+
