@@ -15,8 +15,9 @@
 //!   executable's file name (so for every program of that name), as the
 //!   control panel would store it, and stays after the
 //!   program exits. [`remove`] takes it out again; call it from an uninstaller.
-//! - **It takes effect at launch.** Call it before the first encoder or
-//!   decoder session; a session already running may not see it.
+//! - **It takes effect for the next encoder.** Set it before opening the
+//!   encoder or decoder: one already open keeps its clocks. Removing it takes
+//!   effect within seconds.
 //! - **Only on mains power.** On battery it does nothing (and removes nothing).
 //! - **The user's own choice wins.** If the user has set a power mode for this
 //!   program in the NVIDIA control panel, it is left alone.
@@ -26,16 +27,41 @@
 //!   nothing ([`Outcome::OptedOut`]).
 //!
 //! ```no_run
-//! match rusty_nvpower::prefer_max_performance() {
-//!     Ok(outcome) => println!("GPU power mode: {outcome:?}"),
-//!     Err(e) => println!("GPU power mode not set: {e}"),
+//! fn main() {
+//!     // First thing: a copy of this program started by the crate does its
+//!     // work here and exits.
+//!     rusty_nvpower::run_helper_if_asked();
+//!
+//!     match rusty_nvpower::prefer_max_performance() {
+//!         Ok(outcome) => println!("GPU power mode: {outcome:?}"),
+//!         Err(e) => println!("GPU power mode not set: {e}"),
+//!     }
+//!     // ... open the encoder ...
 //! }
 //! ```
+//!
+//! **Why a second process.** Loading NVAPI into a process makes the NVIDIA
+//! driver route that process to the NVIDIA GPU. On a laptop with two GPUs
+//! that changes which adapter the program gets by default, and a desktop
+//! capture of a screen wired to the other GPU then fails
+//! (`DXGI_ERROR_UNSUPPORTED`). Measured: a process that only read the setting
+//! got the NVIDIA GPU as its default adapter; the same program without NVAPI
+//! got the Intel one, with or without the profile in place. So
+//! [`prefer_max_performance`], [`status`] and [`remove`] start a copy of the
+//! running executable for the NVAPI work, which never touches the program's
+//! own process. That copy stops in [`run_helper_if_asked`], before anything
+//! else in `main` runs. A program that never called it gets
+//! [`Error::NoHelper`], and no copy of it is started.
+//!
+//! [`apply_for`], [`status_for`] and [`remove_for`] do the work in the calling
+//! process: for installers and tools, not for the program being configured.
 //!
 //! No administrator rights are needed: an ordinary user may write their own
 //! application profiles.
 
 #![deny(unsafe_code)]
+// The example shows `main` on purpose: `run_helper_if_asked` must come first in it.
+#![allow(clippy::needless_doctest_main)]
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -79,6 +105,11 @@ pub enum Error {
     },
     /// The path of the running program is not known.
     NoExecutable,
+    /// [`run_helper_if_asked`] was not called at the start of `main`, so no
+    /// copy of this program can be trusted to do the work.
+    NoHelper,
+    /// The helper process failed or did not finish in time.
+    Helper(String),
 }
 
 impl fmt::Display for Error {
@@ -86,6 +117,10 @@ impl fmt::Display for Error {
         match self {
             Self::Nvapi { call, status } => write!(f, "{call} failed: NvAPI status {status}"),
             Self::NoExecutable => f.write_str("the path of the running program is not known"),
+            Self::NoHelper => f.write_str(
+                "rusty_nvpower::run_helper_if_asked() is not called at the start of main",
+            ),
+            Self::Helper(why) => write!(f, "the rusty_nvpower helper process failed: {why}"),
         }
     }
 }
@@ -117,6 +152,18 @@ impl PowerMode {
         not(all(target_os = "windows", target_arch = "x86_64")),
         allow(dead_code)
     )]
+    fn to_raw(self) -> u32 {
+        match self {
+            Self::Adaptive => 0,
+            Self::PreferMaximum => 1,
+            Self::DriverControlled => 2,
+            Self::PreferConsistent => 3,
+            Self::PreferMinimum => 4,
+            Self::OptimalPower => 5,
+            Self::Other(v) => v,
+        }
+    }
+
     fn from_raw(value: u32) -> Self {
         match value {
             0 => Self::Adaptive,
@@ -148,7 +195,7 @@ pub fn prefer_max_performance() -> Result<Outcome, Error> {
     if on_battery() {
         return Ok(Outcome::OnBattery);
     }
-    apply_for(&current_exe()?)
+    helper("apply")?.parse_outcome()
 }
 
 /// [`prefer_max_performance`] for another executable, without the battery and
@@ -175,7 +222,7 @@ pub fn apply_for(executable: &Path) -> Result<Outcome, Error> {
 ///
 /// As [`prefer_max_performance`].
 pub fn status() -> Result<Option<PowerMode>, Error> {
-    status_for(&current_exe()?)
+    helper("status")?.parse_status()
 }
 
 /// [`status`] for another executable.
@@ -207,7 +254,7 @@ pub fn status_for(executable: &Path) -> Result<Option<PowerMode>, Error> {
 ///
 /// As [`prefer_max_performance`].
 pub fn remove() -> Result<bool, Error> {
-    remove_for(&current_exe()?)
+    helper("remove")?.parse_removed()
 }
 
 /// [`remove`] for another executable: for an uninstaller.
@@ -225,6 +272,122 @@ pub fn remove_for(executable: &Path) -> Result<bool, Error> {
         let _ = executable;
         Ok(false)
     }
+}
+
+const HELPER_ENV: &str = "RUSTY_NVPOWER_HELPER";
+
+static HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call this first in `main`. In a copy of the program started by this crate
+/// it does the NVAPI work, prints the result and exits the process; otherwise
+/// it returns at once, and marks the program as one that may be started so.
+pub fn run_helper_if_asked() {
+    let Ok(job) = std::env::var(HELPER_ENV) else {
+        HELPER_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    let line = match current_exe() {
+        Err(e) => format!("err {e}"),
+        Ok(exe) => match job.as_str() {
+            "apply" => match apply_for(&exe) {
+                Ok(o) => format!("ok {o:?}"),
+                Err(e) => format!("err {e}"),
+            },
+            "status" => match status_for(&exe) {
+                Ok(Some(m)) => format!("ok {}", m.to_raw()),
+                Ok(None) => String::from("ok None"),
+                Err(e) => format!("err {e}"),
+            },
+            "remove" => match remove_for(&exe) {
+                Ok(b) => format!("ok {b}"),
+                Err(e) => format!("err {e}"),
+            },
+            other => format!("err unknown job {other}"),
+        },
+    };
+    println!("rusty_nvpower {line}");
+    std::process::exit(0);
+}
+
+/// What a helper printed.
+struct Answer(String);
+
+impl Answer {
+    fn value(&self) -> Result<&str, Error> {
+        match self.0.split_once(' ') {
+            Some(("ok", v)) => Ok(v),
+            Some(("err", why)) => Err(Error::Helper(why.to_owned())),
+            _ => Err(Error::Helper(format!("unexpected answer {:?}", self.0))),
+        }
+    }
+
+    fn parse_outcome(&self) -> Result<Outcome, Error> {
+        Ok(match self.value()? {
+            "Applied" => Outcome::Applied,
+            "AlreadySet" => Outcome::AlreadySet,
+            "Resumed" => Outcome::Resumed,
+            "UserChoice" => Outcome::UserChoice,
+            "Unsupported" => Outcome::Unsupported,
+            other => return Err(Error::Helper(format!("unexpected outcome {other}"))),
+        })
+    }
+
+    fn parse_status(&self) -> Result<Option<PowerMode>, Error> {
+        match self.value()? {
+            "None" => Ok(None),
+            v => v
+                .parse()
+                .map(|v| Some(PowerMode::from_raw(v)))
+                .map_err(|_| Error::Helper(format!("unexpected status {v}"))),
+        }
+    }
+
+    fn parse_removed(&self) -> Result<bool, Error> {
+        Ok(self.value()? == "true")
+    }
+}
+
+/// Runs `job` in a copy of this program and returns what it printed.
+fn helper(job: &str) -> Result<Answer, Error> {
+    if !supported() {
+        let answer = match job {
+            "apply" => "ok Unsupported",
+            "status" => "ok None",
+            _ => "ok false",
+        };
+        return Ok(Answer(answer.to_owned()));
+    }
+    if !HELPER_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::NoHelper);
+    }
+    let mut child = std::process::Command::new(current_exe()?)
+        .env(HELPER_ENV, job)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| Error::Helper(e.to_string()))?;
+    let start = std::time::Instant::now();
+    while child
+        .try_wait()
+        .map_err(|e| Error::Helper(e.to_string()))?
+        .is_none()
+    {
+        if start.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            return Err(Error::Helper(String::from("timed out")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.read_to_string(&mut out);
+    }
+    out.lines()
+        .find_map(|l| l.strip_prefix("rusty_nvpower "))
+        .map(|l| Answer(l.to_owned()))
+        .ok_or_else(|| Error::Helper(String::from("no answer")))
 }
 
 fn current_exe() -> Result<PathBuf, Error> {
