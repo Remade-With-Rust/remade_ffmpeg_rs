@@ -44,9 +44,11 @@ What to know:
 - **It persists** in the driver's profiles for this executable's file name, after the program
   exits; every program of that name gets it. (NVIDIA recommends keying by full path, but on driver
   616.64 a full-path profile did not change the power state; the file name did.) `remove()` takes it out; call it from your uninstaller.
-- **It takes effect for the next encoder.** Set it before opening the encoder: an encoder already
-  open keeps its clocks, a new one in the same process gets full clocks. Removing it takes effect
-  within seconds.
+- **Set it before the program creates its first GPU device.** The driver reads the power mode when a
+  Direct3D 11 device (or a CUDA context) is created: a profile written after the device existed was
+  not held, even for an encoder opened later on that device (11.7-17 ms against 4.5 ms per frame,
+  2560x1600 H.264 at 30 fps). Call it at startup, before any Direct3D device, capture devices
+  included. Removing it takes effect within seconds.
 - **Mains power only.** On battery it does nothing and removes nothing (`Outcome::OnBattery`).
 - **The user's choice wins.** A power mode set for this program in the NVIDIA control panel stays.
 - **Never fatal**: everything returns a `Result` for a log line, and no NVIDIA driver is

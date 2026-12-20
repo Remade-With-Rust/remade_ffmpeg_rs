@@ -15,9 +15,12 @@
 //!   executable's file name (so for every program of that name), as the
 //!   control panel would store it, and stays after the
 //!   program exits. [`remove`] takes it out again; call it from an uninstaller.
-//! - **It takes effect for the next encoder.** Set it before opening the
-//!   encoder or decoder: one already open keeps its clocks. Removing it takes
-//!   effect within seconds.
+//! - **Set it before the program creates its first GPU device.** The driver
+//!   reads the power mode when a Direct3D 11 device (or a CUDA context) is
+//!   created: measured, a profile written after the device existed was not
+//!   held, even for an encoder opened later on that device. So call it at
+//!   startup, before any Direct3D device, capture devices included. Removing
+//!   it takes effect within seconds.
 //! - **Only on mains power.** On battery it does nothing (and removes nothing).
 //! - **The user's own choice wins.** If the user has set a power mode for this
 //!   program in the NVIDIA control panel, it is left alone.
