@@ -530,6 +530,12 @@ impl Encoder {
             });
         }
         self.check_frame(frame)?;
+        // Before a slot is taken: its slots have no memory to upload to.
+        if self.session().cuda().is_none() {
+            return Err(Error::InvalidCall {
+                reason: "this encoder runs on a Direct3D 11 device: send it textures",
+            });
+        }
         let index = self.take_slot()?;
         let picture = Picture {
             frame_index: self.frames_sent,
