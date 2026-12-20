@@ -862,6 +862,65 @@ unsafe fn error_sum_avx(
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + rest
 }
 
+/// NEON twin of [`error_sum_scalar`]: the four sums as two f64x2 halves, the same
+/// operations on four lines at once, the table read one by one -- bit-identical.
+///
+/// # Safety
+/// NEON is baseline on AArch64. All loads are from `chunks_exact(4)`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn error_sum_neon(
+    freq: &[f32],
+    xrp: &[f64],
+    step: f64,
+    scale: f64,
+    levels: &[f64; MAX_LEVEL as usize + 1],
+) -> f64 {
+    use std::arch::aarch64::*;
+    let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
+    let (rest_x, rest_p) = (x4.remainder(), p4.remainder());
+    // SAFETY: NEON is baseline on AArch64; both chunks are four long, and every
+    // table index is clamped to `MAX_LEVEL`.
+    let lanes = unsafe {
+        let (vstep, vscale) = (vdupq_n_f64(step), vdupq_n_f64(scale));
+        let (bias, zero, max, half) = (
+            vdupq_n_f64(QUANT_BIAS),
+            vdupq_n_f64(0.0),
+            vdupq_n_f64(f64::from(MAX_LEVEL)),
+            vdupq_n_f64(0.5),
+        );
+        let level = |p: float64x2_t| {
+            let m = vsubq_f64(vmulq_f64(p, vstep), bias);
+            vcvtq_s64_f64(vaddq_f64(vminq_f64(vmaxq_f64(m, zero), max), half))
+        };
+        let at = |i: i64| levels[(i as usize).min(MAX_LEVEL as usize)];
+        let value = |l: int64x2_t| {
+            let v = vdupq_n_f64(at(vgetq_lane_s64::<0>(l)));
+            vsetq_lane_f64::<1>(at(vgetq_lane_s64::<1>(l)), v)
+        };
+        let (mut lo, mut hi) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+        for (x, p) in x4.zip(p4) {
+            let (la, lb) = (
+                level(vld1q_f64(p.as_ptr())),
+                level(vld1q_f64(p.as_ptr().add(2))),
+            );
+            let x = vabsq_f32(vld1q_f32(x.as_ptr()));
+            let (xa, xb) = (vcvt_f64_f32(vget_low_f32(x)), vcvt_high_f64_f32(x));
+            let da = vsubq_f64(xa, vmulq_f64(value(la), vscale));
+            let db = vsubq_f64(xb, vmulq_f64(value(lb), vscale));
+            lo = vaddq_f64(lo, vmulq_f64(da, da));
+            hi = vaddq_f64(hi, vmulq_f64(db, db));
+        }
+        [
+            vgetq_lane_f64::<0>(lo),
+            vgetq_lane_f64::<1>(lo),
+            vgetq_lane_f64::<0>(hi),
+            vgetq_lane_f64::<1>(hi),
+        ]
+    };
+    let rest = error_sum_scalar(rest_x, rest_p, step, scale, levels);
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + rest
+}
+
 /// [`error_sum_scalar`] by this CPU's kernel.
 #[inline]
 fn error_sum(
@@ -875,6 +934,11 @@ fn error_sum(
     if crate::decode::isa::use_simd() {
         // SAFETY: `use_simd()` means AVX here.
         return unsafe { error_sum_avx(freq, xrp, step, scale, levels) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::decode::isa::use_simd() {
+        // SAFETY: NEON is baseline on AArch64.
+        return unsafe { error_sum_neon(freq, xrp, step, scale, levels) };
     }
     error_sum_scalar(freq, xrp, step, scale, levels)
 }
@@ -1627,6 +1691,33 @@ mod n4_tests {
                 let plain = error_sum_scalar(x, p, step, scale, requant_table());
                 // SAFETY: gated on AVX above.
                 let wide = unsafe { error_sum_avx(x, p, step, scale, requant_table()) };
+                assert_eq!(plain.to_bits(), wide.to_bits(), "{len} lines at gain {g}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn error_sum_neon_matches_scalar() {
+        let mut st = 0x1234_5677u32;
+        let freq: [f32; GRANULE_LINES] = std::array::from_fn(|i| {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            if i % 11 == 0 {
+                -0.0
+            } else {
+                x * 10f32.powi((i % 7) as i32 - 5)
+            }
+        });
+        let xrp = xrpow(&freq);
+        for len in 0..80 {
+            for g in (0..256).step_by(5) {
+                let (step, scale) = (gain_tables().0[g], gain_tables().1[g]);
+                let from = len * 3;
+                let (x, p) = (&freq[from..from + len], &xrp[from..from + len]);
+                let plain = error_sum_scalar(x, p, step, scale, requant_table());
+                // SAFETY: NEON is baseline on AArch64.
+                let wide = unsafe { error_sum_neon(x, p, step, scale, requant_table()) };
                 assert_eq!(plain.to_bits(), wide.to_bits(), "{len} lines at gain {g}");
             }
         }
