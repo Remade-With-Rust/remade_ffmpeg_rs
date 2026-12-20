@@ -505,7 +505,7 @@ impl Mp3Encode {
     }
 
     /// Replace the banked frames with `frames`, ready for
-    /// [`finish_reservoir_frames`](Self::finish_reservoir_frames).
+    /// [`end_bank`](Self::end_bank).
     pub(crate) fn set_banked(&mut self, frames: Vec<BankedFrame>) {
         self.resv_frames = frames;
     }
@@ -520,15 +520,13 @@ impl Mp3Encode {
         bitstream::assemble_stream(&frames)
     }
 
-    /// [`finish_reservoir`](Self::finish_reservoir), one packet per frame: the
-    /// stream-level encoder emits frames as packets, and assembling them
-    /// directly saves cutting one contiguous stream back up with a copy apiece.
-    pub(crate) fn finish_reservoir_frames(&mut self) -> Vec<Vec<u8>> {
-        let frames = std::mem::take(&mut self.resv_frames);
+    /// Take the banked frames and reset the reservoir state, as
+    /// [`finish_reservoir`](Self::finish_reservoir) does before assembling.
+    pub(crate) fn end_bank(&mut self) -> Vec<BankedFrame> {
         self.resv_bank = 0;
         self.resv_pe_avg = 0.0;
         self.resv_started = false;
-        bitstream::assemble_frames(&frames)
+        std::mem::take(&mut self.resv_frames)
     }
 
     /// Analyse every granule×channel of a frame (advancing the filterbank/MDCT state)

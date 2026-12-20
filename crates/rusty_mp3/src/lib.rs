@@ -1249,6 +1249,7 @@ pub struct Mp3Encoder {
     /// EMA tracks the short-term (≤511 B) reservoir better; the buffer holds `(header, PCM)`.
     resv_lookahead: bool,
     resv_frames_pcm: Vec<(FrameHeader, Vec<Vec<f32>>)>,
+    assembler: encode::bitstream::Assembler,
     eof: bool,
 }
 
@@ -1605,9 +1606,12 @@ impl Mp3Encoder {
                     .encode_reservoir_lookahead(&frames, self.resv_gain);
                 stream.chunks(fsize).map(<[u8]>::to_vec).collect()
             } else {
-                // Assembled one packet per frame, so nothing is cut back out
-                // of a contiguous stream with a copy apiece.
-                self.state.finish_reservoir_frames()
+                let mut out = Vec::new();
+                for (h, si, data) in self.state.end_bank() {
+                    self.assembler.push(h, si, &data, &mut |f| out.push(f));
+                }
+                self.assembler.finish(&mut |f| out.push(f));
+                out
             };
             for frame in assembled {
                 self.emit(frame);
@@ -1773,6 +1777,21 @@ impl Mp3Encoder {
                 // Causal: encode now, bank the raw frame; assemble (B8) at flush.
                 self.state
                     .encode_frame_reservoir(&header, block, self.resv_gain);
+                for (h, si, data) in self.state.take_banked() {
+                    let (assembler, queue, stats, placeholder) = (
+                        &mut self.assembler,
+                        &mut self.queue,
+                        &mut self.tag_stats,
+                        &mut self.tag_placeholder,
+                    );
+                    assembler.push(h, si, &data, &mut |f| {
+                        if let Some(stats) = stats.as_mut() {
+                            stats.add_frame(&f);
+                        }
+                        queue.extend(placeholder.take());
+                        queue.push_back(f);
+                    });
+                }
             } else if let Ok(bytes) = self.state.encode_frame(&header, block, self.quality) {
                 // Not `emit`: `block` still borrows the staging buffers.
                 if let Some(stats) = self.tag_stats.as_mut() {
