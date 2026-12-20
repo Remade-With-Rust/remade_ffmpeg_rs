@@ -20,7 +20,7 @@ fn a_profile_for_one_name_is_written_once_and_removed() {
     );
     assert_eq!(
         rusty_nvpower::apply_for(&exe),
-        Ok(rusty_nvpower::Outcome::AlreadySet)
+        Ok(rusty_nvpower::Outcome::Resumed)
     );
     assert_eq!(
         rusty_nvpower::status_for(&other),

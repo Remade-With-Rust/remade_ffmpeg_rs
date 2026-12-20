@@ -50,8 +50,12 @@ mod drs;
 pub enum Outcome {
     /// The setting was written: the next launch runs at full clocks.
     Applied,
-    /// It was already set, by an earlier call or by the user.
+    /// It was already "prefer maximum performance", set by the user (or another
+    /// program): left alone, and [`remove`] leaves it too.
     AlreadySet,
+    /// This crate set it in an earlier run that did not remove it (a crash, a
+    /// power cut). It is this crate's, so [`remove`] takes it out.
+    Resumed,
     /// The machine runs on battery: nothing was written.
     OnBattery,
     /// `RUSTY_NVPOWER=off`: nothing was done.
@@ -194,14 +198,10 @@ pub fn status_for(executable: &Path) -> Result<Option<PowerMode>, Error> {
 /// Removes "prefer maximum performance" for the running program. Returns
 /// whether there was anything.
 ///
-/// Call it only after [`prefer_max_performance`] returned
-/// [`Outcome::Applied`] in this run of the program (or an installer's
-/// [`apply_for`] did). The driver does not record who set a value: if the user
-/// chose "prefer maximum performance" themselves, apply reports
-/// [`Outcome::AlreadySet`], and a `remove` would take the user's choice out.
-/// A profile this crate created is deleted whole; in a profile that already
-/// named the program, only this one setting is, and only while it is
-/// "prefer maximum performance".
+/// Only what this crate wrote goes: its own profile, or the setting it added
+/// to a profile that already named the program (it leaves a marker profile in
+/// the driver when it does that, so this holds after a crash too). A power mode
+/// the user chose stays, whatever it is. Safe to call at any time.
 ///
 /// # Errors
 ///

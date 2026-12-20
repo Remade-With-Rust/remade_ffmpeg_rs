@@ -16,6 +16,10 @@ const PREFERRED_PSTATE: u32 = 0x1057_EB71;
 const PREFER_MAX: u32 = 1;
 /// Profiles this crate made start with this, and name the one executable.
 const OURS: &str = "rusty_nvpower: ";
+/// An empty profile of this name records that this crate wrote the setting
+/// into a profile it did not make (one that already named the executable).
+/// The driver itself keeps the record, so it survives a crash.
+const MARKER: &str = "rusty_nvpower wrote the power mode of: ";
 
 const NVAPI_OK: i32 = 0;
 const NVAPI_SETTING_NOT_FOUND: i32 = -160;
@@ -143,6 +147,7 @@ struct Nvapi {
     create_application: unsafe extern "C" fn(Handle, Handle, *mut Application) -> i32,
     find_application:
         unsafe extern "C" fn(Handle, *const Wide, *mut Handle, *mut Application) -> i32,
+    find_profile: unsafe extern "C" fn(Handle, *const Wide, *mut Handle) -> i32,
     set: unsafe extern "C" fn(Handle, Handle, *mut Setting) -> i32,
     get: unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32,
     delete_setting: unsafe extern "C" fn(Handle, Handle, u32) -> i32,
@@ -224,6 +229,7 @@ impl Nvapi {
             profile_info: f!(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo"),
             create_application: f!(0x4347_A9DE, "NvAPI_DRS_CreateApplication"),
             find_application: f!(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName"),
+            find_profile: f!(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName"),
             set: f!(0x577D_D202, "NvAPI_DRS_SetSetting"),
             get: f!(0x73BF_8338, "NvAPI_DRS_GetSetting"),
             delete_setting: f!(0xE4A2_6362, "NvAPI_DRS_DeleteProfileSetting"),
@@ -231,6 +237,50 @@ impl Nvapi {
         // SAFETY: a live session.
         check("NvAPI_DRS_LoadSettings", unsafe { load(this.session) })?;
         Ok(Some(this))
+    }
+
+    /// The profile of this name, if there is one.
+    fn profile_named(&self, name: &str) -> Result<Option<Handle>, Error> {
+        let name = wide(name);
+        let mut profile: Handle = core::ptr::null_mut();
+        // SAFETY: a live session; a live name and handle.
+        match unsafe { (self.find_profile)(self.session, &name, &mut profile) } {
+            NVAPI_PROFILE_NOT_FOUND => Ok(None),
+            s => check("NvAPI_DRS_FindProfileByName", s).map(|()| Some(profile)),
+        }
+    }
+
+    /// Creates an empty profile.
+    fn create(&self, name: &str) -> Result<Handle, Error> {
+        let mut info = zeroed::<Profile>();
+        info.version = version_of::<Profile>();
+        info.name = wide(name);
+        let mut profile: Handle = core::ptr::null_mut();
+        // SAFETY: a live session; a live struct and handle.
+        check("NvAPI_DRS_CreateProfile", unsafe {
+            (self.create_profile)(self.session, &mut *info, &mut profile)
+        })?;
+        Ok(profile)
+    }
+
+    fn delete(&self, profile: Handle) -> Result<(), Error> {
+        // SAFETY: a live session and profile.
+        check("NvAPI_DRS_DeleteProfile", unsafe {
+            (self.delete_profile)(self.session, profile)
+        })
+    }
+
+    /// The profile naming the executable, and whether this crate wrote its
+    /// power mode: a profile it made, or one with its marker.
+    fn owned(&self, name: &str) -> Result<Option<(Handle, bool)>, Error> {
+        Ok(match self.find(name)? {
+            Some((profile, true)) => Some((profile, true)),
+            Some((profile, false)) => {
+                let marked = self.profile_named(&format!("{MARKER}{name}"))?.is_some();
+                Some((profile, marked))
+            }
+            None => None,
+        })
     }
 
     fn save(&self) -> Result<(), Error> {
@@ -320,25 +370,26 @@ pub(crate) fn apply(executable: &Path) -> Result<Outcome, Error> {
     let Some(api) = Nvapi::open()? else {
         return Ok(Outcome::Unsupported);
     };
-    let profile = match api.find(&path)? {
-        Some((profile, ours)) => {
-            match api.mode(profile)? {
-                Some(PREFER_MAX) => return Ok(Outcome::AlreadySet),
-                // Someone chose another mode for this very program.
-                Some(_) if !ours => return Ok(Outcome::UserChoice),
-                _ => {}
+    let profile = match api.owned(&path)? {
+        Some((profile, true)) => {
+            if api.mode(profile)? == Some(PREFER_MAX) {
+                // Written by an earlier run that did not take it out again.
+                return Ok(Outcome::Resumed);
             }
             profile
         }
+        Some((profile, false)) => match api.mode(profile)? {
+            Some(PREFER_MAX) => return Ok(Outcome::AlreadySet),
+            Some(_) => return Ok(Outcome::UserChoice),
+            None => {
+                // Someone else's profile: record in the driver that this
+                // crate wrote it, before writing it.
+                api.create(&format!("{MARKER}{path}"))?;
+                profile
+            }
+        },
         None => {
-            let mut info = zeroed::<Profile>();
-            info.version = version_of::<Profile>();
-            info.name = wide(&format!("{OURS}{path}"));
-            let mut profile: Handle = core::ptr::null_mut();
-            // SAFETY: a live session; a live struct and handle.
-            check("NvAPI_DRS_CreateProfile", unsafe {
-                (api.create_profile)(api.session, &mut *info, &mut profile)
-            })?;
+            let profile = api.create(&format!("{OURS}{path}"))?;
             let mut app = zeroed::<Application>();
             app.version = version_of::<Application>();
             app.name = wide(&path);
@@ -370,22 +421,101 @@ pub(crate) fn remove(executable: &Path) -> Result<bool, Error> {
     let Some(api) = Nvapi::open()? else {
         return Ok(false);
     };
-    let Some((profile, ours)) = api.find(&path)? else {
+    let Some((profile, true)) = api.owned(&path)? else {
+        // Not written by this crate: the user's, whatever it is.
         return Ok(false);
     };
-    if ours {
-        // SAFETY: a live session and a profile this crate made.
-        check("NvAPI_DRS_DeleteProfile", unsafe {
-            (api.delete_profile)(api.session, profile)
-        })?;
-    } else if api.mode(profile)? == Some(PREFER_MAX) {
-        // SAFETY: a live session and profile.
-        check("NvAPI_DRS_DeleteProfileSetting", unsafe {
-            (api.delete_setting)(api.session, profile, PREFERRED_PSTATE)
-        })?;
-    } else {
-        return Ok(false);
+    match api.profile_named(&format!("{MARKER}{path}"))? {
+        Some(marker) => {
+            if api.mode(profile)?.is_some() {
+                // SAFETY: a live session and profile.
+                check("NvAPI_DRS_DeleteProfileSetting", unsafe {
+                    (api.delete_setting)(api.session, profile, PREFERRED_PSTATE)
+                })?;
+            }
+            api.delete(marker)?;
+        }
+        None => api.delete(profile)?,
     }
     api.save()?;
     Ok(true)
+}
+
+/// Makes a profile naming `executable` as if someone else had: for the tests.
+#[cfg(test)]
+fn foreign_profile(executable: &Path, mode: Option<u32>) -> Result<(), Error> {
+    let path = key(executable)?;
+    let api = Nvapi::open()?.ok_or(Error::NoExecutable)?;
+    let profile = api.create(&format!("someone else's profile for {path}"))?;
+    let mut app = zeroed::<Application>();
+    app.version = version_of::<Application>();
+    app.name = wide(&path);
+    // SAFETY: a live session and the profile just made; a live struct.
+    check("NvAPI_DRS_CreateApplication", unsafe {
+        (api.create_application)(api.session, profile, &mut *app)
+    })?;
+    if let Some(mode) = mode {
+        let mut s = zeroed::<Setting>();
+        s.version = version_of::<Setting>();
+        s.id = PREFERRED_PSTATE;
+        s.current[0] = mode;
+        // SAFETY: a live session and profile; a live struct.
+        check("NvAPI_DRS_SetSetting", unsafe {
+            (api.set)(api.session, profile, &mut *s)
+        })?;
+    }
+    api.save()
+}
+
+/// Deletes what [`foreign_profile`] made.
+#[cfg(test)]
+fn drop_foreign_profile(executable: &Path) -> Result<(), Error> {
+    let path = key(executable)?;
+    let api = Nvapi::open()?.ok_or(Error::NoExecutable)?;
+    if let Some(p) = api.profile_named(&format!("someone else's profile for {path}"))? {
+        api.delete(p)?;
+        api.save()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{remove_for, status_for, PowerMode};
+
+    /// A program someone else had a profile for: the user's own choice is
+    /// never removed, and what this crate wrote is, also after a "crash" (a
+    /// second apply with nothing removed in between). Writes driver settings,
+    /// so ignored by default.
+    #[test]
+    #[ignore = "writes NVIDIA driver settings"]
+    fn only_what_this_crate_wrote_is_removed() {
+        let name = format!("rusty_nvpower_foreign_{}.exe", std::process::id());
+        let exe = std::env::temp_dir().join(name);
+        for (mode, outcome) in [
+            (Some(PREFER_MAX), Outcome::AlreadySet),
+            (Some(5), Outcome::UserChoice),
+        ] {
+            foreign_profile(&exe, mode).expect("profile");
+            assert_eq!(apply(&exe), Ok(outcome));
+            assert_eq!(remove_for(&exe), Ok(false), "the user's choice stays");
+            assert!(matches!(status_for(&exe), Ok(Some(_))));
+            drop_foreign_profile(&exe).expect("clean");
+        }
+        // No mode set there: this crate writes it, with a marker.
+        foreign_profile(&exe, None).expect("profile");
+        assert_eq!(apply(&exe), Ok(Outcome::Applied));
+        assert_eq!(status_for(&exe), Ok(Some(PowerMode::PreferMaximum)));
+        assert_eq!(apply(&exe), Ok(Outcome::Resumed), "after a crash");
+        assert_eq!(remove_for(&exe), Ok(true));
+        assert_eq!(status_for(&exe), Ok(None));
+        assert_eq!(remove_for(&exe), Ok(false));
+        drop_foreign_profile(&exe).expect("clean");
+        // A profile of its own, left behind by a crash.
+        assert_eq!(apply(&exe), Ok(Outcome::Applied));
+        assert_eq!(apply(&exe), Ok(Outcome::Resumed));
+        assert_eq!(remove_for(&exe), Ok(true));
+        assert_eq!(status_for(&exe), Ok(None));
+    }
 }
