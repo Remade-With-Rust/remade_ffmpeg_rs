@@ -737,10 +737,20 @@ impl Encoder {
                 self.own.0.len() - 1
             }
         };
-        // One buffer, luma rows then chroma rows at one pitch: what a
-        // texture's `write` takes. `check_frame` has checked the planes.
         let (w, h) = (width as usize, height as usize);
         let bytes = self.pixel_format.bytes_per_sample();
+        // Most frames are one buffer already, luma rows then chroma rows at
+        // one pitch (what `Frame::from_nv12` and `from_p010` make): the
+        // texture is written straight from it, with no copy.
+        if let Some(whole) = adjacent_planes(frame, h) {
+            let texture = self.own.0[at].clone();
+            texture.write(whole, frame.y_stride * bytes)?;
+            let mut tf = crate::TextureFrame::new(&texture, frame.pts);
+            tf.duration = frame.duration;
+            tf.force_keyframe = frame.force_keyframe;
+            return self.send_texture(&tf);
+        }
+        // Otherwise the rows are gathered into one buffer first.
         let gathered = &mut self.own.1;
         gathered.clear();
         for (plane, stride, rows) in [
@@ -1145,6 +1155,33 @@ impl Encoder {
 
 /// [`Error::UnsupportedConfig`] unless `codec` is among the codecs the GPU
 /// lists.
+/// The bytes of a frame whose chroma plane starts right where its luma rows
+/// end, at the same stride: the whole frame as one slice, or `None`.
+#[cfg(target_os = "windows")]
+fn adjacent_planes<'a, S: Sample>(frame: &Frame<'a, S>, height: usize) -> Option<&'a [u8]> {
+    if frame.y_stride != frame.uv_stride {
+        return None;
+    }
+    let luma = height.checked_mul(frame.y_stride)?;
+    let chroma = (height / 2).checked_mul(frame.uv_stride)?;
+    let start = frame.y.as_ptr();
+    // `wrapping_add` only computes an address to compare; nothing is read.
+    if start.wrapping_add(luma) != frame.uv.as_ptr()
+        || frame.y.len() < luma
+        || frame.uv.len() < chroma
+    {
+        return None;
+    }
+    let total = (luma + chroma).checked_mul(core::mem::size_of::<S>())?;
+    // SAFETY: the luma slice covers `luma` samples from `start` and the chroma
+    // slice, which begins exactly there, covers `chroma` more (both checked
+    // above), so `luma + chroma` samples from `start` lie inside the two
+    // borrowed slices, which are one allocation (they touch). A `Sample` is
+    // `u8` or `u16` (sealed): no padding, every byte initialised. The result
+    // borrows for `'a`, as the two slices do.
+    Some(unsafe { core::slice::from_raw_parts(start.cast::<u8>(), total) })
+}
+
 fn check_codec_listed(listed: &[crate::Codec], codec: crate::Codec) -> Result<(), Error> {
     if listed.contains(&codec) {
         Ok(())
