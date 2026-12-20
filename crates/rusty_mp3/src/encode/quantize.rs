@@ -697,7 +697,7 @@ pub fn loops(
     bit_budget: usize,
     block_type: BlockType,
 ) -> QuantizedGranule {
-    loops_from(header, freq, psy, bit_budget, block_type, &mut 0)
+    loops_from(header, freq, psy, bit_budget, block_type, &mut 0, None)
 }
 
 /// [`loops`], told how far off the first guess was for the granule before of the
@@ -709,6 +709,7 @@ pub(crate) fn loops_from(
     bit_budget: usize,
     block_type: BlockType,
     off_by: &mut i32,
+    distance: Option<i32>,
 ) -> QuantizedGranule {
     let xrp = xrpow(freq);
     if !shaping_allowed(header) {
@@ -723,7 +724,22 @@ pub(crate) fn loops_from(
         1.0
     };
     let hidden = psy.thresholds.map(|t| t * scale);
-    shape(header, freq, &xrp, &hidden, bit_budget, block_type, off_by)
+    distance
+        .and_then(|d| {
+            shape(
+                header,
+                freq,
+                &xrp,
+                &hidden,
+                bit_budget,
+                block_type,
+                Reach::At(d),
+            )
+        })
+        .or_else(|| {
+            let reach = Reach::Search(off_by);
+            shape(header, freq, &xrp, &hidden, bit_budget, block_type, reach)
+        })
         .unwrap_or_else(|| flat(header, freq, &xrp, bit_budget, block_type))
 }
 
@@ -1009,8 +1025,12 @@ fn shape(
     hidden: &[f32; 22],
     bit_budget: usize,
     block_type: BlockType,
-    off_by: &mut i32,
+    reach: Reach<'_>,
 ) -> Option<QuantizedGranule> {
+    let (fixed, mut off_by) = match reach {
+        Reach::At(d) => (Some(d), None),
+        Reach::Search(off_by) => (None, Some(off_by)),
+    };
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
     let energy: [f32; 21] = std::array::from_fn(|b| {
         let lines = usize::from(off[b])..usize::from(off[b + 1]).min(GRANULE_LINES);
@@ -1054,14 +1074,14 @@ fn shape(
         }
     }
     let guess = near;
-    let start = guess + *off_by;
+    let start = fixed.unwrap_or_else(|| guess + off_by.as_deref().copied().unwrap_or(0));
 
     // At low bitrates there may be no keeping every band: then the most masked
     // ones go.
     [MOST_NOISE.dlog2(), f32::INFINITY]
         .into_iter()
         .find_map(|most| {
-            let (mut near, mut far) = (NEAREST, FARTHEST);
+            let (mut near, mut far) = fixed.map_or((NEAREST, FARTHEST), |d| (d, d));
             let mut best = None;
             let mut settled = None;
             let mut mid = start;
@@ -1114,7 +1134,9 @@ fn shape(
                 if over <= 0 {
                     best = granule.map(|(granule, _)| granule);
                     settled = Some((want, allowed));
-                    *off_by = mid - guess;
+                    if let Some(off_by) = off_by.as_deref_mut() {
+                        *off_by = mid - guess;
+                    }
                     // The next granule gets what this one leaves, so a little does not
                     // matter.
                     if step >= 0 || -over * 32 <= bit_budget as i32 {
@@ -1143,6 +1165,14 @@ fn shape(
                 _ => best,
             }
         })
+}
+
+/// How [`shape`] picks the distance between each band's noise and what it can
+/// hide: at a given distance, or by searching for the smallest that fits the
+/// budget, starting from how far off the previous granule's first guess was.
+enum Reach<'a> {
+    At(i32),
+    Search(&'a mut i32),
 }
 
 /// A quarter of a decibel, the unit of noise-to-mask distances, in powers of two.
@@ -1759,7 +1789,7 @@ mod sf_range_tests {
                 &hidden,
                 budget,
                 BlockType::Long,
-                &mut 0,
+                Reach::Search(&mut 0),
             )
             .unwrap();
             let (_, bits) = huff_cost(&header, &q.coeffs, BlockType::Long);
@@ -1795,7 +1825,7 @@ mod sf_range_tests {
             &hidden,
             1600,
             BlockType::Long,
-            &mut 0,
+            Reach::Search(&mut 0),
         )
         .unwrap();
         let off = crate::tables::sfb_long_offsets(44_100);
