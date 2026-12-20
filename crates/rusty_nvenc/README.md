@@ -183,6 +183,25 @@ let packet = encoder.encode_texture(&TextureFrame::new(&texture, 0))?;
 - Wrapping a device turns on the multithread protection of its immediate context, which the
   encoder shares with you. A device created single-threaded is refused.
 
+### Laptops with two GPUs: use the Direct3D 11 encoder to capture screens
+
+`Encoder::new` creates a CUDA context, and on Windows that moves the whole process to the NVIDIA GPU
+for the rest of its life. On a laptop whose built-in screen is wired to the Intel GPU, that screen
+then disappears from the process: measured on an RTX 4060 laptop, the Intel GPU listed no outputs
+at all after a CUDA context was created, so Desktop Duplication had nothing to capture, even with
+a device made on the Intel adapter. Loading the encode driver alone did not do it, and neither did
+`Encoder::with_d3d11`, which uses no CUDA.
+
+So a program that captures the screen should use `Encoder::with_d3d11`. It takes frames in CPU
+memory as well as textures (`send_frame` and `encode` write them into textures of its own), and
+gives the same bytes as `Encoder::new`:
+
+```rust,ignore
+let device = D3d11Device::create()?; // the NVIDIA adapter, by vendor; never the default one
+let mut encoder = Encoder::with_d3d11(&config, &device)?;
+let packet = encoder.encode(&Frame::from_nv12(&nv12, width, height, pts)?)?;
+```
+
 ## Low latency and rate control
 
 A game-streaming host's configuration: HEVC at a target bitrate under CBR, a VBV buffer of

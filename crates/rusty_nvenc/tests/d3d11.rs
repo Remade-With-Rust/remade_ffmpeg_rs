@@ -242,10 +242,6 @@ fn wrong_textures_and_frames_are_refused_and_do_no_harm() {
         &mut e,
         &texture(&other, PixelFormat::Nv12, W, H)
     )));
-    assert!(
-        is_call(e.send_frame(&frame(&clip[0], 0))),
-        "CPU frame to a D3D11 encoder"
-    );
     assert!(is_call(e.alloc_pinned_frame::<u8>().map(|_| ())));
     assert_eq!(e.free_slots(), free);
 
@@ -487,6 +483,80 @@ fn middle_pixel(codec: Codec, stream: &[u8]) -> [u16; 3] {
         let p = &f.picture.planes[k];
         p.data[y * p.stride + x]
     })
+}
+
+/// Frames in CPU memory through the Direct3D 11 encoder: the same bytes as
+/// through CUDA, 8-bit and 10-bit, with B-frames, and across a resize.
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cpu_frames_through_direct3d_give_the_cuda_bytes() {
+    fn all<S: Sample>(e: &mut Encoder, clip: &[Vec<S>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, f) in clip.iter().enumerate() {
+            if let Some(p) = e.encode(&frame(f, i as u64)).expect("encode") {
+                out.extend(p.data);
+            }
+        }
+        e.finish().expect("finish");
+        while let Some(p) = e.receive_packet().expect("packet") {
+            out.extend(p.data);
+        }
+        out
+    }
+    fn resized(e: &mut Encoder, clip: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, f) in clip.iter().enumerate() {
+            out.extend(
+                e.encode(&frame(f, i as u64))
+                    .expect("encode")
+                    .into_iter()
+                    .flat_map(|p| p.data),
+            );
+        }
+        out.extend(
+            e.resize(W / 2, H / 2)
+                .expect("resize")
+                .into_iter()
+                .flat_map(|p| p.data),
+        );
+        for t in 0..10u8 {
+            let small = vec![60 + t; (W * H / 4 * 3 / 2) as usize];
+            let f = Frame::from_nv12(&small, W / 2, H / 2, 100 + u64::from(t)).expect("frame");
+            out.extend(
+                e.encode(&f)
+                    .expect("encode")
+                    .into_iter()
+                    .flat_map(|p| p.data),
+            );
+        }
+        out
+    }
+    let device = D3d11Device::create().expect("device");
+    let clip = clip(40);
+    let (eight, ten) = (nv12(&clip), p010(&clip));
+    let both = |c: &Config, run: &dyn Fn(&mut Encoder) -> Vec<u8>| {
+        let a = run(&mut Encoder::new(c).expect("CUDA encoder"));
+        let b = run(&mut Encoder::with_d3d11(c, &device).expect("D3D11 encoder"));
+        assert!(a.len() > 10_000);
+        assert!(
+            a == b,
+            "{}: {} bytes through CUDA, {} through Direct3D",
+            c.codec,
+            a.len(),
+            b.len()
+        );
+        println!("{}: {} bytes, identical", c.codec, a.len());
+    };
+    both(&ull(Config::hevc(W, H)), &|e| all(e, &eight));
+    both(&cqp(Config::h264(W, H), Preset::P4, 2, 27), &|e| {
+        all(e, &eight)
+    });
+    let mut c = cqp(Config::hevc(W, H), Preset::P4, 2, 27);
+    c.pixel_format = PixelFormat::P010;
+    both(&c, &|e| all(e, &ten));
+    let mut c = ull(Config::h264(W, H));
+    c.max_size = Some((W, H));
+    both(&c, &|e| resized(e, &eight[..10]));
 }
 
 /// Resizing a texture encoder: textures of the new size are taken, those of

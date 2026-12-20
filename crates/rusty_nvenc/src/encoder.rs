@@ -111,6 +111,10 @@ pub struct Encoder {
     /// Registered textures that are not being encoded, least recently used
     /// first (Direct3D 11 only).
     textures: Vec<InputSurface<'static>>,
+    /// Textures of the encoder's own, for frames in CPU memory on a Direct3D
+    /// 11 device, and the buffer a frame is gathered in for its upload.
+    #[cfg(target_os = "windows")]
+    own: (Vec<crate::D3d11Texture>, Vec<u8>),
     /// The session, on the heap at a fixed address, owned by this struct
     /// (`Box::into_raw` in `with_session`, `Box::from_raw` in `drop`).
     session: NonNull<Session>,
@@ -139,6 +143,11 @@ impl Encoder {
     /// Loads the driver, creates a CUDA context on GPU `config.device`,
     /// opens a session and starts the encoder.
     ///
+    /// On Windows, a program that captures the screen on a laptop with two
+    /// GPUs should use [`Encoder::with_d3d11`] instead: a CUDA context moves
+    /// the whole process to the NVIDIA GPU, after which a screen wired to the
+    /// other GPU can no longer be captured. See there.
+    ///
     /// # Errors
     ///
     /// Any [`Error`]: no driver or GPU ([`Error::NoDriver`],
@@ -155,8 +164,20 @@ impl Encoder {
 
     /// Loads the driver, opens a session on the caller's Direct3D 11 device
     /// and starts the encoder, for frames that are textures of that device
-    /// ([`send_texture`](Encoder::send_texture)). Nothing passes through the
-    /// CPU, and CUDA is not used. `config.device` is not used either.
+    /// ([`send_texture`](Encoder::send_texture)): nothing passes through the
+    /// CPU. Frames in CPU memory work too ([`send_frame`](Encoder::send_frame),
+    /// [`encode`](Encoder::encode)): they are written into textures of the
+    /// encoder's own. CUDA is not used, and `config.device` is not either.
+    ///
+    /// **On a laptop with two GPUs, use this rather than [`Encoder::new`] in a
+    /// program that captures the screen.** Creating a CUDA context, as
+    /// `Encoder::new` does, moves the whole process to the NVIDIA GPU for the
+    /// rest of its life: measured on an RTX 4060 laptop, the Intel GPU then
+    /// listed no outputs at all, so its screen could no longer be captured
+    /// (Desktop Duplication), even with a device made on the Intel adapter.
+    /// This constructor left the process where it was. Make the device on the
+    /// NVIDIA adapter with [`D3d11Device::create`](crate::D3d11Device::create),
+    /// which picks it by vendor and never uses the default adapter.
     ///
     /// # Errors
     ///
@@ -262,6 +283,8 @@ impl Encoder {
             slots: Vec::with_capacity(slot_count),
             max_slots: slot_count,
             textures: Vec::new(),
+            #[cfg(target_os = "windows")]
+            own: (Vec::new(), Vec::new()),
             session,
             width: init.width,
             height: init.height,
@@ -593,11 +616,11 @@ impl Encoder {
             });
         }
         self.check_frame(frame)?;
-        // Before a slot is taken: its slots have no memory to upload to.
+        // On a Direct3D 11 device the frame goes into a texture of the
+        // encoder's own, and from there in as a texture.
+        #[cfg(target_os = "windows")]
         if self.session().cuda().is_none() {
-            return Err(Error::InvalidCall {
-                reason: "this encoder runs on a Direct3D 11 device: send it textures",
-            });
+            return self.send_through_texture(frame);
         }
         let index = self.take_slot()?;
         let picture = Picture {
@@ -681,6 +704,69 @@ impl Encoder {
             },
         };
         self.book(index, submitted, true, frame.pts, frame.duration)
+    }
+
+    /// A frame in CPU memory, on a Direct3D 11 device: copied into one of the
+    /// encoder's own textures, which is then sent as any texture is.
+    #[cfg(target_os = "windows")]
+    fn send_through_texture<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
+        let crate::device::Device::D3d11(device) = self.pool_session().device() else {
+            return Err(Error::InvalidCall {
+                reason: "this encoder has no Direct3D 11 device",
+            });
+        };
+        // A texture not being encoded, or a new one while the queue may grow.
+        let busy = |t: &crate::D3d11Texture, slots: &[Slot<'_>]| {
+            slots.iter().any(|s| s.output.texture() == Some(t.as_raw()))
+        };
+        let (width, height) = (self.width, self.height);
+        let free = self
+            .own
+            .0
+            .iter()
+            .position(|t| !busy(t, &self.slots) && (t.width(), t.height()) == (width, height));
+        let at = match free {
+            Some(at) => at,
+            None => {
+                self.own
+                    .0
+                    .retain(|t| (t.width(), t.height()) == (width, height));
+                self.own
+                    .0
+                    .push(device.create_texture(self.pixel_format, width, height)?);
+                self.own.0.len() - 1
+            }
+        };
+        // One buffer, luma rows then chroma rows at one pitch: what a
+        // texture's `write` takes. `check_frame` has checked the planes.
+        let (w, h) = (width as usize, height as usize);
+        let bytes = self.pixel_format.bytes_per_sample();
+        let gathered = &mut self.own.1;
+        gathered.clear();
+        for (plane, stride, rows) in [
+            (frame.y, frame.y_stride, h),
+            (frame.uv, frame.uv_stride, h / 2),
+        ] {
+            for row in plane.chunks(stride).take(rows) {
+                let row = &row[..w];
+                // SAFETY: a `Sample` is `u8` or `u16` (sealed): plain integers
+                // with no padding, so their memory read as bytes is
+                // `size_of_val(row)` initialised bytes, borrowed for this line.
+                let row = unsafe {
+                    core::slice::from_raw_parts(
+                        row.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(row),
+                    )
+                };
+                gathered.extend_from_slice(row);
+            }
+        }
+        let texture = self.own.0[at].clone();
+        texture.write(&self.own.1, w * bytes)?;
+        let mut tf = crate::TextureFrame::new(&texture, frame.pts);
+        tf.duration = frame.duration;
+        tf.force_keyframe = frame.force_keyframe;
+        self.send_texture(&tf)
     }
 
     /// How many textures an encoder remembers between frames.
