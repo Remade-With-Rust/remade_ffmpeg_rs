@@ -17,6 +17,57 @@ use crate::decode::scalefactors::ScaleFactors;
 use crate::frame::{BlockType, GranuleSideInfo, SideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
+pub(crate) mod dmath {
+    pub trait Det {
+        fn dpowf(self, y: Self) -> Self;
+        fn dlog10(self) -> Self;
+        fn dlog2(self) -> Self;
+        fn dexp(self) -> Self;
+        fn dsinh(self) -> Self;
+        fn dasinh(self) -> Self;
+        fn datan(self) -> Self;
+        fn dcos(self) -> Self;
+        fn dsin(self) -> Self;
+    }
+
+    macro_rules! det {
+        ($t:ty, $pow:ident, $log10:ident, $log2:ident, $exp:ident, $sinh:ident, $asinh:ident, $atan:ident, $cos:ident, $sin:ident) => {
+            impl Det for $t {
+                fn dpowf(self, y: $t) -> $t {
+                    libm::$pow(self, y)
+                }
+                fn dlog10(self) -> $t {
+                    libm::$log10(self)
+                }
+                fn dlog2(self) -> $t {
+                    libm::$log2(self)
+                }
+                fn dexp(self) -> $t {
+                    libm::$exp(self)
+                }
+                fn dsinh(self) -> $t {
+                    libm::$sinh(self)
+                }
+                fn dasinh(self) -> $t {
+                    libm::$asinh(self)
+                }
+                fn datan(self) -> $t {
+                    libm::$atan(self)
+                }
+                fn dcos(self) -> $t {
+                    libm::$cos(self)
+                }
+                fn dsin(self) -> $t {
+                    libm::$sin(self)
+                }
+            }
+        };
+    }
+
+    det!(f64, pow, log10, log2, exp, sinh, asinh, atan, cos, sin);
+    det!(f32, powf, log10f, log2f, expf, sinhf, asinhf, atanf, cosf, sinf);
+}
+
 pub mod antialias;
 pub mod bitstream;
 pub mod fft;

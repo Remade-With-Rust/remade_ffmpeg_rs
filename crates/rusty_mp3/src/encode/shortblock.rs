@@ -16,6 +16,7 @@ use crate::frame::{BlockType, GRANULE_LINES};
 use crate::header::FrameHeader;
 use crate::tables;
 
+use super::dmath::Det;
 use super::quantize::QuantizedGranule;
 
 const MAX_UNCLIPPED: i32 = 8191;
@@ -56,7 +57,7 @@ fn quantize_uniform(
     gain: i32,
 ) -> [i32; GRANULE_LINES] {
     // step = scale_inv^(3/4), scale_inv = 2^(-0.25·(gain−210)).
-    let step = 2f64.powf(0.75 * -0.25 * f64::from(gain - 210));
+    let step = 2f64.dpowf(0.75 * -0.25 * f64::from(gain - 210));
     let mut coeffs = [0i32; GRANULE_LINES];
     for (i, &x) in freq.iter().enumerate() {
         let mag = super::quantize::level_from(xrp[i] * step);
@@ -154,7 +155,7 @@ fn quantize_run(
     hi: usize,
     coeffs: &mut [i32; GRANULE_LINES],
 ) {
-    let step = 2f64.powf(0.75 * (-0.25 * f64::from(gain - 210) + 0.5 * f64::from(s)));
+    let step = 2f64.dpowf(0.75 * (-0.25 * f64::from(gain - 210) + 0.5 * f64::from(s)));
     for i in lo..hi {
         let mag = super::quantize::level_from(xrp[i] * step);
         coeffs[i] = if freq[i] < 0.0 { -mag } else { mag };
@@ -170,7 +171,7 @@ fn run_noise(
     lo: usize,
     hi: usize,
 ) -> f32 {
-    let scale = 2f64.powf(0.25 * f64::from(gain - 210) - 0.5 * f64::from(s));
+    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210) - 0.5 * f64::from(s));
     let mut e = 0f64;
     for i in lo..hi {
         let xr =
@@ -378,7 +379,7 @@ fn short_band_noise(
     gain: i32,
 ) -> [f32; 13] {
     let off = crate::tables::sfb_short_offsets(sample_rate);
-    let scale = 2f64.powf(0.25 * f64::from(gain - 210));
+    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210));
     let mut noise = [0f32; 13];
     for (b, n) in noise.iter_mut().enumerate() {
         let (lo, hi) = (

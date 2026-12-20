@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
+use super::dmath::Det;
 use super::masking::{log2, sum_of};
 use super::psychoacoustic::PsyResult;
 
@@ -39,7 +40,7 @@ fn requant_table() -> &'static [f64; MAX_LEVEL as usize + 1] {
     static T: OnceLock<Box<[f64; MAX_LEVEL as usize + 1]>> = OnceLock::new();
     T.get_or_init(|| {
         let all: Vec<f64> = (0..=MAX_LEVEL)
-            .map(|i| f64::from(i).powf(4.0 / 3.0))
+            .map(|i| f64::from(i).dpowf(4.0 / 3.0))
             .collect();
         all.try_into().expect("one entry a level")
     })
@@ -54,7 +55,7 @@ pub fn requant_magnitude(level: i32) -> f64 {
     let a = level.unsigned_abs() as usize;
     t.get(a)
         .copied()
-        .unwrap_or_else(|| (a as f64).powf(4.0 / 3.0))
+        .unwrap_or_else(|| (a as f64).dpowf(4.0 / 3.0))
 }
 
 /// Forward-quantize a (positive) frequency-line magnitude to its integer level
@@ -62,7 +63,7 @@ pub fn requant_magnitude(level: i32) -> f64 {
 /// The sign is carried separately, exactly as the bitstream does.
 #[must_use]
 pub fn quantize_level(xr: f64) -> i32 {
-    level_from(xr.abs().powf(0.75))
+    level_from(xr.abs().dpowf(0.75))
 }
 
 /// Round a pre-powered magnitude `p = |xr|^(3/4)` to its quantized level:
@@ -138,7 +139,7 @@ pub fn xrpow(freq: &[f32; GRANULE_LINES]) -> [f64; GRANULE_LINES] {
     let mut p = [0f64; GRANULE_LINES];
     if xrpow_use_powf() {
         for (pi, &f) in p.iter_mut().zip(freq.iter()) {
-            *pi = f64::from(f.abs()).powf(0.75); // the scalar `powf` oracle
+            *pi = f64::from(f.abs()).dpowf(0.75); // the scalar `powf` oracle
         }
     } else {
         #[cfg(target_arch = "x86_64")]
@@ -228,7 +229,7 @@ fn sf_step_lut() -> &'static [f64; 256] {
     T.get_or_init(|| {
         let mut t = [0f64; 256];
         for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.powf(0.75 * SF_MULT * s as f64);
+            *v = 2f64.dpowf(0.75 * SF_MULT * s as f64);
         }
         t
     })
@@ -240,7 +241,7 @@ fn sf_inv_lut() -> &'static [f64; 256] {
     T.get_or_init(|| {
         let mut t = [0f64; 256];
         for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.powf(-SF_MULT * s as f64);
+            *v = 2f64.dpowf(-SF_MULT * s as f64);
         }
         t
     })
@@ -315,7 +316,7 @@ fn quantize_into(
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
     let base = -0.25 * f64::from(gain - 210);
     // One `exp2` for the granule; the per-band factor is a table lookup.
-    let step_base = 2f64.powf(0.75 * base);
+    let step_base = 2f64.dpowf(0.75 * base);
     let sf_step = sf_step_lut();
     // Band 21 is uncoded, i.e. always scalefactor 0. Expressing that as
     // `if b < 21 { sf[b] } else { 0 }` puts two compares and a branch INSIDE the
@@ -332,11 +333,11 @@ fn quantize_into(
         // Prometheus `perf002` (PRUNED 2026-07-08): factoring this into
         // `2^(0.75·base)·LUT[sf]` (per-band `powf`→LUT) was byte-identical but NOT
         // measurably faster (delta within run-to-run noise). Unlike xrpow's
-        // `powf(0.75)` (arbitrary exponent → a real libm call → 8×), `2f64.powf(y)`
+        // `powf(0.75)` (arbitrary exponent → a real libm call → 8×), `2f64.dpowf(y)`
         // is base-2 and LLVM already lowers it to a fast `exp2` — so a LUT saves
         // nothing. Reverted; recorded in the Prometheus ledger.
         // VERIFIED 2026-07-08 at the asm level: rewriting these four base-2
-        // `2f64.powf(x)` sites as explicit `x.exp2()` left the emitted call
+        // `2f64.dpowf(x)` sites as explicit `x.exp2()` left the emitted call
         // counts identical (exp2=15/pow=10/powf=4 both ways) — the compiler
         // already does it, so `powf→exp2` is a genuine no-op. Don't re-try it.
         steps[b] = step_base * sf_step[s as usize];
@@ -522,7 +523,7 @@ fn quantize_band_in_place(
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
     let base = -0.25 * f64::from(gain - 210);
     let s = f64::from(if b < 21 { sf_b } else { 0 });
-    let step = 2f64.powf(0.75 * (base + SF_MULT * s));
+    let step = 2f64.dpowf(0.75 * (base + SF_MULT * s));
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     for i in lo..hi {
         let mag = level_from(xrp[i] * step);
@@ -541,7 +542,7 @@ fn band_noise_one(
     b: usize,
 ) -> f32 {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    let scale = 2f64.powf(0.25 * f64::from(gain - 210)) * sf_inv_lut()[sf_b as usize];
+    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210)) * sf_inv_lut()[sf_b as usize];
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     let mut e = 0f64;
     for i in lo..hi {
@@ -565,7 +566,7 @@ fn band_noise(
     let mut noise = [0f32; 21];
     // Same factoring as `quantize_with_sf`: the granule term is one `exp2`, the
     // per-band term is a table lookup on the integer scalefactor.
-    let scale_base = 2f64.powf(0.25 * f64::from(gain - 210));
+    let scale_base = 2f64.dpowf(0.25 * f64::from(gain - 210));
     let sf_inv = sf_inv_lut();
     for (b, n) in noise.iter_mut().enumerate() {
         let scale = scale_base * sf_inv[sf[b] as usize];
@@ -774,8 +775,8 @@ fn gain_tables() -> &'static ([f64; 256], [f64; 256]) {
     T.get_or_init(|| {
         let at = |g: usize| 0.25 * (g as f64 - 210.0);
         (
-            std::array::from_fn(|g| 2f64.powf(-0.75 * at(g))),
-            std::array::from_fn(|g| 2f64.powf(at(g))),
+            std::array::from_fn(|g| 2f64.dpowf(-0.75 * at(g))),
+            std::array::from_fn(|g| 2f64.dpowf(at(g))),
         )
     })
 }
@@ -1057,7 +1058,7 @@ fn shape(
 
     // At low bitrates there may be no keeping every band: then the most masked
     // ones go.
-    [MOST_NOISE.log2(), f32::INFINITY]
+    [MOST_NOISE.dlog2(), f32::INFINITY]
         .into_iter()
         .find_map(|most| {
             let (mut near, mut far) = (NEAREST, FARTHEST);

@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use crate::frame::{BlockType, SFB_LONG};
 use crate::tables;
 
+use super::dmath::Det;
 use super::fft;
 
 /// Psymodel FFT size (Q2). 1024-point, like LAME's long-block analysis.
@@ -50,7 +51,7 @@ fn thr_cap_scale() -> f32 {
 /// computed once.
 fn smr_linear() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
-    *V.get_or_init(|| 10f32.powf(-smr_offset_db() / 10.0))
+    *V.get_or_init(|| 10f32.dpowf(-smr_offset_db() / 10.0))
 }
 
 /// Calibration override for [`SMR_OFFSET_DB`], via `MP3_SMR_DB`.
@@ -95,7 +96,7 @@ fn hann() -> &'static [f32; N_FFT] {
     W.get_or_init(|| {
         let mut w = [0f32; N_FFT];
         for (n, wn) in w.iter_mut().enumerate() {
-            *wn = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).cos());
+            *wn = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).dcos());
         }
         w
     })
@@ -103,7 +104,7 @@ fn hann() -> &'static [f32; N_FFT] {
 
 /// Zwicker's critical-band rate (Bark) for a frequency in Hz.
 fn bark(f: f32) -> f32 {
-    13.0 * (0.000_76 * f).atan() + 3.5 * (f / 7500.0).powi(2).atan()
+    13.0 * (0.000_76 * f).datan() + 3.5 * (f / 7500.0).dpowf(2.0).datan()
 }
 
 /// Schroeder's spreading function (dB) at a Bark distance `dz = bark_maskee −
@@ -116,7 +117,7 @@ fn spreading_db(dz: f32) -> f32 {
 /// Terhardt's absolute threshold of hearing (dB SPL) for a frequency in Hz.
 fn ath_db(f: f32) -> f32 {
     let k = (f / 1000.0).max(0.01);
-    3.64 * k.powf(-0.8) - 6.5 * (-0.6 * (k - 3.3).powi(2)).exp() + 1e-3 * k.powi(4)
+    3.64 * k.dpowf(-0.8) - 6.5 * (-0.6 * (k - 3.3).dpowf(2.0)).dexp() + 1e-3 * k.dpowf(4.0)
 }
 
 /// **Prometheus telemetry hooks** (feature-gated, off by default — the whole
@@ -183,12 +184,12 @@ impl BandModel {
                 ((f32::from(sfb[b + 1]) * bin_per_line).round() as usize).min(N_FFT / 2 + 1);
             let center_line = (f32::from(sfb[b]) + f32::from(sfb[b + 1])) * 0.5;
             center_bark[b] = bark(center_line * sample_rate as f32 / 1152.0);
-            ath_base[b] = 10f32.powf(ath_db(center_line * sample_rate as f32 / 1152.0) / 10.0);
+            ath_base[b] = 10f32.dpowf(ath_db(center_line * sample_rate as f32 / 1152.0) / 10.0);
         }
         let mut spread = [[0f32; SFB_LONG]; SFB_LONG];
         for i in 0..SFB_LONG {
             for j in 0..SFB_LONG {
-                spread[i][j] = 10f32.powf(spreading_db(center_bark[i] - center_bark[j]) / 10.0);
+                spread[i][j] = 10f32.dpowf(spreading_db(center_bark[i] - center_bark[j]) / 10.0);
             }
         }
         Self {
@@ -350,7 +351,7 @@ pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
     let mut pe = 0f32;
     for b in 0..SFB_LONG {
         let lines = f32::from(sfb[b + 1] - sfb[b]);
-        pe += lines * (1.0 + energy[b] / thresholds[b]).log2().max(0.0);
+        pe += lines * (1.0 + energy[b] / thresholds[b]).dlog2().max(0.0);
     }
 
     PsyResult {
@@ -417,6 +418,8 @@ mod tests {
     /// **Masking-brick gate.** The cached band model must hold the EXACT values the
     /// Q3 loop used to compute inline (same f32 formulas) — so precomputing them
     /// leaves the thresholds, and thus the output, bit-identical.
+    use crate::encode::dmath::Det;
+
     #[test]
     fn band_model_matches_inline() {
         for &sr in &[44100u32, 48000, 32000, 24000] {
@@ -432,12 +435,12 @@ mod tests {
                 assert_eq!(m.bin_hi[b], hi, "bin_hi b{b} sr{sr}");
                 let center_line = (f32::from(sfb[b]) + f32::from(sfb[b + 1])) * 0.5;
                 cb[b] = bark(center_line * sr as f32 / 1152.0);
-                let ath = 10f32.powf(ath_db(center_line * sr as f32 / 1152.0) / 10.0);
+                let ath = 10f32.dpowf(ath_db(center_line * sr as f32 / 1152.0) / 10.0);
                 assert_eq!(m.ath_base[b], ath, "ath_base b{b} sr{sr}");
             }
             for i in 0..SFB_LONG {
                 for j in 0..SFB_LONG {
-                    let s = 10f32.powf(spreading_db(cb[i] - cb[j]) / 10.0);
+                    let s = 10f32.dpowf(spreading_db(cb[i] - cb[j]) / 10.0);
                     assert_eq!(m.spread[i][j], s, "spread[{i}][{j}] sr{sr}");
                 }
             }

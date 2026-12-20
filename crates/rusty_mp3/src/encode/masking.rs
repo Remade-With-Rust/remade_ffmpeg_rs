@@ -23,6 +23,7 @@
 
 use std::sync::OnceLock;
 
+use super::dmath::Det;
 use super::fft;
 use crate::frame::SFB_LONG;
 use crate::tables;
@@ -133,11 +134,11 @@ pub fn sum_of(values: &[f32], of: impl Fn(f32) -> f32) -> f32 {
 }
 
 fn bark(hz: f64) -> f64 {
-    7.0 * (hz / 650.0).asinh()
+    7.0 * (hz / 650.0).dasinh()
 }
 
 fn hertz(z: f64) -> f64 {
-    650.0 * (z / 7.0).sinh()
+    650.0 * (z / 7.0).dsinh()
 }
 
 impl Model {
@@ -157,8 +158,8 @@ impl Model {
                 let z = (i as f64 + 0.5) * DZ;
                 let hz = hertz(z);
                 let khz = (hz / 1000.0).max(0.2);
-                let quiet = 3.64 * khz.powf(-0.8) - 6.5 * (-0.6 * (khz - 3.3).powi(2)).exp()
-                    + 1e-3 * khz.powi(4);
+                let quiet = 3.64 * khz.dpowf(-0.8) - 6.5 * (-0.6 * (khz - 3.3).dpowf(2.0)).dexp()
+                    + 1e-3 * khz.dpowf(4.0);
                 let first = place(edge(i.saturating_sub(2))).0;
                 let last = place(edge((i + 3).min(count))).0;
                 let last = last.max(first + 4).min(BINS - 1);
@@ -166,7 +167,7 @@ impl Model {
                     edges: [place(edge(i)), place(edge(i + 1))],
                     slope: (24.0 + 230.0 / hz) as f32,
                     quiet: (f64::from(FULL_SCALE)
-                        * 10f64.powf((quiet.min(90.0) - f64::from(FULL_SCALE_DB)) / 10.0))
+                        * 10f64.dpowf((quiet.min(90.0) - f64::from(FULL_SCALE_DB)) / 10.0))
                         as f32,
                     around: (first.min(last - 4), last),
                     narrow: 1.0 / (last + 1 - first.min(last - 4)) as f64,
@@ -255,7 +256,7 @@ impl Model {
         // band a step.
         let mut source = [0f32; MOST_BANDS];
         let mut up = [0f32; MOST_BANDS];
-        let full_scale = FULL_SCALE.log2();
+        let full_scale = FULL_SCALE.dlog2();
         for (i, band) in self.bands.iter().enumerate() {
             let flatness = OCTAVE * (mean_logs[i] - means[i]);
             let tonal = (flatness * (-1.0 / 30.0)).clamp(0.0, 1.0);
@@ -351,7 +352,7 @@ fn hann() -> &'static [f32; WINDOW] {
     static W: OnceLock<[f32; WINDOW]> = OnceLock::new();
     W.get_or_init(|| {
         std::array::from_fn(|i| {
-            (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / WINDOW as f64).cos()) as f32
+            (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / WINDOW as f64).dcos()) as f32
         })
     })
 }

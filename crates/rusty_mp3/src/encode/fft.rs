@@ -4,6 +4,7 @@
 //! hotspot (`lab::bricks::accel` → SIMD), but the scalar path is the reference the
 //! SIMD twin will be checked against.
 
+use super::dmath::Det;
 use std::cell::RefCell;
 use std::f32::consts::PI;
 
@@ -53,7 +54,7 @@ impl Twiddles {
         let mut len = 2usize;
         while len <= n {
             let ang = -2.0 * PI / len as f32;
-            let (wr, wi) = (ang.cos(), ang.sin());
+            let (wr, wi) = (ang.dcos(), ang.dsin());
             let half = len / 2;
             let off = half - 1;
             re[off] = 1.0;
