@@ -191,9 +191,17 @@ pub fn status_for(executable: &Path) -> Result<Option<PowerMode>, Error> {
     }
 }
 
-/// Removes what [`prefer_max_performance`] wrote for the running program.
-/// Returns whether there was anything. A power mode the user set is not this
-/// crate's and stays.
+/// Removes "prefer maximum performance" for the running program. Returns
+/// whether there was anything.
+///
+/// Call it only after [`prefer_max_performance`] returned
+/// [`Outcome::Applied`] in this run of the program (or an installer's
+/// [`apply_for`] did). The driver does not record who set a value: if the user
+/// chose "prefer maximum performance" themselves, apply reports
+/// [`Outcome::AlreadySet`], and a `remove` would take the user's choice out.
+/// A profile this crate created is deleted whole; in a profile that already
+/// named the program, only this one setting is, and only while it is
+/// "prefer maximum performance".
 ///
 /// # Errors
 ///

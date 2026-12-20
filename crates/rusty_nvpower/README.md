@@ -23,6 +23,9 @@ Measured on an RTX 4060 Laptop, driver 616.64, encoding 2560x1600 H.264 with NVE
 
 What to know:
 
+- **Remove only what you applied.** Call `remove()` only when `prefer_max_performance()` returned
+  `Outcome::Applied`: the driver does not record who set a value, so `remove()` would also take out
+  a "prefer maximum performance" the user chose (which apply reports as `AlreadySet`).
 - **It persists** in the driver's profiles for this executable's file name, after the program
   exits; every program of that name gets it. (NVIDIA recommends keying by full path, but on driver
   616.64 a full-path profile did not change the power state; the file name did.) `remove()` takes it out; call it from your uninstaller.
