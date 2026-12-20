@@ -59,3 +59,65 @@ fn output_is_identical_on_every_platform() {
         }
     }
 }
+
+fn encode_with(config: Mp3EncoderConfig, pcm: &[f32], channels: u16, sample_rate: u32) -> Vec<u8> {
+    let mut enc = Mp3Encoder::new(config);
+    enc.push_pcm_f32(pcm, channels, sample_rate).unwrap();
+    enc.finish();
+    let mut out = Vec::new();
+    while let Ok(p) = enc.next_packet() {
+        out.extend_from_slice(&p);
+    }
+    out
+}
+
+#[test]
+fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
+    let stereo = material(44_100 * 3);
+    let mono: Vec<f32> = stereo.iter().step_by(2).copied().collect();
+    let low = material(22_050 * 3);
+    let cases = [
+        (
+            "VBR -q 2",
+            encode_with(
+                Mp3EncoderConfig {
+                    bitrate_kbps: 0,
+                    vbr_quality: Some(rusty_mp3::vbr_quality_index(2.0)),
+                },
+                &stereo,
+                2,
+                44_100,
+            ),
+            0x5235_bf71_8ef4_e81a_u64,
+        ),
+        (
+            "mono 128 kbps",
+            encode_with(
+                Mp3EncoderConfig {
+                    bitrate_kbps: 128,
+                    ..Default::default()
+                },
+                &mono,
+                1,
+                44_100,
+            ),
+            0x9ab2_9fde_c6de_5867,
+        ),
+        (
+            "22.05 kHz 64 kbps",
+            encode_with(
+                Mp3EncoderConfig {
+                    bitrate_kbps: 64,
+                    ..Default::default()
+                },
+                &low,
+                2,
+                22_050,
+            ),
+            0x5f6a_5a0e_571c_becc,
+        ),
+    ];
+    for (name, mp3, expect) in cases {
+        assert_eq!(fnv(&mp3), expect, "{name}: {:#018x}", fnv(&mp3));
+    }
+}
