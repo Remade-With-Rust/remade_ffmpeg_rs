@@ -13,9 +13,9 @@ use std::sync::OnceLock;
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 
-use super::dmath::Det;
 use super::masking::{log2, sum_of};
 use super::psychoacoustic::PsyResult;
+use crate::dmath::Det;
 
 // ── Brick N4: the nonuniform quantizer power law ──────────────────────────────
 //
@@ -1058,7 +1058,7 @@ fn shape(
 
     // At low bitrates there may be no keeping every band: then the most masked
     // ones go.
-    [MOST_NOISE.dlog2(), f32::INFINITY]
+    [crate::dmath::log2f(MOST_NOISE), f32::INFINITY]
         .into_iter()
         .find_map(|most| {
             let (mut near, mut far) = (NEAREST, FARTHEST);

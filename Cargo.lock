@@ -5958,9 +5958,8 @@ source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master
 
 [[package]]
 name = "rusty_mp3"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
- "libm",
  "rusty_alloc-api",
 ]
 

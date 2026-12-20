@@ -28,8 +28,9 @@ and II). No C, no FFI, and no runtime dependencies.
   safe scalar reference that produces identical output, and the output buffers
   those kernels fill. The crate is fuzzed,
   and its tests pass under Miri and the Address, Thread and Memory sanitizers.
-- **Portable.** It builds for every Rust target. It uses AVX on x86-64 and NEON
-  on AArch64, and WebAssembly builds produce bit-identical output to native.
+- **Portable.** It builds for every Rust target, using AVX on x86-64 and NEON on
+  AArch64, and gives the same output on all of them: it brings its own maths
+  functions instead of calling the platform's.
 
 MP3's patents expired in 2017, so the format is royalty-free worldwide.
 
@@ -99,8 +100,12 @@ fn main() -> Result<(), Error> {
 
 PCM can be pushed as `f32` or `i16` slices, or directly as little-endian bytes
 with `push_pcm_f32le` / `push_pcm_s16le`, the layout of a WAV `data` chunk.
-The encoder converts its input in one pass and buffers at most one frame,
+The encoder converts its input in one pass and buffers at most a few frames,
 however much audio each call delivers.
+
+To write packets while encoding, drain `next_packet` after each push. The first
+packet is then a placeholder: once `finish` has run, write `lame_tag_frame()` over it,
+so that players can trim the encoder's delay and padding.
 
 To encode a complete buffer on several threads, call
 `encoder.encode_f32_parallel(&pcm, channels, rate, threads)` in place of the push,
@@ -133,7 +138,7 @@ implement, rusty_mp3 follows the standard and the ISO reference output.
 mean over 14 stereo clips of 10 seconds: music, speech, applause and a live
 recording, at 44.1 kHz. LAME is FFmpeg's `libmp3lame` at its defaults.
 
-| CBR | rusty_mp3 1.5.0 | LAME | rusty_mp3 1.4.0 |
+| CBR | rusty_mp3 1.6.0 | LAME | rusty_mp3 1.4.0 |
 |---|--:|--:|--:|
 | 64 kbps | −2.59 | −2.52 | −3.18 |
 | 96 kbps | −1.06 | −1.08 | −2.03 |
@@ -141,7 +146,7 @@ recording, at 44.1 kHz. LAME is FFmpeg's `libmp3lame` at its defaults.
 | 160 kbps | −0.17 | −0.16 | −1.29 |
 | 192 kbps | −0.06 | −0.01 | −0.99 |
 
-| VBR | rusty_mp3 1.5.0 | LAME |
+| VBR | rusty_mp3 1.6.0 | LAME |
 |---|--:|--:|
 | `-q 0` | +0.02 at 251 kbps | −0.04 at 238 kbps |
 | `-q 2` | −0.06 at 191 kbps | −0.09 at 189 kbps |
@@ -228,9 +233,10 @@ cargo feature (off by default) adds switches:
 - `MP3_ISA=scalar` forces the portable kernels.
 - `MP3_CENSUS=1` prints, when a decoder is dropped, how much of the decode each
   kernel arm took.
-- `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`, `MP3_SHORT_SHAPE` and
-  `RFF_MP3_XRPOW` change how the encoder uses the bit reservoir, shapes short
-  blocks and raises lines to the 3/4 power.
+- `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`, `MP3_SHORT_SHAPE`,
+  `RFF_MP3_XRPOW`, `MP3_THR_CAP` and `MP3_SMR_DB` change how the encoder uses the bit
+  reservoir, shapes short blocks, raises lines to the 3/4 power and sets masking
+  thresholds.
 
 ## Damaged input
 
@@ -339,6 +345,9 @@ permissively-licensed building blocks that work depends on.
 
 Apache-2.0. See the workspace
 [LICENSE](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE).
+The maths functions in `src/dmath` come from the Rust project's `libm` crate, under the
+MIT licence in
+[`LICENSE-libm.txt`](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/crates/rusty_mp3/LICENSE-libm.txt).
 
 ---
 

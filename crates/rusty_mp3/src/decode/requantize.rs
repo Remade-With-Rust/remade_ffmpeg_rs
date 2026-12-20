@@ -15,7 +15,7 @@ use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
 
 use super::scalefactors::ScaleFactors;
-use crate::encode::dmath::Det;
+use crate::dmath::Det;
 
 /// `|n|^(4/3)` table for the `0..=8206` Huffman magnitudes (linbits reach 8206).
 /// Returned by reference so the per-line loop indexes it directly instead of
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "exhaustive: millions of powf calls")]
     fn band_scale_matches_powf_exactly() {
-        use crate::encode::dmath::Det;
+        use crate::dmath::Det;
         let pow2q = pow2_quarter_table();
         for global_gain in 0..=255i32 {
             for sub in 0..=7i32 {

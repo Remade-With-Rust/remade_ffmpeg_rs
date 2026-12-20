@@ -4,7 +4,7 @@
 //! hotspot (`lab::bricks::accel` → SIMD), but the scalar path is the reference the
 //! SIMD twin will be checked against.
 
-use super::dmath::Det;
+use crate::dmath::Det;
 use std::cell::RefCell;
 use std::f32::consts::PI;
 

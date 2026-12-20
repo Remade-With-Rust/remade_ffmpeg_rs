@@ -23,8 +23,8 @@
 
 use std::sync::OnceLock;
 
-use super::dmath::Det;
 use super::fft;
+use crate::dmath::{self, Det};
 use crate::frame::SFB_LONG;
 use crate::tables;
 
@@ -134,11 +134,11 @@ pub fn sum_of(values: &[f32], of: impl Fn(f32) -> f32) -> f32 {
 }
 
 fn bark(hz: f64) -> f64 {
-    7.0 * (hz / 650.0).dasinh()
+    7.0 * dmath::asinh(hz / 650.0)
 }
 
 fn hertz(z: f64) -> f64 {
-    650.0 * (z / 7.0).dsinh()
+    650.0 * dmath::sinh(z / 7.0)
 }
 
 impl Model {
@@ -256,7 +256,7 @@ impl Model {
         // band a step.
         let mut source = [0f32; MOST_BANDS];
         let mut up = [0f32; MOST_BANDS];
-        let full_scale = FULL_SCALE.dlog2();
+        let full_scale = dmath::log2f(FULL_SCALE);
         for (i, band) in self.bands.iter().enumerate() {
             let flatness = OCTAVE * (mean_logs[i] - means[i]);
             let tonal = (flatness * (-1.0 / 30.0)).clamp(0.0, 1.0);

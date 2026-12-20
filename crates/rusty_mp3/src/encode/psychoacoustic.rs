@@ -17,8 +17,8 @@ use std::sync::OnceLock;
 use crate::frame::{BlockType, SFB_LONG};
 use crate::tables;
 
-use super::dmath::Det;
 use super::fft;
+use crate::dmath::{atanf, log2f, Det};
 
 /// Psymodel FFT size (Q2). 1024-point, like LAME's long-block analysis.
 const N_FFT: usize = 1024;
@@ -104,7 +104,7 @@ fn hann() -> &'static [f32; N_FFT] {
 
 /// Zwicker's critical-band rate (Bark) for a frequency in Hz.
 fn bark(f: f32) -> f32 {
-    13.0 * (0.000_76 * f).datan() + 3.5 * (f / 7500.0).dpowf(2.0).datan()
+    13.0 * atanf(0.000_76 * f) + 3.5 * atanf((f / 7500.0).dpowf(2.0))
 }
 
 /// Schroeder's spreading function (dB) at a Bark distance `dz = bark_maskee −
@@ -351,7 +351,7 @@ pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
     let mut pe = 0f32;
     for b in 0..SFB_LONG {
         let lines = f32::from(sfb[b + 1] - sfb[b]);
-        pe += lines * (1.0 + energy[b] / thresholds[b]).dlog2().max(0.0);
+        pe += lines * log2f(1.0 + energy[b] / thresholds[b]).max(0.0);
     }
 
     PsyResult {
@@ -418,7 +418,7 @@ mod tests {
     /// **Masking-brick gate.** The cached band model must hold the EXACT values the
     /// Q3 loop used to compute inline (same f32 formulas) — so precomputing them
     /// leaves the thresholds, and thus the output, bit-identical.
-    use crate::encode::dmath::Det;
+    use crate::dmath::Det;
 
     #[test]
     fn band_model_matches_inline() {
