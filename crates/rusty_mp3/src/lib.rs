@@ -32,6 +32,10 @@ use std::collections::VecDeque;
 
 pub mod bitio;
 pub mod decode;
+// Copied maths functions, kept as close to the original as possible so that the
+// two can be compared: its own style, digits and conversions stay.
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
+mod dmath;
 pub mod encode;
 pub mod error;
 pub mod frame;

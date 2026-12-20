@@ -7,6 +7,33 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.5.0...rusty_mp3-v1.6.0) - 2026-12-20
+
+### Added
+
+- **The same bytes on every platform.** Encoding and decoding no longer use the
+  platform's maths library, so a given input gives the same MP3, and a given MP3 the
+  same samples, on every target. The functions are copied into the crate from the Rust
+  project's `libm`, and it still has no runtime dependencies. Encoder output differs
+  from 1.5.0's in the last bits; its PEAQ scores do not change.
+  Contributed by @ishubham21
+  ([#343](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/343)).
+
+### Changed
+
+- **CBR encoding streams.** With the bit reservoir (MPEG-1 up to 256 kbps) every frame
+  was held until `finish`, so memory grew with the input. `next_packet` now returns each
+  frame as soon as its bytes are final, as VBR already did. Contributed by @ishubham21.
+  - If you write packets out before calling `finish`, replace the first one with
+    `lame_tag_frame()` afterwards. It is a placeholder until then, and without the
+    final one players cannot trim the encoder's delay and padding.
+
+### Fixed
+
+- The encoder no longer reads `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`,
+  `MP3_SHORT_SHAPE`, `RFF_MP3_XRPOW`, `MP3_THR_CAP` or `MP3_SMR_DB` from the environment
+  unless it is built with the `env-tuning` feature. Contributed by @ishubham21.
+
 ## [1.5.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.4.0...rusty_mp3-v1.5.0) - 2026-12-19
 
 ### Changed
@@ -16,7 +43,8 @@ are in [`docs/history.md`](docs/history.md).
   of it in VBR. Its output changes for every setting; the speed does not.
   - A new masking model, aligned with the transform it serves.
   - Every band gets the same distance between its noise and what it hides.
-  - Mid and side are judged by both speakers, and used where they save bits.
+  - Mid and side are judged by both speakers, and used unless they need clearly more
+    bits than left and right.
   - Nothing is coded above a cutoff that follows the bitrate (17 kHz at 128 kbps).
 
   Thanks to @ishubham21, who showed how large the gap was and found the misaligned

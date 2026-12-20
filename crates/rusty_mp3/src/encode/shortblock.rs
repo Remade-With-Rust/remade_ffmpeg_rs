@@ -16,8 +16,8 @@ use crate::frame::{BlockType, GRANULE_LINES};
 use crate::header::FrameHeader;
 use crate::tables;
 
-use super::dmath::Det;
 use super::quantize::QuantizedGranule;
+use crate::dmath::Det;
 
 const MAX_UNCLIPPED: i32 = 8191;
 

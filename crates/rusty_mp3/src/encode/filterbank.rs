@@ -18,8 +18,8 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-use super::dmath::Det;
 use crate::decode::synth_window::SYNTH_D;
+use crate::dmath::Det;
 use crate::frame::{SUBBANDS, SUBBAND_LINES};
 
 /// Analysis window `C[i] = D[i] / 32` (ISO identity vs. the synthesis window).

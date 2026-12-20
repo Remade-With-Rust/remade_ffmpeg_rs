@@ -10,7 +10,7 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-use crate::encode::dmath::Det;
+use crate::dmath::Det;
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
 
 struct Kernels {

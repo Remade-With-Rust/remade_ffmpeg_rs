@@ -12,7 +12,7 @@ use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
 
 use super::scalefactors::ScaleFactors;
-use crate::encode::dmath::Det;
+use crate::dmath::Det;
 
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -28,7 +28,8 @@ fn is_table_v1() -> &'static [[f32; 7]; 2] {
             let v = if i == 6 {
                 1.0
             } else {
-                let f = (i as f64 * std::f64::consts::PI / 12.0).tan();
+                let angle = i as f64 * std::f64::consts::PI / 12.0;
+                let f = angle.dsin() / angle.dcos();
                 (f / (1.0 + f)) as f32
             };
             t[0][i] = v;

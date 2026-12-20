@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use crate::frame::{GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
 
 use super::synth_window::SYNTH_D;
-use crate::encode::dmath::Det;
+use crate::dmath::Det;
 
 /// Matrixing coefficients `N[i][k] = cos((16+i)·(2k+1)·π/64)`, 64×32. The dense
 /// reference — still the source of truth that [`matrixing_fast`] is gated against.

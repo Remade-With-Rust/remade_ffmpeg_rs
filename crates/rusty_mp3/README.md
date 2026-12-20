@@ -21,15 +21,16 @@ and II). No C, no FFI, and no runtime dependencies.
   Info/Xing tags.
 - **Good.** From 96 to 192 kbps stereo, the encoder is on average within 0.05 ODG of
   LAME by PEAQ, and its VBR scores higher ([results](#conformance-and-quality)).
-- **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
-  encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
-  native decoder, and encoding about 2× faster than LAME.
+- **Fast.** On one x86-64 core, decoding runs at about 900× real time and encoding
+  at about 130× real time, both measured on a PC in use. That is about 2.4× faster
+  than FFmpeg's native decoder and 3× faster than LAME.
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
   safe scalar reference that produces identical output, and the output buffers
   those kernels fill. The crate is fuzzed,
   and its tests pass under Miri and the Address, Thread and Memory sanitizers.
-- **Portable.** It builds for every Rust target. It uses AVX on x86-64 and NEON
-  on AArch64, and WebAssembly builds produce bit-identical output to native.
+- **Portable.** It builds for every Rust target, using AVX on x86-64 and NEON on
+  AArch64, and gives the same output on all of them: it brings its own maths
+  functions instead of calling the platform's.
 
 MP3's patents expired in 2017, so the format is royalty-free worldwide.
 
@@ -99,8 +100,12 @@ fn main() -> Result<(), Error> {
 
 PCM can be pushed as `f32` or `i16` slices, or directly as little-endian bytes
 with `push_pcm_f32le` / `push_pcm_s16le`, the layout of a WAV `data` chunk.
-The encoder converts its input in one pass and buffers at most one frame,
+The encoder converts its input in one pass and buffers at most a few frames,
 however much audio each call delivers.
+
+To write packets while encoding, drain `next_packet` after each push. The first
+packet is then a placeholder: once `finish` has run, write `lame_tag_frame()` over it,
+so that players can trim the encoder's delay and padding.
 
 To encode a complete buffer on several threads, call
 `encoder.encode_f32_parallel(&pcm, channels, rate, threads)` in place of the push,
@@ -133,7 +138,7 @@ implement, rusty_mp3 follows the standard and the ISO reference output.
 mean over 14 stereo clips of 10 seconds: music, speech, applause and a live
 recording, at 44.1 kHz. LAME is FFmpeg's `libmp3lame` at its defaults.
 
-| CBR | rusty_mp3 1.5.0 | LAME | rusty_mp3 1.4.0 |
+| CBR | rusty_mp3 1.6.0 | LAME | rusty_mp3 1.4.0 |
 |---|--:|--:|--:|
 | 64 kbps | −2.59 | −2.52 | −3.18 |
 | 96 kbps | −1.06 | −1.08 | −2.03 |
@@ -141,7 +146,7 @@ recording, at 44.1 kHz. LAME is FFmpeg's `libmp3lame` at its defaults.
 | 160 kbps | −0.17 | −0.16 | −1.29 |
 | 192 kbps | −0.06 | −0.01 | −0.99 |
 
-| VBR | rusty_mp3 1.5.0 | LAME |
+| VBR | rusty_mp3 1.6.0 | LAME |
 |---|--:|--:|
 | `-q 0` | +0.02 at 251 kbps | −0.04 at 238 kbps |
 | `-q 2` | −0.06 at 191 kbps | −0.09 at 189 kbps |
@@ -158,41 +163,36 @@ LAME is 0.15 ahead at 96. The method is in the
 ## Performance
 
 Measured on Linux (WSL2) on one core of an Intel Core i7-14650HX, against
-FFmpeg 8.0.1. All arms are pinned to the same core, run in rotating order for
-20 rounds, and report the time of their own codec work; the table gives
-medians. The input is real 44.1 kHz stereo music, looped.
+FFmpeg 8.0.1. All arms are pinned to the same core and run in rotating order for
+20 rounds; the table gives medians. rusty_mp3 reports the time of its codec work,
+FFmpeg its own run time, which includes reading the file. The input is real
+44.1 kHz stereo music, looped. Other programs were using the machine, so read the
+ratios rather than the absolute speeds.
 
-**Decode** (a 60-minute LAME 192 kbps CBR stream, output as interleaved f32):
+**Decode** (a 10-minute LAME 192 kbps CBR stream, output as interleaved f32):
 
 | Decoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.2.4 | 3.17 s | ~1,140× real time |
-| rusty_mp3 1.2.3 | 3.62 s | ~1,000× real time |
-| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 7.21 s | ~500× real time |
+| rusty_mp3 1.6.0 | 0.66 s | ~910× real time |
+| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 1.65 s | ~360× real time |
 
-1.2.4 is 1.12× faster than 1.2.3 (faster in 17 of 20 rounds). It is 2.0×
-faster than FFmpeg by best run, or 1.7× after subtracting the 0.6 s FFmpeg
-spends only demuxing the file (measured with `-c:a copy`).
+rusty_mp3 is 2.4× faster, by the median round and by best run, and was faster in all
+20 rounds. FFmpeg spends 0.09 s of its time only demuxing the file (measured with
+`-c:a copy`).
 
-**Encode** (a 10-minute track at 192 kbps CBR):
+**Encode** (2.5 minutes at 192 kbps CBR):
 
 | Encoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.2.4 | 3.95 s | ~155× real time |
-| rusty_mp3 1.2.2 | 5.66 s | ~108× real time |
-| LAME (FFmpeg `libmp3lame`, default settings) | 7.69 s | ~80× real time |
+| rusty_mp3 1.6.0 | 1.14 s | ~130× real time |
+| LAME (FFmpeg `libmp3lame`, default settings) | 3.71 s | ~40× real time |
 
-The encoder in 1.2.3 and later is 1.43× faster than 1.2.2 (19 of 20 rounds),
-with byte-identical output. It is about 2× faster than LAME (20 of 20 rounds),
-though LAME still scores higher on PEAQ: by up to 0.1 ODG at 160 kbps and
-above, and by more at lower bitrates (see the table above).
+rusty_mp3 is 3.4× faster by the median round and 3.1× by best run, and was faster in
+all 20 rounds.
 
-**1.3.0** is faster again, with byte-identical output: 1.37× at encoding (19 of
-20 rounds) and 1.13× at decoding (15 of 20) against 1.2.5, by the same method
-and on the same kind of input. The machine was shared during that run, so the
-tables above keep their earlier timings and only the round-by-round ratios are
-given here. Instruction counts, which do not depend on load, fall 18–27% for
-the encoder and 14–16% for the decoder.
+Against 1.5.0 the difference is too small for this method. Instruction counts, which
+do not depend on load, rise 0.6% for the encoder on a 10-second clip, and for the
+decoder by about 1.4 million, nearly all of it once, when its tables are built.
 
 **Encoding on several threads** (1.4.0, `encode_f32_parallel`, stereo music at
 128 kbps CBR, output identical to one thread), as a speedup over one thread:
@@ -207,9 +207,6 @@ the encoder and 14–16% for the decoder.
 These are from Windows on the same processor (8 performance and 8 efficiency
 cores): medians of 11 rounds, the lower of two runs, with about 17% of the
 machine in use by other programs.
-
-**1.5.0** encodes as fast as 1.4.0 (a median of 1.00× over 21 paired runs) with the
-new masking model and noise shaping.
 
 A two-stage threaded decoder, `decode_pipelined`, is also available for
 spreading one stream over two cores.
@@ -228,9 +225,10 @@ cargo feature (off by default) adds switches:
 - `MP3_ISA=scalar` forces the portable kernels.
 - `MP3_CENSUS=1` prints, when a decoder is dropped, how much of the decode each
   kernel arm took.
-- `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`, `MP3_SHORT_SHAPE` and
-  `RFF_MP3_XRPOW` change how the encoder uses the bit reservoir, shapes short
-  blocks and raises lines to the 3/4 power.
+- `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`, `MP3_SHORT_SHAPE`,
+  `RFF_MP3_XRPOW`, `MP3_THR_CAP` and `MP3_SMR_DB` change how the encoder uses the bit
+  reservoir, shapes short blocks, raises lines to the 3/4 power and sets masking
+  thresholds.
 
 ## Damaged input
 
@@ -339,6 +337,9 @@ permissively-licensed building blocks that work depends on.
 
 Apache-2.0. See the workspace
 [LICENSE](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/LICENSE).
+The maths functions in `src/dmath` come from the Rust project's `libm` crate, under the
+MIT licence in
+[`LICENSE-libm.txt`](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/blob/main/crates/rusty_mp3/LICENSE-libm.txt).
 
 ---
 

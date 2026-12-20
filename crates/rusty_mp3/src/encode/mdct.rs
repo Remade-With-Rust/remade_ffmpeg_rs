@@ -19,7 +19,7 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-use super::dmath::Det;
+use crate::dmath::Det;
 use crate::frame::{BlockType, GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
 
 /// Forward MDCT reconstruction constants (`N/4`): the decoder's IMDCT is

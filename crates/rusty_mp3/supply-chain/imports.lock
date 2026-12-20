@@ -6,12 +6,6 @@ version = "0.2.192"
 when = "2026-12-20"
 trusted-publisher = "github:rust-lang/libc"
 
-[[publisher.libm]]
-version = "0.2.16"
-when = "2026-01-24"
-user-id = 55123
-user-login = "rust-lang-owner"
-
 [[publisher.portable-atomic]]
 version = "1.15.0"
 when = "2026-08-09"
