@@ -23,8 +23,9 @@ Measured on an RTX 4060 Laptop, driver 616.64, encoding 2560x1600 H.264 with NVE
 
 What to know:
 
-- **It persists** in the driver's profiles for this executable, keyed by its full path, after the
-  program exits. `remove()` takes it out; call it from your uninstaller.
+- **It persists** in the driver's profiles for this executable's file name, after the program
+  exits; every program of that name gets it. (NVIDIA recommends keying by full path, but on driver
+  616.64 a full-path profile did not change the power state; the file name did.) `remove()` takes it out; call it from your uninstaller.
 - **It takes effect at launch.** Call it at startup, before the first encoder or decoder session.
 - **Mains power only.** On battery it does nothing and removes nothing (`Outcome::OnBattery`).
 - **The user's choice wins.** A power mode set for this program in the NVIDIA control panel stays.

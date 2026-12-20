@@ -5,9 +5,10 @@
 
 #[test]
 #[ignore = "writes NVIDIA driver settings"]
-fn a_profile_for_one_path_is_written_once_and_removed() {
+fn a_profile_for_one_name_is_written_once_and_removed() {
     let exe = std::env::temp_dir().join(format!("rusty_nvpower_test_{}.exe", std::process::id()));
     let other = exe.with_file_name("rusty_nvpower_test_other.exe");
+    let same_name_elsewhere = std::path::Path::new("D:/elsewhere").join(exe.file_name().unwrap());
     assert_eq!(rusty_nvpower::status_for(&exe), Ok(None));
     assert_eq!(
         rusty_nvpower::apply_for(&exe),
@@ -24,7 +25,12 @@ fn a_profile_for_one_path_is_written_once_and_removed() {
     assert_eq!(
         rusty_nvpower::status_for(&other),
         Ok(None),
-        "another path is not touched"
+        "another name is not touched"
+    );
+    assert_eq!(
+        rusty_nvpower::status_for(&same_name_elsewhere),
+        Ok(Some(rusty_nvpower::PowerMode::PreferMaximum)),
+        "keyed by the file name"
     );
     assert_eq!(rusty_nvpower::remove_for(&exe), Ok(true));
     assert_eq!(rusty_nvpower::status_for(&exe), Ok(None));

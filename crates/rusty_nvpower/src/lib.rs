@@ -12,7 +12,8 @@
 //! for about 15 W more (19.7 W against 4.9 W in that test).
 //!
 //! - **It persists.** The setting is stored in the driver's profiles for this
-//!   executable, as the control panel would store it, and stays after the
+//!   executable's file name (so for every program of that name), as the
+//!   control panel would store it, and stays after the
 //!   program exits. [`remove`] takes it out again; call it from an uninstaller.
 //! - **It takes effect at launch.** Call it before the first encoder or
 //!   decoder session; a session already running may not see it.

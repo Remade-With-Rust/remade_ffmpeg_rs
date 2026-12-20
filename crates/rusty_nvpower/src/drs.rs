@@ -240,9 +240,8 @@ impl Nvapi {
         })
     }
 
-    /// The profile whose entry names exactly this path, and whether this crate
-    /// made it. A profile that only matches the file name is not this
-    /// program's alone, and is treated as absent.
+    /// The profile whose application entry is exactly this name, and whether
+    /// this crate made it.
     fn find(&self, path: &str) -> Result<Option<(Handle, bool)>, Error> {
         let name = wide(path);
         let mut profile: Handle = core::ptr::null_mut();
@@ -256,7 +255,7 @@ impl Nvapi {
             NVAPI_EXECUTABLE_NOT_FOUND | NVAPI_PROFILE_NOT_FOUND => return Ok(None),
             s => check("NvAPI_DRS_FindApplicationByName", s)?,
         }
-        // The driver stores the path in its own form: lower case, `/`.
+        // The driver stores names in its own form: lower case, `/` in paths.
         let same = |p: &str| p.replace('\\', "/").to_lowercase();
         if same(&narrow(&app.name)) != same(path) {
             return Ok(None);
@@ -305,9 +304,15 @@ impl Drop for Nvapi {
     }
 }
 
+/// The name the profile is keyed by: the executable's file name.
+///
+/// NVIDIA recommends the full path, and the driver accepts and stores one,
+/// but measured on driver 616.64 a profile keyed by the full path did not
+/// change the power state (starfire's test, 2026-12-20), while one keyed by
+/// the file name did. Every program with this file name gets the setting.
 fn key(executable: &Path) -> Result<String, Error> {
-    let path = std::path::absolute(executable).map_err(|_| Error::NoExecutable)?;
-    path.to_str().map(str::to_owned).ok_or(Error::NoExecutable)
+    let name = executable.file_name().ok_or(Error::NoExecutable)?;
+    name.to_str().map(str::to_owned).ok_or(Error::NoExecutable)
 }
 
 pub(crate) fn apply(executable: &Path) -> Result<Outcome, Error> {
