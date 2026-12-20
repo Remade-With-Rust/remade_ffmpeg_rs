@@ -1163,6 +1163,11 @@ pub struct Mp3EncoderConfig {
     pub vbr_quality: Option<f32>,
 }
 
+/// The target bitrate of each VBR quality level, `-q 0` to `-q 9`.
+pub(crate) const VBR_KBPS: [f32; 10] = [
+    245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
+];
+
 /// Map an ffmpeg/LAME-style VBR quality index (`-q:a`, 0 = best … 9 = smallest)
 /// to the peak-NMR target [`Mp3EncoderConfig::vbr_quality`] expects.
 #[must_use]
@@ -1177,9 +1182,7 @@ pub fn vbr_quality_index(q: f32) -> f32 {
     //
     // The ladder tracks LAME's own V0..V9 average rates, so `-q:a N` lands near
     // where users expect it to.
-    const KBPS: [f32; 10] = [
-        245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
-    ];
+    const KBPS: [f32; 10] = VBR_KBPS;
     let q = q.clamp(0.0, 9.0);
     let lo = q.floor() as usize;
     let hi = (lo + 1).min(9);
@@ -1250,7 +1253,23 @@ pub struct Mp3Encoder {
     resv_lookahead: bool,
     resv_frames_pcm: Vec<(FrameHeader, Vec<Vec<f32>>)>,
     assembler: encode::bitstream::Assembler,
+    vbr_banked: usize,
     eof: bool,
+}
+
+/// An encoder tuning variable from the environment, in `env-tuning` builds only.
+/// A default build never reads the environment, so a variable set in production
+/// cannot change the output.
+pub(crate) fn tuning(name: &str) -> std::result::Result<String, std::env::VarError> {
+    #[cfg(feature = "env-tuning")]
+    {
+        std::env::var(name)
+    }
+    #[cfg(not(feature = "env-tuning"))]
+    {
+        let _ = name;
+        Err(std::env::VarError::NotPresent)
+    }
 }
 
 /// Snap a requested bitrate (kbps) to the nearest valid Layer III value for the
@@ -1463,10 +1482,10 @@ impl Mp3Encoder {
             // −0.97→−0.13; +0.5–0.85 ODG across 96–256k, at parity with LAME. (It was
             // gated OFF and mis-judged "does nothing" by prom_qual001 — but that verdict
             // was measured on the SILENT encoder, before the s16-format fix.)
-            // ⚠ 320 kbps EXCLUDED: the reservoir assembly produces valid-but-garbled
-            // frames at the top bitrate (guitar@320k −0.85→−3.31) and the reservoir
-            // barely helps there anyway (little cross-frame headroom to redistribute).
-            // Known follow-up bug. `MP3_RESERVOIR=0` forces it off for A/B.
+            // 320 kbps codes without it: re-measured on 8 clips of music, narration
+            // and speech (2026-12-20), the reservoir there changes neither PEAQ nor
+            // ViSQOL and decodes cleanly, so it is left off. `MP3_RESERVOIR` overrides
+            // it in `env-tuning` builds.
             // ⚠ MPEG-1 (V1) ONLY: the assembler hardcodes the 9-bit `main_data_begin`
             // (MAX_BEGIN=511); MPEG-2/2.5 use an 8-bit field (max 255) + 1 granule/frame,
             // so the reservoir would corrupt LSF streams. V2/2.5 keep the fixed path.
@@ -1474,13 +1493,13 @@ impl Mp3Encoder {
             let is_v1 = self.header.as_ref().unwrap().version == crate::header::MpegVersion::V1;
             self.reservoir = self.quality.is_none()
                 && is_v1
-                && match std::env::var("MP3_RESERVOIR") {
+                && match crate::tuning("MP3_RESERVOIR") {
                     Ok(v) => v != "0",              // explicit override (still V1/CBR only)
                     Err(_) => self.cbr_kbps <= 256, // default: on for common bitrates
                 };
             // gain 0.2 = the swept corpus optimum (mean ODG +0.029 vs flat, no clip
             // regressed); MP3_RESV_GAIN overrides (0 ⇒ flat, for the neutrality check).
-            self.resv_gain = std::env::var("MP3_RESV_GAIN")
+            self.resv_gain = crate::tuning("MP3_RESV_GAIN")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.2);
@@ -1489,7 +1508,7 @@ impl Mp3Encoder {
             // lookahead on the dynamic clip (vocal@128 −0.156 vs −0.205) — the 511 B
             // bank is a short-term smoother, so a LOCAL demand signal fits it better;
             // and causal is streaming-friendly (no full-file PCM buffer). See tune-quality.
-            self.resv_lookahead = std::env::var("MP3_RESV_LOOKAHEAD").is_ok_and(|v| v != "0");
+            self.resv_lookahead = crate::tuning("MP3_RESV_LOOKAHEAD").is_ok_and(|v| v != "0");
         }
         // Cannot fail: the block above either found `Some` or assigned it (an
         // unsupported rate returns `Err` from `encoder_header` before this).
@@ -1523,6 +1542,13 @@ impl Mp3Encoder {
     /// Pull the next encoded MP3 packet: one frame (the first is the Info/Xing
     /// tag frame -- see the type docs). `Err(Again)` = feed more PCM;
     /// `Err(Eof)` = finished and fully drained.
+    ///
+    /// Packets leave as soon as their bytes are final, before [`finish`](Self::finish)
+    /// for VBR and for CBR with the bit reservoir alike. The first packet is then a
+    /// placeholder tag: a caller that wants gapless playback writes
+    /// [`lame_tag_frame`](Self::lame_tag_frame) over packet 0 once `finish` has run,
+    /// as FFmpeg's mp3 muxer does. Without that, decoders keep the encoder delay and
+    /// padding.
     ///
     /// # Errors
     /// [`Error::Again`] when more PCM is needed; [`Error::Eof`] once
@@ -1614,6 +1640,13 @@ impl Mp3Encoder {
                 out
             };
             for frame in assembled {
+                self.emit(frame);
+            }
+        }
+        if !self.reservoir {
+            let mut out = Vec::new();
+            self.assembler.finish(&mut |f| out.push(f));
+            for frame in out {
                 self.emit(frame);
             }
         }
@@ -1792,6 +1825,33 @@ impl Mp3Encoder {
                         queue.push_back(f);
                     });
                 }
+            } else if let (Some(quality), header::MpegVersion::V1) = (self.quality, header.version)
+            {
+                let (mut h, si, data) = self.state.encode_frame_vbr(&header, block, quality);
+                h.bitrate_kbps = tables::BITRATE_V1_L3[1..15]
+                    .iter()
+                    .copied()
+                    .find(|&kbps| {
+                        let mut at = h.clone();
+                        at.bitrate_kbps = kbps;
+                        encode::bitstream::region_capacity(&at) + self.vbr_banked >= data.len()
+                    })
+                    .unwrap_or(320);
+                let room = encode::bitstream::region_capacity(&h);
+                self.vbr_banked = (self.vbr_banked + room).saturating_sub(data.len()).min(511);
+                let (assembler, queue, stats, placeholder) = (
+                    &mut self.assembler,
+                    &mut self.queue,
+                    &mut self.tag_stats,
+                    &mut self.tag_placeholder,
+                );
+                assembler.push(h, si, &data, &mut |f| {
+                    if let Some(stats) = stats.as_mut() {
+                        stats.add_frame(&f);
+                    }
+                    queue.extend(placeholder.take());
+                    queue.push_back(f);
+                });
             } else if let Ok(bytes) = self.state.encode_frame(&header, block, self.quality) {
                 // Not `emit`: `block` still borrows the staging buffers.
                 if let Some(stats) = self.tag_stats.as_mut() {

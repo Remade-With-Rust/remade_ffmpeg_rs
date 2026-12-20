@@ -35,7 +35,7 @@ const SMR_OFFSET_DB: f32 = 3.0;
 fn thr_cap_scale() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("MP3_THR_CAP")
+        crate::tuning("MP3_THR_CAP")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0)
@@ -62,7 +62,7 @@ fn smr_linear() -> f32 {
 fn smr_offset_db() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("MP3_SMR_DB")
+        crate::tuning("MP3_SMR_DB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(SMR_OFFSET_DB)

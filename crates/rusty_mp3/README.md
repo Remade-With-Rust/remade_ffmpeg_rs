@@ -19,7 +19,7 @@ and II). No C, no FFI, and no runtime dependencies.
   `Mp3Encoder::with_stereo_mode`), a psychoacoustic model, transient block
   switching, per-band noise shaping, the bit reservoir, and gapless LAME-style
   Info/Xing tags.
-- **Good.** From 96 to 256 kbps stereo, the encoder is on average within 0.05 ODG of
+- **Good.** From 96 to 192 kbps stereo, the encoder is on average within 0.05 ODG of
   LAME by PEAQ, and its VBR scores higher ([results](#conformance-and-quality)).
 - **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
   encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
@@ -224,9 +224,13 @@ spreading one stream over two cores.
 | Any other Rust target | Portable | Supported |
 
 A release build never reads the environment. For A/B testing, the `env-tuning`
-cargo feature (off by default) adds two switches: `MP3_ISA=scalar` forces the
-portable kernels, and `MP3_CENSUS=1` prints, when a decoder is dropped, how
-much of the decode each kernel arm took.
+cargo feature (off by default) adds switches:
+- `MP3_ISA=scalar` forces the portable kernels.
+- `MP3_CENSUS=1` prints, when a decoder is dropped, how much of the decode each
+  kernel arm took.
+- `MP3_RESERVOIR`, `MP3_RESV_GAIN`, `MP3_RESV_LOOKAHEAD`, `MP3_SHORT_SHAPE` and
+  `RFF_MP3_XRPOW` change how the encoder uses the bit reservoir, shapes short
+  blocks and raises lines to the 3/4 power.
 
 ## Damaged input
 
