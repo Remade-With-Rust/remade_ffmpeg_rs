@@ -478,6 +478,52 @@ unsafe fn quantize_lines_neon(
     }
 }
 
+/// wasm `simd128` twin of [`quantize_lines_neon`]: f64x2, the same clamp, `+0.5`
+/// and truncation (`i32x4_trunc_sat_f64x2_zero`, in range after the clamp), sign
+/// via `(m ^ mask) - mask`. BIT-identical.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; every access is bounded inside.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn quantize_lines_wasm(
+    off: &[u16; 23],
+    steps: &[f64; 22],
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    out: &mut [i32; GRANULE_LINES],
+) {
+    use std::arch::wasm32::*;
+    let (bias, zero, max, half) = (
+        f64x2_splat(QUANT_BIAS),
+        f64x2_splat(0.0),
+        f64x2_splat(f64::from(MAX_LEVEL)),
+        f64x2_splat(0.5),
+    );
+    for b in 0..22 {
+        let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
+        let vstep = f64x2_splat(steps[b]);
+        let mut i = lo;
+        while i + 2 <= hi {
+            // SAFETY: `i + 2 <= hi <= GRANULE_LINES` keeps both lanes inside `xrp`.
+            let p = f64x2_mul(unsafe { v128_load(xrp.as_ptr().add(i).cast()) }, vstep);
+            let c = f64x2_min(f64x2_max(f64x2_sub(p, bias), zero), max);
+            let mag = i32x4_trunc_sat_f64x2_zero(f64x2_add(c, half));
+            let x = f32x4(freq[i], freq[i + 1], 0.0, 0.0);
+            let neg = f32x4_lt(x, f32x4_splat(0.0));
+            let q = i32x4_sub(v128_xor(mag, neg), neg);
+            out[i] = i32x4_extract_lane::<0>(q);
+            out[i + 1] = i32x4_extract_lane::<1>(q);
+            i += 2;
+        }
+        let step = steps[b];
+        while i < hi {
+            let mag = level_from(xrp[i] * step);
+            out[i] = if freq[i] < 0.0 { -mag } else { mag };
+            i += 1;
+        }
+    }
+}
+
 /// This arch's quantizer twin (AVX / NEON / scalar).
 ///
 /// # Safety
@@ -500,8 +546,17 @@ unsafe fn quantize_lines_simd(
     unsafe {
         quantize_lines_neon(off, steps, freq, xrp, out)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    quantize_lines_scalar(off, steps, freq, xrp, out)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: forwards this fn's contract (`simd128` is enabled).
+    unsafe {
+        quantize_lines_wasm(off, steps, freq, xrp, out);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    quantize_lines_scalar(off, steps, freq, xrp, out);
 }
 
 /// Re-quantize ONE band in place, leaving every other line untouched.
@@ -921,6 +976,67 @@ unsafe fn error_sum_neon(
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + rest
 }
 
+/// wasm `simd128` twin of [`error_sum_neon`]: the four sums as two f64x2 halves,
+/// the table read one by one -- bit-identical.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here. All loads are from `chunks_exact(4)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn error_sum_wasm(
+    freq: &[f32],
+    xrp: &[f64],
+    step: f64,
+    scale: f64,
+    levels: &[f64; MAX_LEVEL as usize + 1],
+) -> f64 {
+    use std::arch::wasm32::*;
+    let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
+    let (rest_x, rest_p) = (x4.remainder(), p4.remainder());
+    let (vstep, vscale) = (f64x2_splat(step), f64x2_splat(scale));
+    let (bias, zero, max, half) = (
+        f64x2_splat(QUANT_BIAS),
+        f64x2_splat(0.0),
+        f64x2_splat(f64::from(MAX_LEVEL)),
+        f64x2_splat(0.5),
+    );
+    let at = |i: i32| levels[(i as usize).min(MAX_LEVEL as usize)];
+    let value = |p: v128| {
+        let m = f64x2_sub(f64x2_mul(p, vstep), bias);
+        let l = i32x4_trunc_sat_f64x2_zero(f64x2_add(f64x2_min(f64x2_max(m, zero), max), half));
+        f64x2(
+            at(i32x4_extract_lane::<0>(l)),
+            at(i32x4_extract_lane::<1>(l)),
+        )
+    };
+    let (mut lo, mut hi) = (f64x2_splat(0.0), f64x2_splat(0.0));
+    for (x, p) in x4.zip(p4) {
+        // SAFETY: both chunks are four long.
+        let (x, pa, pb) = unsafe {
+            (
+                f32x4_abs(v128_load(x.as_ptr().cast())),
+                v128_load(p.as_ptr().cast()),
+                v128_load(p.as_ptr().add(2).cast()),
+            )
+        };
+        let (xa, xb) = (
+            f64x2_promote_low_f32x4(x),
+            f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(x, x)),
+        );
+        let da = f64x2_sub(xa, f64x2_mul(value(pa), vscale));
+        let db = f64x2_sub(xb, f64x2_mul(value(pb), vscale));
+        lo = f64x2_add(lo, f64x2_mul(da, da));
+        hi = f64x2_add(hi, f64x2_mul(db, db));
+    }
+    let lanes = [
+        f64x2_extract_lane::<0>(lo),
+        f64x2_extract_lane::<1>(lo),
+        f64x2_extract_lane::<0>(hi),
+        f64x2_extract_lane::<1>(hi),
+    ];
+    let rest = error_sum_scalar(rest_x, rest_p, step, scale, levels);
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + rest
+}
+
 /// [`error_sum_scalar`] by this CPU's kernel.
 #[inline]
 fn error_sum(
@@ -939,6 +1055,11 @@ fn error_sum(
     if crate::decode::isa::use_simd() {
         // SAFETY: NEON is baseline on AArch64.
         return unsafe { error_sum_neon(freq, xrp, step, scale, levels) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::decode::isa::use_simd() {
+        // SAFETY: `simd128` is enabled.
+        return unsafe { error_sum_wasm(freq, xrp, step, scale, levels) };
     }
     error_sum_scalar(freq, xrp, step, scale, levels)
 }

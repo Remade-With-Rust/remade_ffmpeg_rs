@@ -242,6 +242,63 @@ unsafe fn matrix_neon(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> 
     s
 }
 
+/// wasm `simd128` twin of [`fold_neon`]: the same lanes and order -- bit-identical.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; `head` is masked inside.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn fold_wasm(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64] {
+    use std::arch::wasm32::*;
+    let head = head & !31;
+    let mut acc = [f32x4_splat(0.0); 16];
+    for j in 0..8 {
+        for h in 0..2 {
+            let at = (head + 32 * h + 64 * j) & 511;
+            for q in 0..8 {
+                // SAFETY: as in `fold_neon`: both 4-float runs end inside 512.
+                let (cv, xv) = unsafe {
+                    (
+                        v128_load(c.as_ptr().add(32 * h + 64 * j + 4 * q).cast()),
+                        v128_load(fifo.as_ptr().add(at + 4 * q).cast()),
+                    )
+                };
+                let a = &mut acc[8 * h + q];
+                *a = f32x4_add(*a, f32x4_mul(cv, xv));
+            }
+        }
+    }
+    let mut y = [0f32; 64];
+    for (v, a) in acc.iter().enumerate() {
+        // SAFETY: `y` is `[f32; 64]`; `4 * v + 4 <= 64` for `v < 16`.
+        unsafe { v128_store(y.as_mut_ptr().add(4 * v).cast(), *a) };
+    }
+    y
+}
+
+/// wasm `simd128` twin of [`matrix_neon`] -- bit-identical.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; fixed-size arrays only.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn matrix_wasm(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> [f32; SUBBANDS] {
+    use std::arch::wasm32::*;
+    let mut acc = [f32x4_splat(0.0); 8];
+    for (i, row) in mt.iter().enumerate() {
+        let x = f32x4_splat(y[i]);
+        for (v, a) in acc.iter_mut().enumerate() {
+            // SAFETY: `row` is `[f32; 32]`; `4 * v + 4 <= 32` for `v < 8`.
+            let r = unsafe { v128_load(row.as_ptr().add(4 * v).cast()) };
+            *a = f32x4_add(*a, f32x4_mul(r, x));
+        }
+    }
+    let mut s = [0f32; SUBBANDS];
+    for (v, a) in acc.iter().enumerate() {
+        // SAFETY: `s` is `[f32; 32]`; `4 * v + 4 <= 32` for `v < 8`.
+        unsafe { v128_store(s.as_mut_ptr().add(4 * v).cast(), *a) };
+    }
+    s
+}
+
 /// This arch's fold twin (AVX / NEON / scalar).
 ///
 /// # Safety
@@ -259,7 +316,16 @@ unsafe fn fold_simd(c: &[f32; 512], fifo: &[f32; 512], head: usize) -> [f32; 64]
     unsafe {
         fold_neon(c, fifo, head)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: forwards this fn's contract (`simd128` is enabled).
+    unsafe {
+        fold_wasm(c, fifo, head)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     fold_scalar(c, fifo, head)
 }
 
@@ -279,7 +345,16 @@ unsafe fn matrix_simd(mt: &[[f32; SUBBANDS]; SUBBANDS], y: &[f32; SUBBANDS]) -> 
     unsafe {
         matrix_neon(mt, y)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: forwards this fn's contract (`simd128` is enabled).
+    unsafe {
+        matrix_wasm(mt, y)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     matrix_scalar(matrix(), y)
 }
 
