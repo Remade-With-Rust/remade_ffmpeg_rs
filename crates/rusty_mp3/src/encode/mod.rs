@@ -273,6 +273,14 @@ const VBR_DISTANCE: [f32; 10] = [
     -70.0, -58.0, -40.0, -32.0, -25.0, -14.0, -2.0, 10.0, 20.0, 30.0,
 ];
 
+/// Whether VBR shapes each granule at the quality level's distance and sizes
+/// each frame to fit: MPEG-1 at 44.1 and 48 kHz. Elsewhere VBR fills a budget
+/// at the target rate, as 1.5.0 did: MPEG-2 and 2.5 can't shape per band, and
+/// at 32 kHz speech measured worse than at that budget.
+pub(crate) fn sizes_vbr_frames(header: &FrameHeader) -> bool {
+    header.version == crate::header::MpegVersion::V1 && header.sample_rate >= 44_100
+}
+
 fn vbr_distance(target_kbps: f32) -> i32 {
     let ladder = crate::VBR_KBPS;
     let q = match ladder
@@ -768,13 +776,12 @@ impl Mp3Encode {
             // 320 kbps at 32 kHz, mono >= 128 kbps at 16 kHz) budgeted ~4500-5700
             // bits per granule, the length wrapped when serialized, and the stream
             // decoded to noise.
-            let per_gran =
-                if quality.is_some() && fheader.version == crate::header::MpegVersion::V1 {
-                    budget / n_units
-                } else {
-                    (due as usize).min(budget).saturating_sub(main.bit_len())
-                }
-                .min(MAX_GRANULE_BITS);
+            let per_gran = if quality.is_some() && sizes_vbr_frames(&fheader) {
+                budget / n_units
+            } else {
+                (due as usize).min(budget).saturating_sub(main.bit_len())
+            }
+            .min(MAX_GRANULE_BITS);
             let quant = prof::time(&prof::QUANT, || {
                 if bt == BlockType::Short {
                     prof::N_SHORT.fetch_add(1, Relaxed);
@@ -790,7 +797,7 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    match quality.filter(|_| fheader.version == crate::header::MpegVersion::V1) {
+                    match quality.filter(|_| sizes_vbr_frames(&fheader)) {
                         Some(target_kbps) => quantize::loops_from(
                             &fheader,
                             freq,

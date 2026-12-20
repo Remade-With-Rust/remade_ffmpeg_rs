@@ -1829,7 +1829,7 @@ impl Mp3Encoder {
                         queue.push_back(f);
                     });
                 }
-            } else if let (Some(quality), header::MpegVersion::V1) = (self.quality, header.version)
+            } else if let Some(quality) = self.quality.filter(|_| encode::sizes_vbr_frames(&header))
             {
                 let (mut h, si, data) = self.state.encode_frame_vbr(&header, block, quality);
                 h.bitrate_kbps = tables::BITRATE_V1_L3[1..15]
