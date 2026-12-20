@@ -383,14 +383,20 @@ impl Session {
     fn check(&self, call: &'static str, status: NVENCSTATUS) -> Result<(), Error> {
         let status = Status(status);
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(Error::Driver {
-                call,
-                status,
-                detail: self.last_error_string().unwrap_or_default(),
-            })
+            return Ok(());
         }
+        // A lost device is the cause, whatever the driver calls it.
+        #[cfg(target_os = "windows")]
+        if let Device::D3d11(device) = &self.device {
+            if let Some(lost) = device.lost() {
+                return Err(lost);
+            }
+        }
+        Err(Error::Driver {
+            call,
+            status,
+            detail: self.last_error_string().unwrap_or_default(),
+        })
     }
 
     /// Runs one of the driver's "count, then fill an array" query pairs.

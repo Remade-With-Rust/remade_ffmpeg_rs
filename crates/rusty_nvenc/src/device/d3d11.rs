@@ -73,9 +73,13 @@ mod slot {
     pub const DXGI_DEVICE_GET_ADAPTER: usize = 7;
     pub const DEVICE_CREATE_TEXTURE_2D: usize = 5;
     pub const DEVICE_GET_CREATION_FLAGS: usize = 38;
+    pub const DEVICE_GET_REMOVED_REASON: usize = 39;
     pub const DEVICE_GET_IMMEDIATE_CONTEXT: usize = 40;
     pub const CONTEXT_COPY_RESOURCE: usize = 47;
     pub const CONTEXT_UPDATE_SUBRESOURCE: usize = 48;
+    pub const CONTEXT_FLUSH: usize = 111;
+    #[cfg(test)]
+    pub const CONTEXT_GET_TYPE: usize = 112;
     pub const TEXTURE_GET_DEVICE: usize = 3;
     pub const TEXTURE_GET_DESC: usize = 10;
 }
@@ -418,6 +422,20 @@ impl D3d11Device {
         Ok(desc.vendor_id)
     }
 
+    /// The error to report if the device is lost (GPU reset, driver restart),
+    /// after which every call on it fails.
+    pub(crate) fn lost(&self) -> Option<Error> {
+        // SAFETY: a live `ID3D11Device`.
+        let code = unsafe {
+            com!(
+                self.device,
+                slot::DEVICE_GET_REMOVED_REASON,
+                fn() -> Hresult,
+            )
+        };
+        check("ID3D11Device::GetDeviceRemovedReason", code).err()
+    }
+
     /// [`Error::NotNvidia`] unless the device is on an NVIDIA GPU.
     pub(crate) fn require_nvidia(&self) -> Result<(), Error> {
         match self.vendor()? {
@@ -430,6 +448,19 @@ impl D3d11Device {
     #[must_use]
     pub fn as_raw(&self) -> *mut c_void {
         self.device.0.as_ptr()
+    }
+
+    /// Sends the GPU work queued on the immediate context on its way
+    /// (`ID3D11DeviceContext::Flush`), without waiting for it.
+    ///
+    /// Direct3D holds work back to send it in batches. A
+    /// [`D3d11Texture::write`] or [`D3d11Texture::copy_from`] may therefore not
+    /// start until something needs its result, which is the encoder: the copy
+    /// then counts towards that call, however early it was made. If there is
+    /// time between filling a texture and encoding it, flush in between.
+    pub fn flush(&self) {
+        // SAFETY: the live immediate context of the live device.
+        unsafe { com!(self.context, slot::CONTEXT_FLUSH, fn() -> (),) };
     }
 
     /// Creates a texture the encoder can read, zeroed (for NV12 and P010 that
@@ -598,6 +629,7 @@ impl D3d11Texture {
     ///
     /// A capture API lends its texture for a short time only; copying it into
     /// a texture of your own costs far less than taking it through the CPU.
+    /// The copy may wait in Direct3D's queue: see [`D3d11Device::flush`].
     ///
     /// # Errors
     ///
@@ -626,7 +658,8 @@ impl D3d11Texture {
         Ok(())
     }
 
-    /// Copies a frame from CPU memory into the texture.
+    /// Copies a frame from CPU memory into the texture. Its last step, on the
+    /// GPU, may wait in Direct3D's queue: see [`D3d11Device::flush`].
     ///
     /// `pitch` is the distance between rows in bytes. NV12 and P010 are the
     /// luma rows and then, at the same pitch, half as many rows of chroma
@@ -792,6 +825,12 @@ mod tests {
                 .expect("texture"),
         )
         .expect("copy");
+        again.flush();
+        assert_eq!(again.lost(), None);
+        // SAFETY: a live context. `GetType` follows `Flush` in the vtable and
+        // is 0 for an immediate context: a check on the position of both.
+        let kind = unsafe { com!(again.context, slot::CONTEXT_GET_TYPE, fn() -> u32,) };
+        assert_eq!(kind, 0);
         // SAFETY: null is allowed and refused.
         assert!(unsafe { D3d11Device::from_raw(core::ptr::null_mut()) }.is_err());
     }

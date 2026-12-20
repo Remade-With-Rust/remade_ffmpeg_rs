@@ -2652,10 +2652,10 @@ fn reconfigure_changes_the_bitrate_in_place() {
     println!("20 frames before: {before} bytes, after: {after} bytes");
     assert!(after > 2 * before, "before {before}, after {after}");
 
-    // A constant QP is not a reconfiguration this method makes, and a bad
-    // bitrate is refused before the driver sees it; the encoder goes on.
+    // A QP the codec does not have and a bad bitrate are refused before the
+    // driver sees them; the encoder goes on.
     assert!(matches!(
-        encoder.reconfigure(RateControl::const_qp(30)),
+        encoder.reconfigure(RateControl::const_qp(52)),
         Err(Error::InvalidConfig { .. })
     ));
     assert!(matches!(
@@ -2671,6 +2671,86 @@ fn reconfigure_changes_the_bitrate_in_place() {
         encoder.reconfigure(RateControl::cbr(1_000_000)),
         Err(Error::InvalidCall { .. })
     ));
+}
+
+/// A constant QP changes in place too, and lands exactly on the next frame:
+/// the pictures report the new QP, and the stream still decodes.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn reconfigure_changes_a_constant_qp_in_place() {
+    let source = clip(40);
+    for mut config in [config(), hevc_config()] {
+        config.gop_length = Some(Config::INFINITE_GOP);
+        config.output_delay = Some(0);
+        config.rate_control = RateControl::const_qp(20);
+        let mut encoder = Encoder::new(&config).expect("encoder");
+        let mut sizes = Vec::new();
+        for (i, data) in source.iter().enumerate() {
+            if i == 20 {
+                encoder
+                    .reconfigure(RateControl::const_qp(38))
+                    .expect("reconfigure");
+            }
+            let p = encoder
+                .encode(&frame_of(data, i as u64))
+                .expect("encode")
+                .expect("packet");
+            assert_eq!(p.keyframe, i == 0, "frame {i}: no keyframe at the switch");
+            assert_eq!(p.average_qp, if i < 20 { 20 } else { 38 }, "frame {i}");
+            sizes.push(p.data.len());
+        }
+        let (before, after) = (sizes[19], sizes[20]);
+        println!(
+            "{}: {before} bytes at QP 20, {after} at QP 38",
+            config.codec
+        );
+        assert!(after < before / 2, "{before} then {after}");
+    }
+}
+
+/// The watched encoder: the same stream as the plain one, and a stuck encode
+/// that ends in a timeout, after which nothing waits.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn a_watched_encoder_gives_the_same_stream() {
+    use std::time::Duration;
+    let source = clip(30);
+    let limit = Duration::from_secs(10);
+    let mut c = config();
+    c.b_frames = Some(2);
+    let want = encode_any(&mut Encoder::new(&c).expect("encoder"), &source).expect("encode");
+    let mut e = rusty_nvenc::WatchedEncoder::new(&c, limit).expect("watched");
+    let mut got = Vec::new();
+    for (i, data) in source.iter().enumerate() {
+        got.extend(e.encode(&frame_of(data, 100 + i as u64)).expect("encode"));
+    }
+    e.finish().expect("finish");
+    while let Some(p) = e.receive_packet().expect("packet") {
+        got.push(p);
+    }
+    assert_eq!(got, want);
+
+    #[cfg(feature = "fault-injection")]
+    {
+        let mut c = config();
+        c.output_delay = Some(0);
+        c.fault = Some(rusty_nvenc::Fault::StuckEncode(3));
+        let mut e = rusty_nvenc::WatchedEncoder::new(&c, limit).expect("watched");
+        e.set_limit(Duration::from_millis(200));
+        for data in &source[..3] {
+            assert!(e.encode(&frame_of(data, 0)).expect("encode").is_some());
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(e.encode(&frame_of(&source[3], 0)), Err(Error::Timeout));
+        assert_eq!(e.encode(&frame_of(&source[4], 0)), Err(Error::Timeout));
+        assert_eq!(e.finish(), Err(Error::Timeout));
+        drop(e);
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 }
 
 /// Variable bitrate with a ceiling holds roughly to its average and decodes.

@@ -165,6 +165,9 @@ pub enum Error {
         /// The `HRESULT` it returned.
         code: i32,
     },
+    /// A call on a `WatchedEncoder` did not return within its time limit. The
+    /// encoder is only good for dropping.
+    Timeout,
     /// The configuration is wrong in itself: no GPU would take it.
     InvalidConfig {
         /// What is wrong.
@@ -189,6 +192,36 @@ pub enum Error {
     /// Every input surface is in use: collect packets before sending
     /// another frame.
     QueueFull,
+}
+
+impl Error {
+    /// Whether the encoder is gone for good: the GPU was removed, reset or its
+    /// driver restarted. Drop the encoder (and a Direct3D device, which is
+    /// lost with it) and build a new one, or fall back to software.
+    ///
+    /// `false` for everything that concerns one call, and for failures the
+    /// driver does not explain.
+    #[must_use]
+    pub fn is_session_lost(&self) -> bool {
+        match self {
+            Self::Driver { status, .. } => matches!(
+                status.0,
+                abi::NV_ENC_ERR_INVALID_ENCODERDEVICE
+                    | abi::NV_ENC_ERR_INVALID_DEVICE
+                    | abi::NV_ENC_ERR_DEVICE_NOT_EXIST
+            ),
+            // Deinitialized, device unavailable, device lost its context.
+            Self::Cuda { code, .. } => matches!(code, 4 | 46 | 201 | 709),
+            // DXGI_ERROR_DEVICE_REMOVED, _HUNG, _RESET, _DRIVER_INTERNAL_ERROR.
+            Self::D3d11 { code, .. } => {
+                matches!(
+                    *code as u32,
+                    0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020
+                )
+            }
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -227,6 +260,7 @@ impl fmt::Display for Error {
                 write!(f, "no CUDA driver: cannot open {library}: {detail}")
             }
             Self::Cuda { call, code } => write!(f, "{call} failed: CUresult {code}"),
+            Self::Timeout => f.write_str("the encoder did not answer within the time limit"),
             Self::NotNvidia { vendor } => write!(
                 f,
                 "the Direct3D 11 device is not on an NVIDIA GPU (PCI vendor {vendor:#06x})"

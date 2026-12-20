@@ -237,9 +237,7 @@ does it.
 
 ## Known limits of this release
 
-- **Input is host memory only** (NV12 or P010 byte slices, uploaded through CUDA). D3D11
-  texture input (register, map, encode, no GPU-to-CPU-to-GPU round trip) is the next
-  release's main item; Comet needs it.
+- **Direct3D 11 is the only GPU-memory input.** Direct3D 12 textures are not taken.
 - **The driver must be in `System32`.** A bare library name is looked for there only, so a
   DLL planted next to the program or in the working directory is never loaded. A driver
   elsewhere can be loaded by path with the `unsafe` `Driver::load_from`.

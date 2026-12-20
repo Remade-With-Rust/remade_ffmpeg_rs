@@ -129,9 +129,9 @@
 //!
 //! # `unsafe`
 //!
-//! The crate root denies `unsafe_code`. It is allowed in four modules, all
-//! private, each behind a safe public API: the driver loader, the CUDA
-//! device, the session, and the encoder (one self-borrow and its `Send`
+//! The crate root denies `unsafe_code`. It is allowed in five modules, all
+//! private, each behind a safe public API: the driver loader, the CUDA and
+//! Direct3D devices, the session, and the encoder (one self-borrow and its `Send`
 //! implementation). Every block carries a `// SAFETY:` comment.
 
 #![deny(unsafe_code)]
@@ -142,6 +142,7 @@ mod caps;
 mod config;
 mod error;
 mod version;
+mod watched;
 
 #[cfg(feature = "stage-timing")]
 #[doc(hidden)]
@@ -198,6 +199,7 @@ pub use config::{
 pub use error::{Error, Status};
 pub use loader::Driver;
 pub use version::ApiVersion;
+pub use watched::WatchedEncoder;
 
 #[cfg(all(
     target_arch = "x86_64",

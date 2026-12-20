@@ -55,10 +55,43 @@ impl PixelFormat {
     }
 }
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
+pub(crate) mod sealed {
+    /// A buffer of samples of either type.
+    #[derive(Debug)]
+    pub enum Stored {
+        Eight(Vec<u8>),
+        Ten(Vec<u16>),
+    }
+
+    pub trait Sealed: Sized {
+        fn store(samples: Vec<Self>) -> Stored;
+        /// The buffer again, or a new one if it holds the other type.
+        fn reuse(stored: Stored) -> Vec<Self>;
+    }
+
+    impl Sealed for u8 {
+        fn store(samples: Vec<Self>) -> Stored {
+            Stored::Eight(samples)
+        }
+        fn reuse(stored: Stored) -> Vec<Self> {
+            match stored {
+                Stored::Eight(samples) => samples,
+                Stored::Ten(_) => Vec::new(),
+            }
+        }
+    }
+
+    impl Sealed for u16 {
+        fn store(samples: Vec<Self>) -> Stored {
+            Stored::Ten(samples)
+        }
+        fn reuse(stored: Stored) -> Vec<Self> {
+            match stored {
+                Stored::Ten(samples) => samples,
+                Stored::Eight(_) => Vec::new(),
+            }
+        }
+    }
 }
 
 /// A sample type a [`Frame`] can hold: `u8` for [`PixelFormat::Nv12`],
@@ -430,6 +463,12 @@ pub enum Fault {
     /// Send this `inputPixelBitDepthMinus8` in the AV1 configuration instead
     /// of the one the pixel format needs.
     Av1InputBitDepthMinus8(u32),
+    /// `WatchedEncoder` only: opening the session never returns. The driver is
+    /// not called, so this works on a machine without a GPU.
+    StuckOpen,
+    /// `WatchedEncoder` only: encoding the frame with this number (counted
+    /// from 0) never returns.
+    StuckEncode(u32),
 }
 
 /// Everything needed to start an encoder.
@@ -512,10 +551,11 @@ impl Config {
 
     /// The output delay of the high-quality tuning when
     /// [`Config::output_delay`] is `None` and the stream may carry B-frames
-    /// or lookahead. Measured natively on Windows (RTX 4060, H.264 P4 with
-    /// two B-frames): delay 2 took 8.9 s, 4 took 5.6 s and 8 took 3.7 s,
-    /// level with FFmpeg; the stream is identical at every delay.
-    pub const REORDER_OUTPUT_DELAY: u32 = 8;
+    /// or lookahead. Measured natively on Windows (RTX 4060, 1080p, P4 with
+    /// two B-frames): 4 is level with 8 for H.264, HEVC and AV1; 2 is level
+    /// for the first two and 3% slower for AV1. (It was 8 while uploads still
+    /// waited behind queued pictures.) The stream is identical at every delay.
+    pub const REORDER_OUTPUT_DELAY: u32 = 4;
 
     /// The largest [`Config::output_delay`].
     pub const MAX_OUTPUT_DELAY: u32 = 32;

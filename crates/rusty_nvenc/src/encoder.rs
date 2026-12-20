@@ -120,6 +120,7 @@ pub struct Encoder {
     b_frames: u32,
     input_pitch: u32,
     pixel_format: PixelFormat,
+    max_qp: u8,
     frames_sent: u32,
     packets_out: u32,
     finished: bool,
@@ -268,6 +269,7 @@ impl Encoder {
             b_frames: init.b_frames,
             input_pitch: 0,
             pixel_format: init.pixel_format,
+            max_qp: config.max_qp(),
             frames_sent: 0,
             packets_out: 0,
             finished: false,
@@ -425,8 +427,8 @@ impl Encoder {
     }
 
     /// Changes the rate control of the running encoder without a new
-    /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate
-    /// or VBV buffer size takes effect from the next frame sent, with no
+    /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate,
+    /// VBV buffer size or constant QP takes effect from the next frame sent, with no
     /// keyframe forced and nothing else changed. Typical use is live
     /// adaptation in a streaming host.
     ///
@@ -434,9 +436,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidConfig`]: the new rate control is not a bitrate mode
-    ///   ([`RateControl::Cbr`] or [`RateControl::Vbr`]), or fails the checks
-    ///   of [`Config::validate`](crate::Config::validate).
+    /// - [`Error::InvalidConfig`]: the new rate control fails the checks of
+    ///   [`Config::validate`](crate::Config::validate).
     /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
     /// - [`Error::Driver`]: the driver refused it (for example a switch the
     ///   driver cannot make without a reset); the encoder keeps its old
@@ -447,12 +448,19 @@ impl Encoder {
                 reason: "the encoder has been finished",
             });
         }
-        if rate_control.bitrate().is_none() {
-            return Err(Error::InvalidConfig {
-                reason: "reconfiguration takes a bitrate mode (CBR or VBR)",
-            });
-        }
         rate_control.validate()?;
+        if let RateControl::ConstQp {
+            intra,
+            inter_p,
+            inter_b,
+        } = rate_control
+        {
+            if intra.max(inter_p).max(inter_b) > self.max_qp {
+                return Err(Error::InvalidConfig {
+                    reason: "a QP is above the codec's largest",
+                });
+            }
+        }
         self.session().reconfigure_rate_control(&rate_control)
     }
 
