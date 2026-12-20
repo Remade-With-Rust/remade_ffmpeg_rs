@@ -317,28 +317,6 @@ fn lowpass_line(kbps: u32, channels: usize, sample_rate: u32) -> usize {
     (hertz * 2 * GRANULE_LINES / sample_rate as usize).min(GRANULE_LINES)
 }
 
-/// The distance between each band's noise and what it can hide, in quarters of
-/// a decibel, for each VBR quality level: fitted so the levels land near LAME's
-/// sizes over narration, music and speech.
-const VBR_DISTANCE: [f32; 10] = [
-    -70.0, -58.0, -40.0, -32.0, -25.0, -14.0, -2.0, 10.0, 20.0, 30.0,
-];
-
-fn vbr_distance(target_kbps: f32) -> i32 {
-    let ladder = crate::VBR_KBPS;
-    let q = match ladder
-        .windows(2)
-        .position(|w| target_kbps <= w[0] && target_kbps >= w[1])
-    {
-        Some(i) => i as f32 + (ladder[i] - target_kbps) / (ladder[i] - ladder[i + 1]),
-        None if target_kbps > ladder[0] => 0.0,
-        None => 9.0,
-    };
-    let lo = (q as usize).min(8);
-    let t = q - lo as f32;
-    (VBR_DISTANCE[lo] * (1.0 - t) + VBR_DISTANCE[lo + 1] * t).round() as i32
-}
-
 /// Largest `part2_3_length` (12-bit field): the most bits one granule of one
 /// channel can carry.
 const MAX_GRANULE_BITS: usize = 4095;
@@ -608,18 +586,6 @@ impl Mp3Encode {
     /// budget chosen by `budget_fn(frame_pe)` — the seam that lets B7 pass a flat
     /// per-region budget and 3R1 pass a reservoir-weighted one. Returns the (possibly
     /// M/S) header, side info, raw main data, and the frame's total perceptual entropy.
-    /// Encode a VBR frame to its header, side info and main data, for the
-    /// caller to size and assemble with the bit reservoir.
-    pub(crate) fn encode_frame_vbr<C: AsRef<[f32]>>(
-        &mut self,
-        header: &FrameHeader,
-        channels: &[C],
-        quality: f32,
-    ) -> (FrameHeader, SideInfo, Vec<u8>) {
-        let (h, s, d, _) = self.encode_frame_raw(header, channels, Some(quality), |_| 0);
-        (h, s, d)
-    }
-
     fn encode_frame_raw<C: AsRef<[f32]>>(
         &mut self,
         header: &FrameHeader,
@@ -819,12 +785,9 @@ impl Mp3Encode {
             // 320 kbps at 32 kHz, mono >= 128 kbps at 16 kHz) budgeted ~4500-5700
             // bits per granule, the length wrapped when serialized, and the stream
             // decoded to noise.
-            let per_gran =
-                if quality.is_some() && fheader.version == crate::header::MpegVersion::V1 {
-                    budget / n_units
-                } else {
-                    (due as usize).min(budget).saturating_sub(main.bit_len())
-                }
+            let per_gran = (due as usize)
+                .min(budget)
+                .saturating_sub(main.bit_len())
                 .min(MAX_GRANULE_BITS);
             let quant = prof::time(&prof::QUANT, || {
                 if bt == BlockType::Short {
@@ -841,26 +804,7 @@ impl Mp3Encode {
                     )
                 } else {
                     prof::N_LONG.fetch_add(1, Relaxed);
-                    match quality.filter(|_| fheader.version == crate::header::MpegVersion::V1) {
-                        Some(target_kbps) => quantize::loops_from(
-                            &fheader,
-                            freq,
-                            psy,
-                            MAX_GRANULE_BITS,
-                            bt,
-                            &mut off_by[ch],
-                            Some(vbr_distance(target_kbps)),
-                        ),
-                        None => quantize::loops_from(
-                            &fheader,
-                            freq,
-                            psy,
-                            per_gran,
-                            bt,
-                            &mut off_by[ch],
-                            None,
-                        ),
-                    }
+                    quantize::loops_from(&fheader, freq, psy, per_gran, bt, &mut off_by[ch])
                 }
             });
 

@@ -88,7 +88,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
                 2,
                 44_100,
             ),
-            0x5235_bf71_8ef4_e81a_u64,
+            0x62d7_acc9_d386_deed_u64,
         ),
         (
             "mono 128 kbps",
