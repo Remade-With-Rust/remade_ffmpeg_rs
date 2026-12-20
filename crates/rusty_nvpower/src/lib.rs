@@ -20,7 +20,9 @@
 //!   created: measured, a profile written after the device existed was not
 //!   held, even for an encoder opened later on that device. So call it at
 //!   startup, before any Direct3D device, capture devices included. Removing
-//!   it takes effect within seconds.
+//!   it takes effect within seconds. Per session works too, if every device
+//!   on the NVIDIA GPU is closed before applying and new ones made after: a
+//!   new device while an old one stayed open did not pick it up.
 //! - **Only on mains power.** On battery it does nothing (and removes nothing).
 //! - **The user's own choice wins.** If the user has set a power mode for this
 //!   program in the NVIDIA control panel, it is left alone.

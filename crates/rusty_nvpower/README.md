@@ -48,7 +48,9 @@ What to know:
   Direct3D 11 device (or a CUDA context) is created: a profile written after the device existed was
   not held, even for an encoder opened later on that device (11.7-17 ms against 4.5 ms per frame,
   2560x1600 H.264 at 30 fps). Call it at startup, before any Direct3D device, capture devices
-  included. Removing it takes effect within seconds.
+  included. Removing it takes effect within seconds. Per session works too, if every device on the
+  NVIDIA GPU is closed first and new ones are made after applying (measured: 5.0-5.7 ms held; with an
+  old device left open, 10-18 ms).
 - **Mains power only.** On battery it does nothing and removes nothing (`Outcome::OnBattery`).
 - **The user's choice wins.** A power mode set for this program in the NVIDIA control panel stays.
 - **Never fatal**: everything returns a `Result` for a log line, and no NVIDIA driver is
