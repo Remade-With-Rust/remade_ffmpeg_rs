@@ -320,39 +320,163 @@ unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
     }
 }
 
-/// [`polyphase_impl`]'s NEON form: the matrixing runs four passes at a time
-/// ([`matrixing4_neon`]), the windowing pass by pass as before. The last group
-/// starts at pass 14 and keeps only 16 and 17, whose values do not depend on
-/// which group computed them.
+/// [`polyphase_impl`]'s NEON and wasm `simd128` form: the matrixing runs four
+/// passes at a time ([`matrixing4_neon`]), the windowing pass by pass as before.
+/// The last group starts at pass 14 and keeps only 16 and 17, whose values do not
+/// depend on which group computed them.
 ///
 /// # Safety
-/// NEON is baseline on AArch64; `head` must be a multiple of 64.
-#[cfg(target_arch = "aarch64")]
-unsafe fn polyphase_neon(
+/// The arch's SIMD must be available; `head` must be a multiple of 64.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+unsafe fn polyphase_batched(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
     mut head: usize,
     pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    use self::{expand_g_neon as expand, matrixing4_neon as matrixing4, window_neon as window};
+    #[cfg(target_arch = "wasm32")]
+    use self::{expand_g_wasm as expand, matrixing4_wasm as matrixing4, window_wasm as window};
     let d = &SYNTH_D;
     let mut g = [[0f32; 32]; 4];
     for (from, keep) in [(0, 0), (4, 0), (8, 0), (12, 0), (14, 2)] {
-        // SAFETY: NEON is baseline; `from + 4 <= 18`.
-        unsafe { matrixing4_neon(time, from, &mut g) };
+        // SAFETY: this fn's contract; `from + 4 <= 18`.
+        unsafe { matrixing4(time, from, &mut g) };
         for (j, gj) in g.iter().enumerate().skip(keep) {
             let v = from + j;
             head = (head + 1024 - 64) & 0x3C0;
             let slot: &mut [f32; 64] = (&mut fifo[head..head + 64])
                 .try_into()
                 .expect("head is a multiple of 64 below 1024");
-            // SAFETY: NEON is baseline on AArch64.
-            unsafe { expand_g_neon(gj, slot) };
+            // SAFETY: this fn's contract.
+            unsafe { expand(gj, slot) };
             let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
                 .first_chunk_mut()
                 .expect("granule is 18 blocks of 32");
             // SAFETY: `head` is a multiple of 64.
-            unsafe { window_neon(fifo, d, head, out) };
+            unsafe { window(fifo, d, head, out) };
         }
+    }
+}
+
+/// wasm `simd128` twin of [`matrixing4_neon`]: the pass is the lane, each `G[m]`
+/// sums its 16 terms in `k` order with separate `f32x4_mul` and `f32x4_add`.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here. `v + 4 <= SUBBAND_LINES`, checked.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 32]; 4]) {
+    use std::arch::wasm32::*;
+    assert!(v + 4 <= SUBBAND_LINES);
+    let ct = half_dct_t();
+    for half in 0..2 {
+        let mut acc = [f32x4_splat(0.0); 16];
+        for k in 0..16 {
+            // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above.
+            let (a, b) = unsafe {
+                (
+                    v128_load(time.as_ptr().add(k * SUBBAND_LINES + v).cast()),
+                    v128_load(time.as_ptr().add((31 - k) * SUBBAND_LINES + v).cast()),
+                )
+            };
+            let (plus, minus) = (f32x4_add(a, b), f32x4_sub(a, b));
+            for (m, accm) in acc.iter_mut().enumerate() {
+                let src = if m & 1 == 0 { plus } else { minus };
+                let c = f32x4_splat(ct[k][half * 16 + m]);
+                *accm = f32x4_add(*accm, f32x4_mul(src, c));
+            }
+        }
+        for q in 0..4 {
+            let [a, b, c, d] = [acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]];
+            let (t0, t1) = (
+                i32x4_shuffle::<0, 4, 1, 5>(a, b),
+                i32x4_shuffle::<2, 6, 3, 7>(a, b),
+            );
+            let (t2, t3) = (
+                i32x4_shuffle::<0, 4, 1, 5>(c, d),
+                i32x4_shuffle::<2, 6, 3, 7>(c, d),
+            );
+            let rows = [
+                i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+                i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+                i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+                i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+            ];
+            for (row, r) in g.iter_mut().zip(rows) {
+                // SAFETY: `half * 16 + q * 4 + 4 <= 32`.
+                unsafe { v128_store(row.as_mut_ptr().add(half * 16 + q * 4).cast(), r) };
+            }
+        }
+    }
+}
+
+/// wasm `simd128` twin of [`expand_g_neon`].
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; all accesses are into fixed-size arrays.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn expand_g_wasm(g: &[f32; 32], slot: &mut [f32; 64]) {
+    use std::arch::wasm32::*;
+    // SAFETY: every offset below is a four-float run inside `g` (32) or `slot` (64).
+    unsafe {
+        let (gp, sp) = (g.as_ptr(), slot.as_mut_ptr());
+        for t in 0..4 {
+            v128_store(sp.add(t * 4).cast(), v128_load(gp.add(16 + t * 4).cast()));
+            v128_store(
+                sp.add(48 + t * 4).cast(),
+                f32x4_neg(v128_load(gp.add(t * 4).cast())),
+            );
+        }
+        let mut before = f32x4_splat(0.0);
+        for t in 0..8 {
+            let x = v128_load(gp.add(28 - 4 * t).cast());
+            let now = i32x4_shuffle::<3, 2, 1, 0>(x, x);
+            let mut v = f32x4_neg(i32x4_shuffle::<3, 4, 5, 6>(before, now));
+            if t == 0 {
+                v = f32x4_replace_lane::<0>(v, 0.0);
+            }
+            v128_store(sp.add(16 + 4 * t).cast(), v);
+            before = now;
+        }
+    }
+}
+
+/// wasm `simd128` twin of [`window_neon`]: the same lanes, the same order.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; `head` is masked inside.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn window_wasm(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
+    use std::arch::wasm32::*;
+    let head = head & !63;
+    let mut acc = [f32x4_splat(0.0); 8];
+    for i in 0..8 {
+        let a = (head + i * 128) & 0x3C0;
+        let b = (head + i * 128 + 96) & 1023;
+        for (v, accv) in acc.iter_mut().enumerate() {
+            // SAFETY: as in `window_neon`: `a <= 960`, `b <= 992`, `d` offsets end by 512.
+            unsafe {
+                let fa = v128_load(fifo.as_ptr().add(a + v * 4).cast());
+                let da = v128_load(d.as_ptr().add(i * 64 + v * 4).cast());
+                *accv = f32x4_add(*accv, f32x4_mul(fa, da));
+                let fb = v128_load(fifo.as_ptr().add(b + v * 4).cast());
+                let db = v128_load(d.as_ptr().add(i * 64 + 32 + v * 4).cast());
+                *accv = f32x4_add(*accv, f32x4_mul(fb, db));
+            }
+        }
+    }
+    for (v, accv) in acc.iter().enumerate() {
+        // SAFETY: `out` holds 32 f32 slots; `v * 4 + 4 <= 32` for `v < 8`.
+        unsafe { v128_store(out.as_mut_ptr().cast::<f32>().add(v * 4).cast(), *accv) };
     }
 }
 
@@ -630,10 +754,13 @@ pub(crate) fn polyphase_into(
         unsafe { polyphase_avx(time, fifo, head, out) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     if simd {
-        // SAFETY: NEON is baseline on AArch64; `head` is a multiple of 64.
-        unsafe { polyphase_neon(time, fifo, head, out) };
+        // SAFETY: `use_simd()` means NEON or simd128 here; `head` is a multiple of 64.
+        unsafe { polyphase_batched(time, fifo, head, out) };
         return;
     }
     polyphase_impl(time, fifo, head, out, simd);

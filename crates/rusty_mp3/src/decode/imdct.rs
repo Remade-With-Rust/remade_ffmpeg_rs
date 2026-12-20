@@ -172,7 +172,36 @@ unsafe fn imdct36_neon(lines: &[f32], out: &mut [f32; 24]) {
     }
 }
 
-/// This arch's SIMD twin (AVX on x86_64, NEON on aarch64, scalar elsewhere).
+/// wasm `simd128` twin of [`imdct36_neon`]: the same lanes and order, separate
+/// `f32x4_mul` + `f32x4_add`.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; the slice length is checked by
+/// `first_chunk`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn imdct36_wasm(lines: &[f32], out: &mut [f32; 24]) {
+    use std::arch::wasm32::*;
+    let Some(lines) = lines.first_chunk::<18>() else {
+        return;
+    };
+    let ct = cos36_t();
+    let mut acc = [f32x4_splat(0.0); 6];
+    for (k, row) in ct.iter().enumerate() {
+        let x = f32x4_splat(lines[k]);
+        for (v, accv) in acc.iter_mut().enumerate() {
+            // SAFETY: `row` is `[f32; 24]`; `v * 4 + 4 <= 24` for `v < 6`.
+            let c = unsafe { v128_load(row.as_ptr().add(v * 4).cast()) };
+            *accv = f32x4_add(*accv, f32x4_mul(c, x));
+        }
+    }
+    for (v, accv) in acc.iter().enumerate() {
+        // SAFETY: `out` is `[f32; 24]`; `v * 4 + 4 <= 24` for `v < 6`.
+        unsafe { v128_store(out.as_mut_ptr().add(v * 4).cast(), *accv) };
+    }
+}
+
+/// This arch's SIMD twin (AVX on x86_64, NEON on aarch64, simd128 on
+/// wasm32, scalar elsewhere).
 ///
 /// # Safety
 /// The caller must have checked [`super::isa::simd_available`] (the shipping path
@@ -189,7 +218,16 @@ unsafe fn imdct36_simd(lines: &[f32], out: &mut [f32; 24]) {
     unsafe {
         imdct36_neon(lines, out)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: forwards this fn's contract (`simd128` is enabled).
+    unsafe {
+        imdct36_wasm(lines, out);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     imdct36_scalar(lines, out)
 }
 

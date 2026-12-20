@@ -199,7 +199,9 @@ pub mod prof {
 pub mod isa {
     /// A SIMD twin exists AND can run on this CPU (raw, ignores the override):
     /// AVX by runtime detection on x86_64; NEON on aarch64, where it is baseline
-    /// (every AArch64 core has it, so there is nothing to detect); none elsewhere.
+    /// (every AArch64 core has it, so there is nothing to detect); `simd128` on
+    /// wasm32 when the build enables it (wasm has no runtime detection); none
+    /// elsewhere.
     #[inline]
     #[must_use]
     pub fn simd_available() -> bool {
@@ -211,7 +213,15 @@ pub mod isa {
         {
             true
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            cfg!(target_feature = "simd128")
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
         {
             false
         }
