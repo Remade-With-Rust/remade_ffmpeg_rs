@@ -229,6 +229,133 @@ unsafe fn matrixing_neon(s: &[f32; SUBBANDS]) -> [f32; 64] {
     expand_g(&g)
 }
 
+/// [`matrixing_neon`] for four consecutive passes `v..v + 4` at once, into
+/// `g[pass][m]`: the 32 distinct values `G[m]` before [`expand_g`].
+///
+/// The lane is the PASS here. Each `G[m]` of each pass still accumulates its 16
+/// terms in the original `k` order, from the same sum and difference of the same
+/// two subband samples, with separate mul+add -- bit-identical to
+/// [`matrixing_fast`] (pinned by `matrixing4_matches_scalar`). `time` is
+/// subband-major, so a pass group's samples of one subband are contiguous: one
+/// load replaces four strided gathers, and each cosine is loaded once for four
+/// passes instead of once per pass.
+///
+/// # Safety
+/// NEON is baseline on AArch64. `v + 4 <= SUBBAND_LINES`, checked.
+#[cfg(target_arch = "aarch64")]
+unsafe fn matrixing4_neon(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 32]; 4]) {
+    use std::arch::aarch64::*;
+    assert!(v + 4 <= SUBBAND_LINES);
+    let ct = half_dct_t();
+    for half in 0..2 {
+        // SAFETY: a register constant.
+        #[allow(unused_unsafe)]
+        let mut acc = [unsafe { vdupq_n_f32(0.0) }; 16];
+        for k in 0..16 {
+            // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above,
+            // and `half * 16 + 16 <= 32`.
+            unsafe {
+                let a = vld1q_f32(time.as_ptr().add(k * SUBBAND_LINES + v));
+                let b = vld1q_f32(time.as_ptr().add((31 - k) * SUBBAND_LINES + v));
+                let (plus, minus) = (vaddq_f32(a, b), vsubq_f32(a, b));
+                for q in 0..4 {
+                    let c = vld1q_f32(ct[k].as_ptr().add(half * 16 + q * 4));
+                    let r = &mut acc[q * 4..q * 4 + 4];
+                    r[0] = vaddq_f32(r[0], vmulq_laneq_f32::<0>(plus, c));
+                    r[1] = vaddq_f32(r[1], vmulq_laneq_f32::<1>(minus, c));
+                    r[2] = vaddq_f32(r[2], vmulq_laneq_f32::<2>(plus, c));
+                    r[3] = vaddq_f32(r[3], vmulq_laneq_f32::<3>(minus, c));
+                }
+            }
+        }
+        for q in 0..4 {
+            let mut block = [0f32; 16];
+            // SAFETY: `block` holds the four interleaved four-lane vectors.
+            unsafe {
+                vst4q_f32(
+                    block.as_mut_ptr(),
+                    float32x4x4_t(acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]),
+                );
+            }
+            for (pass, row) in g.iter_mut().enumerate() {
+                let m = half * 16 + q * 4;
+                row[m..m + 4].copy_from_slice(&block[pass * 4..pass * 4 + 4]);
+            }
+        }
+    }
+}
+
+/// [`expand_g`] straight into the FIFO slot, in vector stores: the windowing
+/// reads the slot back as vectors at once, and a vector load over four scalar
+/// stores cannot be forwarded from the store buffer. Signs flip exactly and
+/// `V[16]` is written as `+0.0`, so the slot is bit-identical to [`expand_g`]'s.
+///
+/// # Safety
+/// NEON is baseline on AArch64; all accesses are into fixed-size arrays.
+#[cfg(target_arch = "aarch64")]
+unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
+    use std::arch::aarch64::*;
+    // SAFETY: every offset below is a four-float run inside `g` (32) or `slot` (64).
+    unsafe {
+        let (gp, sp) = (g.as_ptr(), slot.as_mut_ptr());
+        for t in 0..4 {
+            let x = vld1q_f32(gp.add(t * 4));
+            vst1q_f32(sp.add(t * 4), vld1q_f32(gp.add(16 + t * 4)));
+            vst1q_f32(sp.add(48 + t * 4), vnegq_f32(x));
+        }
+        let rev = |at: usize| {
+            let x = vrev64q_f32(vld1q_f32(gp.add(at)));
+            vextq_f32::<2>(x, x)
+        };
+        let mut before = vdupq_n_f32(0.0);
+        for t in 0..8 {
+            let now = rev(28 - 4 * t);
+            let mut v = vnegq_f32(vextq_f32::<3>(before, now));
+            if t == 0 {
+                v = vsetq_lane_f32::<0>(0.0, v);
+            }
+            vst1q_f32(sp.add(16 + 4 * t), v);
+            before = now;
+        }
+    }
+}
+
+/// [`polyphase_impl`]'s NEON form: the matrixing runs four passes at a time
+/// ([`matrixing4_neon`]), the windowing pass by pass as before. The last group
+/// starts at pass 14 and keeps only 16 and 17, whose values do not depend on
+/// which group computed them.
+///
+/// # Safety
+/// NEON is baseline on AArch64; `head` must be a multiple of 64.
+#[cfg(target_arch = "aarch64")]
+unsafe fn polyphase_neon(
+    time: &[f32; GRANULE_LINES],
+    fifo: &mut [f32; 1024],
+    mut head: usize,
+    pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
+) {
+    let d = &SYNTH_D;
+    let mut g = [[0f32; 32]; 4];
+    for (from, keep) in [(0, 0), (4, 0), (8, 0), (12, 0), (14, 2)] {
+        // SAFETY: NEON is baseline; `from + 4 <= 18`.
+        unsafe { matrixing4_neon(time, from, &mut g) };
+        for (j, gj) in g.iter().enumerate().skip(keep) {
+            let v = from + j;
+            head = (head + 1024 - 64) & 0x3C0;
+            let slot: &mut [f32; 64] = (&mut fifo[head..head + 64])
+                .try_into()
+                .expect("head is a multiple of 64 below 1024");
+            // SAFETY: NEON is baseline on AArch64.
+            unsafe { expand_g_neon(gj, slot) };
+            let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
+                .first_chunk_mut()
+                .expect("granule is 18 blocks of 32");
+            // SAFETY: `head` is a multiple of 64.
+            unsafe { window_neon(fifo, d, head, out) };
+        }
+    }
+}
+
 /// This arch's SIMD matrixing (AVX / NEON / scalar).
 ///
 /// # Safety
@@ -501,6 +628,12 @@ pub(crate) fn polyphase_into(
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
         unsafe { polyphase_avx(time, fifo, head, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd {
+        // SAFETY: NEON is baseline on AArch64; `head` is a multiple of 64.
+        unsafe { polyphase_neon(time, fifo, head, out) };
         return;
     }
     polyphase_impl(time, fifo, head, out, simd);
@@ -1036,6 +1169,37 @@ mod tests {
             // SAFETY: gated on `have_simd()`; `head` steps by 64.
             unsafe { window_simd(&fifo, d, head, as_uninit(&mut b)) };
             assert_eq!(a, b, "SIMD/scalar mismatch at head={head}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn matrixing4_matches_scalar() {
+        let mut st = 0x2468_ace1u32;
+        let time: [f32; GRANULE_LINES] = std::array::from_fn(|i| {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            if i % 13 == 0 {
+                -0.0
+            } else {
+                x * 10f32.powi((i % 9) as i32 - 4)
+            }
+        });
+        for v in 0..=SUBBAND_LINES - 4 {
+            let mut g = [[0f32; 32]; 4];
+            // SAFETY: NEON is baseline on AArch64; `v + 4 <= 18`.
+            unsafe { matrixing4_neon(&time, v, &mut g) };
+            for (j, gj) in g.iter().enumerate() {
+                let s: [f32; SUBBANDS] = std::array::from_fn(|k| time[k * SUBBAND_LINES + v + j]);
+                let want = matrixing_fast(&s);
+                let mut got = [f32::NAN; 64];
+                // SAFETY: NEON is baseline on AArch64.
+                unsafe { expand_g_neon(gj, &mut got) };
+                assert_eq!(expand_g(gj).map(f32::to_bits), got.map(f32::to_bits));
+                for i in 0..64 {
+                    assert_eq!(want[i].to_bits(), got[i].to_bits(), "pass {} V[{i}]", v + j);
+                }
+            }
         }
     }
 
