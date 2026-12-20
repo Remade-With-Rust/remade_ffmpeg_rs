@@ -220,7 +220,7 @@ impl Encoder {
             }
         }
         session.initialize(config)?;
-        let init = *session.initialized()?;
+        let init = session.initialized()?;
         let output_delay = config.effective_output_delay() as usize;
         // One picture at a time (the low-latency shape): the upload can go
         // on the encoder's stream without queueing behind other pictures.
@@ -462,6 +462,61 @@ impl Encoder {
             }
         }
         self.session().reconfigure_rate_control(&rate_control)
+    }
+
+    /// Changes the picture size without a new session: for a screen that
+    /// changes resolution, or a stream that must get smaller when the network
+    /// does. The next frame is an IDR with new parameter sets.
+    ///
+    /// The frames still inside the encoder are encoded at the old size first:
+    /// their packets are returned, in order. Then frames of the new size (and
+    /// textures of it) are taken. Up to [`Config::max_size`](crate::Config::max_size).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidConfig`]: zero, odd, or above the maximum size.
+    /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
+    /// - [`Error::Driver`]: the driver refused it. Frames sent before were
+    ///   returned already; the encoder then still has its old size.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<Vec<Packet>, Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder has been finished",
+            });
+        }
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::InvalidConfig {
+                reason: "width and height must be even and non-zero",
+            });
+        }
+        // Everything the driver holds comes out first.
+        let mut packets = Vec::new();
+        if !self.pending.is_empty() || !self.ready.is_empty() {
+            self.session().end_of_stream()?;
+            self.ready
+                .extend(self.pending.drain(..).map(|(slot, _)| slot));
+            self.finished = true;
+            let drained = (|| {
+                while let Some(p) = self.receive_packet()? {
+                    packets.push(p);
+                }
+                Ok::<_, Error>(())
+            })();
+            self.finished = false;
+            drained?;
+        }
+        self.session().reconfigure_size(width, height)?;
+        (self.width, self.height) = (width, height);
+        // Surfaces of the old size go; new ones are made as frames come.
+        #[cfg(target_os = "windows")]
+        self.textures.clear();
+        self.free.clear();
+        self.slots.clear();
+        for _ in 0..self.max_slots - SPARE_SLOTS {
+            let index = self.make_slot()?;
+            self.free.push(index);
+        }
+        Ok(packets)
     }
 
     fn session(&self) -> &Session {

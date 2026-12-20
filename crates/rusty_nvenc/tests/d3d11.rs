@@ -488,3 +488,42 @@ fn middle_pixel(codec: Codec, stream: &[u8]) -> [u16; 3] {
         p.data[y * p.stride + x]
     })
 }
+
+/// Resizing a texture encoder: textures of the new size are taken, those of
+/// the old size refused.
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn a_texture_encoder_resizes() {
+    let device = D3d11Device::create().expect("device");
+    let mut c = ull(Config::hevc(W, H));
+    c.max_size = Some((W, H));
+    let mut e = Encoder::with_d3d11(&c, &device).expect("encoder");
+    let big = device
+        .create_texture(PixelFormat::Nv12, W, H)
+        .expect("texture");
+    let small = device
+        .create_texture(PixelFormat::Nv12, W / 2, H / 2)
+        .expect("texture");
+    for i in 0..5 {
+        e.encode_texture(&TextureFrame::new(&big, i))
+            .expect("encode")
+            .expect("packet");
+    }
+    assert!(
+        e.resize(W / 2, H / 2).expect("resize").is_empty(),
+        "delay 0 holds nothing"
+    );
+    assert!(matches!(
+        e.send_texture(&TextureFrame::new(&big, 5)),
+        Err(Error::InvalidFrame { .. })
+    ));
+    let p = e
+        .encode_texture(&TextureFrame::new(&small, 5))
+        .expect("encode")
+        .expect("packet");
+    assert!(p.keyframe);
+    assert!(matches!(
+        e.resize(W * 2, H),
+        Err(Error::InvalidConfig { .. })
+    ));
+}

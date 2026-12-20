@@ -27,12 +27,15 @@ enum Job {
     #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
     Texture(crate::D3d11Texture, Meta),
     Reconfigure(RateControl),
+    Resize(u32, u32),
     Finish,
     Receive,
 }
 
 struct Reply {
     result: Result<Option<Packet>, Error>,
+    /// A resize's packets.
+    drained: Vec<Packet>,
     /// The job's frame buffer, to be filled again.
     buffer: Option<Stored>,
 }
@@ -80,6 +83,8 @@ pub struct WatchedEncoder {
     width: usize,
     height: usize,
     buffer: Option<Stored>,
+    /// The packets the last resize returned.
+    drained: Vec<Packet>,
 }
 
 impl WatchedEncoder {
@@ -135,6 +140,7 @@ impl WatchedEncoder {
             width: size.0 as usize,
             height: size.1 as usize,
             buffer: None,
+            drained: Vec::new(),
         };
         // The first reply is the outcome of opening the session.
         this.wait()?;
@@ -150,6 +156,7 @@ impl WatchedEncoder {
         match self.replies.recv_timeout(self.limit) {
             Ok(reply) => {
                 self.buffer = reply.buffer.or(self.buffer.take());
+                self.drained = reply.drained;
                 reply.result
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -241,6 +248,18 @@ impl WatchedEncoder {
         self.ask(Job::Finish).map(|_| ())
     }
 
+    /// [`Encoder::resize`] with the time limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::resize`].
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<Vec<Packet>, Error> {
+        self.ask(Job::Resize(width, height))?;
+        self.width = width as usize;
+        self.height = height as usize;
+        Ok(core::mem::take(&mut self.drained))
+    }
+
     /// [`Encoder::reconfigure`] with the time limit.
     ///
     /// # Errors
@@ -280,7 +299,14 @@ fn work(
     inbox: &Receiver<Job>,
     outbox: Sender<Reply>,
 ) {
-    let reply = |result, buffer| drop(outbox.send(Reply { result, buffer }));
+    let reply = |result, buffer| {
+        let drained = Vec::new();
+        drop(outbox.send(Reply {
+            result,
+            drained,
+            buffer,
+        }));
+    };
     #[cfg(feature = "fault-injection")]
     if config.fault == Some(crate::config::Fault::StuckOpen) {
         stuck();
@@ -294,7 +320,10 @@ fn work(
     let mut frames = 0;
     for job in inbox {
         #[cfg(feature = "fault-injection")]
-        if !matches!(job, Job::Reconfigure(_) | Job::Finish | Job::Receive) {
+        if !matches!(
+            job,
+            Job::Reconfigure(_) | Job::Resize(..) | Job::Finish | Job::Receive
+        ) {
             if config.fault == Some(crate::config::Fault::StuckEncode(frames)) {
                 stuck();
             }
@@ -313,6 +342,18 @@ fn work(
                 (encoder.encode_texture(&frame), None)
             }
             Job::Reconfigure(rc) => (encoder.reconfigure(rc).map(|()| None), None),
+            Job::Resize(width, height) => {
+                let (result, drained) = match encoder.resize(width, height) {
+                    Ok(packets) => (Ok(None), packets),
+                    Err(e) => (Err(e), Vec::new()),
+                };
+                drop(outbox.send(Reply {
+                    result,
+                    drained,
+                    buffer: None,
+                }));
+                continue;
+            }
             Job::Finish => (encoder.finish().map(|()| None), None),
             Job::Receive => (encoder.receive_packet(), None),
         };

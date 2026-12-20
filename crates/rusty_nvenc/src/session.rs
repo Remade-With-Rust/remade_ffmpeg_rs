@@ -246,7 +246,8 @@ struct Current {
 /// from any thread.
 pub struct Session {
     encoder: NonNull<c_void>,
-    initialized: Option<Initialized>,
+    /// What `initialize` settled; a resize changes the size in it.
+    initialized: Cell<Option<Initialized>>,
     /// The parameters the encoder runs with, as last handed to
     /// `nvEncInitializeEncoder` or `nvEncReconfigureEncoder`: what a
     /// reconfiguration starts from.
@@ -325,7 +326,7 @@ impl Session {
         };
         Ok(Self {
             encoder,
-            initialized: None,
+            initialized: Cell::new(None),
             current: RefCell::new(None),
             unflushed: Cell::new(false),
             picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
@@ -581,8 +582,8 @@ impl Session {
     // eager value is a drop (`drop_in_place<Error>`) on every success, once
     // per frame; clippy cannot see that cost.
     #[allow(clippy::unnecessary_lazy_evaluations)]
-    pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
-        self.initialized.as_ref().ok_or_else(|| Error::InvalidCall {
+    pub(crate) fn initialized(&self) -> Result<Initialized, Error> {
+        self.initialized.get().ok_or_else(|| Error::InvalidCall {
             reason: "the session has no encoder initialised yet",
         })
     }
@@ -594,7 +595,7 @@ impl Session {
     /// no bitstream buffer) can exist yet.
     pub(crate) fn initialize(&mut self, config: &Config) -> Result<(), Error> {
         config.validate()?;
-        if self.initialized.is_some() {
+        if self.initialized.get().is_some() {
             return Err(Error::InvalidCall {
                 reason: "the session already has an encoder initialised",
             });
@@ -666,8 +667,9 @@ impl Session {
         // their encoding (AV1 writes it into the sequence header); HEVC's
         // output already holds pictures over one raw frame, and AV1 reports
         // a picture too large for its buffer as an error.
-        let (mut max_width, mut max_height) = (config.width, config.height);
-        if config.codec == Codec::H264 {
+        let (mut max_width, mut max_height) =
+            config.max_size.unwrap_or((config.width, config.height));
+        if config.codec == Codec::H264 && config.max_size.is_none() {
             if let Ok(caps) = self.capabilities(config.codec) {
                 max_width = config
                     .width
@@ -750,7 +752,7 @@ impl Session {
             **l = NV_ENC_LOCK_BITSTREAM::ZERO;
             l.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
         }
-        self.initialized = Some(Initialized {
+        self.initialized.set(Some(Initialized {
             width: config.width,
             height: config.height,
             gop_length: encode_config.gopLength,
@@ -759,7 +761,7 @@ impl Session {
             pixel_format: config.pixel_format,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
-        });
+        }));
         Ok(())
     }
 
@@ -845,6 +847,59 @@ impl Session {
         Ok(())
     }
 
+    /// Changes the picture size of the running encoder in place
+    /// (`nvEncReconfigureEncoder` with a reset and an IDR). Within the maximum
+    /// size the session was initialised with. The driver must hold no picture.
+    pub(crate) fn reconfigure_size(&self, width: u32, height: u32) -> Result<(), Error> {
+        let mut init = self.initialized()?;
+        let reconfigure = entry!(self, nvEncReconfigureEncoder)?;
+        let mut current = self.current.borrow_mut();
+        let current = current.as_mut().ok_or(Error::InvalidCall {
+            reason: "the session has no encoder initialised yet",
+        })?;
+        let (max_width, max_height) = (
+            current.params.maxEncodeWidth,
+            current.params.maxEncodeHeight,
+        );
+        if width > max_width || height > max_height {
+            return Err(Error::InvalidConfig {
+                reason: "the new size is larger than the encoder's maximum size (Config::max_size)",
+            });
+        }
+        let mut config = current.config.clone();
+        let mut request = Box::new(NV_ENC_RECONFIGURE_PARAMS::ZERO);
+        request.version = abi::NV_ENC_RECONFIGURE_PARAMS_VER;
+        request.reInitEncodeParams = *current.params;
+        request.reInitEncodeParams.encodeConfig = &mut *config;
+        request.reInitEncodeParams.encodeWidth = width;
+        request.reInitEncodeParams.encodeHeight = height;
+        request.reInitEncodeParams.darWidth = width;
+        request.reInitEncodeParams.darHeight = height;
+        let mut bits = NV_ENC_RECONFIGURE_PARAMS::resetEncoder.insert(request.bitfields, 1);
+        bits = NV_ENC_RECONFIGURE_PARAMS::forceIDR.insert(bits, 1);
+        request.bitfields = bits;
+        let _current = self.device.make_current()?;
+        // SAFETY: as in `reconfigure_rate_control`, with the size fields
+        // changed within the maximum the session was initialised with, and
+        // the reset and IDR flags set. No picture is held: the one caller,
+        // `Encoder::resize`, drains the session first.
+        self.check("nvEncReconfigureEncoder", unsafe {
+            reconfigure(self.encoder.as_ptr(), &mut *request)
+        })?;
+        current.params.encodeWidth = width;
+        current.params.encodeHeight = height;
+        current.params.darWidth = width;
+        current.params.darHeight = height;
+        current.config = config;
+        current.params.encodeConfig = &mut *current.config;
+        let mut p = self.picture.borrow_mut();
+        p.inputWidth = width;
+        p.inputHeight = height;
+        (init.width, init.height) = (width, height);
+        self.initialized.set(Some(init));
+        Ok(())
+    }
+
     /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
     /// for HEVC), in Annex B form; for AV1, the sequence header OBU.
     pub(crate) fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
@@ -872,7 +927,7 @@ impl Session {
     /// Allocates CUDA memory for one NV12 or P010 picture of the session's
     /// size and registers it as an encoder input.
     pub(crate) fn create_input_surface(&self) -> Result<InputSurface<'_>, Error> {
-        let init = *self.initialized()?;
+        let init = self.initialized()?;
         let register = entry!(self, nvEncRegisterResource)?;
         let (width, height) = (init.width as usize, init.height as usize);
         // A row is `width` samples of one or two bytes.
@@ -945,7 +1000,7 @@ impl Session {
         &self,
         texture: &crate::D3d11Texture,
     ) -> Result<InputSurface<'_>, Error> {
-        let init = *self.initialized()?;
+        let init = self.initialized()?;
         let register = entry!(self, nvEncRegisterResource)?;
         let Device::D3d11(device) = &self.device else {
             return Err(Error::InvalidCall {
@@ -1145,7 +1200,7 @@ impl Drop for Session {
 impl core::fmt::Debug for Session {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Session")
-            .field("initialized", &self.initialized)
+            .field("initialized", &self.initialized.get())
             .finish_non_exhaustive()
     }
 }

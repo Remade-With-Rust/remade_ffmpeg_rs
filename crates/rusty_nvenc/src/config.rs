@@ -514,6 +514,14 @@ pub struct Config {
     /// it back for reordering. Meant for streams without B-frames; `None`
     /// keeps the preset's.
     pub zero_reorder_delay: Option<bool>,
+    /// Spatial adaptive quantization (`enableAQ`, `aqStrength`): fewer bits in
+    /// busy areas, more in flat ones. `Some(0)` turns it off, 1 to 15 is its
+    /// strength; `None` keeps the preset's (off). Not with constant QP.
+    pub spatial_aq: Option<u8>,
+    /// Temporal adaptive quantization (`enableTemporalAQ`): more bits for
+    /// what stays still across frames. `None` keeps the preset's (off). Not
+    /// with constant QP.
+    pub temporal_aq: Option<bool>,
     /// H.264 settings. Must be left at their defaults for another codec.
     pub h264: H264Options,
     /// HEVC settings. Must be left at their defaults for another codec.
@@ -535,6 +543,12 @@ pub struct Config {
     /// then waits for the caller to upload the next frame. With a delay the
     /// two overlap. (FFmpeg's `-delay` is the same idea.)
     pub output_delay: Option<u32>,
+    /// The largest size [`Encoder::resize`](crate::Encoder::resize) may change
+    /// to, as (width, height). `None`: the frame size, and for H.264 twice it
+    /// each way (within the GPU's limit). The encoder's buffers are sized for
+    /// it. For AV1 it is written into the sequence header, so set it only when
+    /// you will resize: the bytes then differ from FFmpeg's.
+    pub max_size: Option<(u32, u32)>,
     /// The GPU, by CUDA ordinal. Used by `Encoder::new`, which creates its
     /// own device context.
     pub device: u32,
@@ -596,10 +610,13 @@ impl Config {
             gop_length: None,
             b_frames: None,
             zero_reorder_delay: None,
+            spatial_aq: None,
+            temporal_aq: None,
             h264: H264Options::default(),
             hevc: HevcOptions::default(),
             av1: Av1Options::default(),
             output_delay: None,
+            max_size: None,
             device: 0,
             #[cfg(feature = "fault-injection")]
             fault: None,
@@ -737,6 +754,18 @@ impl Config {
             .is_some_and(|d| d > Self::MAX_OUTPUT_DELAY)
         {
             return invalid("the output delay is at most 32 pictures");
+        }
+        if let Some((w, h)) = self.max_size {
+            if w < self.width || h < self.height || w % 2 != 0 || h % 2 != 0 {
+                return invalid("the maximum size must be even and at least the frame size");
+            }
+        }
+        if self.spatial_aq.is_some_and(|s| s > 15) {
+            return invalid("the spatial AQ strength is 0 (off) to 15");
+        }
+        let aq = self.spatial_aq.is_some_and(|s| s > 0) || self.temporal_aq == Some(true);
+        if aq && matches!(self.rate_control, RateControl::ConstQp { .. }) {
+            return invalid("adaptive quantization needs a bitrate mode, not a constant QP");
         }
         if self.gop_length == Some(0) {
             return invalid("the keyframe distance must be at least 1");
@@ -956,6 +985,17 @@ impl Config {
         if let Some(on) = self.zero_reorder_delay {
             config.rcParams.bitfields = abi::NV_ENC_RC_PARAMS::zeroReorderDelay
                 .insert(config.rcParams.bitfields, u32::from(on));
+        }
+        let rc = &mut config.rcParams;
+        if let Some(strength) = self.spatial_aq {
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::enableAQ.insert(rc.bitfields, u32::from(strength > 0));
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::aqStrength.insert(rc.bitfields, u32::from(strength));
+        }
+        if let Some(on) = self.temporal_aq {
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::enableTemporalAQ.insert(rc.bitfields, u32::from(on));
         }
         self.rate_control.apply(&mut config.rcParams);
     }

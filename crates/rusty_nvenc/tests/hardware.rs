@@ -2774,3 +2774,105 @@ fn vbr_with_a_ceiling_encodes_and_decodes() {
     println!("VBR: {rate:.0} bit/s for a 1 Mbit/s average, 2 Mbit/s ceiling");
     assert!(rate < 2_000_000.0 * 1.1, "{rate}");
 }
+
+/// A moving gradient at any size, NV12.
+fn sized_frame(w: usize, h: usize, t: usize) -> Vec<u8> {
+    let mut f = vec![128u8; w * h * 3 / 2];
+    for y in 0..h {
+        for x in 0..w {
+            f[y * w + x] = (((x + 3 * t) * 255 / w + y * 200 / h) % 220 + 16) as u8;
+        }
+    }
+    f
+}
+
+/// `Encoder::resize`: smaller, then larger than at the start, within the
+/// maximum size, with and without B-frames. Every frame comes out once, the
+/// first picture of each size is an IDR, decode timestamps keep rising, and
+/// the whole stream decodes with each picture at its size.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn resize_changes_the_picture_size_in_place() {
+    let sizes = [(640usize, 360usize), (320, 180), (960, 540)];
+    for codec in [rusty_nvenc::Codec::H264, rusty_nvenc::Codec::Hevc] {
+        for b in [0u32, 2] {
+            let mut c = match codec {
+                rusty_nvenc::Codec::H264 => Config::h264(640, 360),
+                _ => Config::hevc(640, 360),
+            };
+            c.rate_control = RateControl::const_qp(24);
+            c.gop_length = Some(Config::INFINITE_GOP);
+            c.b_frames = Some(b);
+            c.max_size = Some((960, 540));
+            let mut e = Encoder::new(&c).expect("encoder");
+            let (mut packets, mut keys_at, mut index) = (Vec::new(), Vec::new(), 0u64);
+            for (k, &(w, h)) in sizes.iter().enumerate() {
+                if k > 0 {
+                    packets.extend(e.resize(w as u32, h as u32).expect("resize"));
+                    keys_at.push(index);
+                    assert_eq!((e.width(), e.height()), (w as u32, h as u32));
+                }
+                for t in 0..12 {
+                    let f = sized_frame(w, h, t);
+                    let frame = Frame::from_nv12(&f, w as u32, h as u32, index).expect("frame");
+                    packets.extend(e.encode(&frame).expect("encode"));
+                    index += 1;
+                }
+            }
+            e.finish().expect("finish");
+            while let Some(p) = e.receive_packet().expect("packet") {
+                packets.push(p);
+            }
+            assert_eq!(packets.len(), 36, "{codec} b{b}: every frame once");
+            for k in &keys_at {
+                let p = packets.iter().find(|p| p.pts == *k).expect("packet");
+                assert!(p.keyframe, "{codec} b{b}: frame {k} starts a new size");
+            }
+            let dts: Vec<i64> = packets.iter().map(|p| p.dts).collect();
+            assert!(
+                dts.windows(2).all(|w| w[0] < w[1]),
+                "{codec} b{b}: dts {dts:?}"
+            );
+            let stream: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+            let got: Vec<(usize, usize)> = match codec {
+                rusty_nvenc::Codec::H264 => rusty_h264::Decoder::new()
+                    .decode_stream(&stream)
+                    .expect("decode")
+                    .iter()
+                    .map(|f| (f.width, f.height))
+                    .collect(),
+                _ => {
+                    let mut d = rusty_h265::Decoder::new();
+                    d.push_annexb(&stream, None).expect("decode");
+                    d.flush();
+                    let mut v = Vec::new();
+                    while let Ok(f) = d.next_frame() {
+                        v.push((f.width, f.height));
+                    }
+                    v
+                }
+            };
+            let want: Vec<(usize, usize)> = sizes.iter().flat_map(|&s| [s; 12]).collect();
+            assert_eq!(got, want, "{codec} b{b}");
+            println!("{codec} b{b}: 3 sizes, {} bytes, decodes", stream.len());
+        }
+    }
+    // Refused: odd, and above the maximum. The encoder goes on.
+    let mut c = Config::h264(640, 360);
+    c.b_frames = Some(0);
+    c.output_delay = Some(0);
+    let mut e = Encoder::new(&c).expect("encoder");
+    assert!(matches!(
+        e.resize(641, 360),
+        Err(Error::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        e.resize(2560, 1440),
+        Err(Error::InvalidConfig { .. })
+    ));
+    let f = sized_frame(640, 360, 0);
+    assert!(e
+        .encode(&Frame::from_nv12(&f, 640, 360, 0).expect("frame"))
+        .expect("encode")
+        .is_some());
+}
