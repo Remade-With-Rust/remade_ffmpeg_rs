@@ -21,9 +21,9 @@ and II). No C, no FFI, and no runtime dependencies.
   Info/Xing tags.
 - **Good.** From 96 to 192 kbps stereo, the encoder is on average within 0.05 ODG of
   LAME by PEAQ, and its VBR scores higher ([results](#conformance-and-quality)).
-- **Fast.** On one x86-64 core, decoding runs at about 1,100× real time and
-  encoding at about 150× real time. Decoding is 1.7–2.0× faster than FFmpeg's
-  native decoder, and encoding about 2× faster than LAME.
+- **Fast.** On one x86-64 core, decoding runs at about 900× real time and encoding
+  at about 130× real time, both measured on a PC in use. That is about 2.4× faster
+  than FFmpeg's native decoder and 3× faster than LAME.
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
   safe scalar reference that produces identical output, and the output buffers
   those kernels fill. The crate is fuzzed,
@@ -163,41 +163,36 @@ LAME is 0.15 ahead at 96. The method is in the
 ## Performance
 
 Measured on Linux (WSL2) on one core of an Intel Core i7-14650HX, against
-FFmpeg 8.0.1. All arms are pinned to the same core, run in rotating order for
-20 rounds, and report the time of their own codec work; the table gives
-medians. The input is real 44.1 kHz stereo music, looped.
+FFmpeg 8.0.1. All arms are pinned to the same core and run in rotating order for
+20 rounds; the table gives medians. rusty_mp3 reports the time of its codec work,
+FFmpeg its own run time, which includes reading the file. The input is real
+44.1 kHz stereo music, looped. Other programs were using the machine, so read the
+ratios rather than the absolute speeds.
 
-**Decode** (a 60-minute LAME 192 kbps CBR stream, output as interleaved f32):
+**Decode** (a 10-minute LAME 192 kbps CBR stream, output as interleaved f32):
 
 | Decoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.2.4 | 3.17 s | ~1,140× real time |
-| rusty_mp3 1.2.3 | 3.62 s | ~1,000× real time |
-| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 7.21 s | ~500× real time |
+| rusty_mp3 1.6.0 | 0.66 s | ~910× real time |
+| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 1.65 s | ~360× real time |
 
-1.2.4 is 1.12× faster than 1.2.3 (faster in 17 of 20 rounds). It is 2.0×
-faster than FFmpeg by best run, or 1.7× after subtracting the 0.6 s FFmpeg
-spends only demuxing the file (measured with `-c:a copy`).
+rusty_mp3 is 2.4× faster, by the median round and by best run, and was faster in all
+20 rounds. FFmpeg spends 0.09 s of its time only demuxing the file (measured with
+`-c:a copy`).
 
-**Encode** (a 10-minute track at 192 kbps CBR):
+**Encode** (2.5 minutes at 192 kbps CBR):
 
 | Encoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.2.4 | 3.95 s | ~155× real time |
-| rusty_mp3 1.2.2 | 5.66 s | ~108× real time |
-| LAME (FFmpeg `libmp3lame`, default settings) | 7.69 s | ~80× real time |
+| rusty_mp3 1.6.0 | 1.14 s | ~130× real time |
+| LAME (FFmpeg `libmp3lame`, default settings) | 3.71 s | ~40× real time |
 
-The encoder in 1.2.3 and later is 1.43× faster than 1.2.2 (19 of 20 rounds),
-with byte-identical output. It is about 2× faster than LAME (20 of 20 rounds),
-though LAME still scores higher on PEAQ: by up to 0.1 ODG at 160 kbps and
-above, and by more at lower bitrates (see the table above).
+rusty_mp3 is 3.4× faster by the median round and 3.1× by best run, and was faster in
+all 20 rounds.
 
-**1.3.0** is faster again, with byte-identical output: 1.37× at encoding (19 of
-20 rounds) and 1.13× at decoding (15 of 20) against 1.2.5, by the same method
-and on the same kind of input. The machine was shared during that run, so the
-tables above keep their earlier timings and only the round-by-round ratios are
-given here. Instruction counts, which do not depend on load, fall 18–27% for
-the encoder and 14–16% for the decoder.
+Against 1.5.0 the difference is too small for this method. Instruction counts, which
+do not depend on load, rise 0.6% for the encoder on a 10-second clip, and for the
+decoder by about 1.4 million, nearly all of it once, when its tables are built.
 
 **Encoding on several threads** (1.4.0, `encode_f32_parallel`, stereo music at
 128 kbps CBR, output identical to one thread), as a speedup over one thread:
@@ -212,9 +207,6 @@ the encoder and 14–16% for the decoder.
 These are from Windows on the same processor (8 performance and 8 efficiency
 cores): medians of 11 rounds, the lower of two runs, with about 17% of the
 machine in use by other programs.
-
-**1.5.0** encodes as fast as 1.4.0 (a median of 1.00× over 21 paired runs) with the
-new masking model and noise shaping.
 
 A two-stage threaded decoder, `decode_pipelined`, is also available for
 spreading one stream over two cores.
