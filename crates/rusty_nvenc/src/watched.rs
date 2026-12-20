@@ -360,6 +360,9 @@ fn work(
         reply(result, buffer);
     }
     // Before `outbox`, whose end tells `WatchedEncoder::drop` it is done.
+    // (On targets without NVENC the encoder is a stand-in with nothing to
+    // close.)
+    #[allow(clippy::drop_non_drop)]
     drop(encoder);
     drop(outbox);
 }
