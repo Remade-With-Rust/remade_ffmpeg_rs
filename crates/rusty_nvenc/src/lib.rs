@@ -204,6 +204,8 @@ pub use version::ApiVersion;
     any(target_os = "linux", target_os = "windows")
 ))]
 pub use device::cuda::{CudaContext, PinnedBuffer};
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+pub use device::d3d11::{D3d11Device, D3d11Texture, TextureFrame};
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")

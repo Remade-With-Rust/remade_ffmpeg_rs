@@ -26,15 +26,21 @@ pub enum PixelFormat {
     /// [`P010Frame`]s (`Frame` of `u16`). HEVC (it encodes Main 10) and AV1
     /// (a 10-bit Main stream).
     P010,
+    /// 8-bit blue, green, red, alpha, one byte each: what Windows captures and
+    /// games draw. The GPU converts it to 4:2:0 as it encodes. Only as a
+    /// Direct3D 11 texture (`Encoder::with_d3d11`), not from CPU memory.
+    Bgra8,
 }
 
 impl PixelFormat {
-    /// The sample type of the format's frames, in bytes.
+    /// The sample type of the format's frames, in bytes; a whole pixel for
+    /// [`PixelFormat::Bgra8`].
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Nv12 => 1,
             Self::P010 => 2,
+            Self::Bgra8 => 4,
         }
     }
 
@@ -44,6 +50,7 @@ impl PixelFormat {
         match self {
             Self::Nv12 => abi::NV_ENC_BUFFER_FORMAT_NV12,
             Self::P010 => abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+            Self::Bgra8 => abi::NV_ENC_BUFFER_FORMAT_ARGB,
         }
     }
 }
@@ -804,7 +811,7 @@ impl Config {
         // input and the stream (FFmpeg sets the same two fields).
         bits = NV_ENC_CONFIG_HEVC::chromaFormatIDC.insert(bits, 1);
         let depth_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
             PixelFormat::P010 => 2,
         };
         #[cfg(feature = "fault-injection")]
@@ -854,7 +861,7 @@ impl Config {
         // 4:2:0; the input's bit depth, and the stream's.
         bits = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(bits, 1);
         let input_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
             PixelFormat::P010 => 2,
         };
         let stream_minus_8 = self.stream_bit_depth() - 8;

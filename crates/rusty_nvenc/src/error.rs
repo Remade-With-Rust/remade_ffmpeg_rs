@@ -150,6 +150,13 @@ pub enum Error {
         /// The `CUresult` it returned.
         code: i32,
     },
+    /// A Direct3D 11 or DXGI call failed (Windows).
+    D3d11 {
+        /// The function or method that failed.
+        call: &'static str,
+        /// The `HRESULT` it returned.
+        code: i32,
+    },
     /// The configuration is wrong in itself: no GPU would take it.
     InvalidConfig {
         /// What is wrong.
@@ -212,6 +219,7 @@ impl fmt::Display for Error {
                 write!(f, "no CUDA driver: cannot open {library}: {detail}")
             }
             Self::Cuda { call, code } => write!(f, "{call} failed: CUresult {code}"),
+            Self::D3d11 { call, code } => write!(f, "{call} failed: HRESULT {code:#010x}"),
             Self::InvalidConfig { reason } => write!(f, "invalid encoder configuration: {reason}"),
             Self::UnsupportedConfig { reason } => {
                 write!(f, "this GPU cannot encode that configuration: {reason}")
