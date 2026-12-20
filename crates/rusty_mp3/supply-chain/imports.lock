@@ -2,8 +2,8 @@
 # cargo-vet imports lock
 
 [[publisher.libc]]
-version = "0.2.191"
-when = "2026-10-16"
+version = "0.2.192"
+when = "2026-12-20"
 trusted-publisher = "github:rust-lang/libc"
 
 [[publisher.libm]]
