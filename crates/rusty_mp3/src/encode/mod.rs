@@ -36,7 +36,10 @@ pub mod stereo;
 pub mod prof {
     use std::sync::atomic::{AtomicU64, Ordering};
     // No clock on the browser target -- see `time` below.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(
+        feature = "profile",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     use std::time::Instant;
 
     pub static FILTERBANK: AtomicU64 = AtomicU64::new(0);
@@ -148,7 +151,13 @@ pub mod prof {
     /// first frame in a browser while compiling cleanly and passing every test on
     /// the host. WASI has a clock and keeps its timing; only the bare-wasm target
     /// compiles it out and runs `f` unwrapped.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    ///
+    /// Off without the `profile` feature, as in the decoder: two clock reads per
+    /// stage per granule sat on the shipping encode path.
+    #[cfg(all(
+        feature = "profile",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     #[inline]
     pub fn time<T>(bucket: &AtomicU64, f: impl FnOnce() -> T) -> T {
         let t = Instant::now();
@@ -157,8 +166,12 @@ pub mod prof {
         r
     }
 
-    /// Clock-free twin for the browser target: run the stage, record nothing.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    /// Clock-free twin (no `profile` feature, or the browser target): run the
+    /// stage, record nothing.
+    #[cfg(not(all(
+        feature = "profile",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    )))]
     #[inline]
     pub fn time<T>(_bucket: &AtomicU64, f: impl FnOnce() -> T) -> T {
         f()
