@@ -7,6 +7,16 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.6.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.6.0...rusty_mp3-v1.6.1) - 2026-12-21
+
+### Fixed
+
+- *(rusty_mp3)* size VBR frames only at 44.1 and 48 kHz
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into rusty-mp3-frame-vbr
+
 ## [1.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.5.0...rusty_mp3-v1.6.0) - 2026-12-20
 
 ### Added
