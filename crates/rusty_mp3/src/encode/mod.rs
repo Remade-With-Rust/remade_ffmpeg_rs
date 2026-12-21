@@ -149,11 +149,11 @@ pub mod prof {
     /// **There is no clock on `wasm32-unknown-unknown`.** `Instant::now()` traps
     /// there, and this wrapper sits on EVERY stage, so the codec aborted on its
     /// first frame in a browser while compiling cleanly and passing every test on
-    /// the host. WASI has a clock and keeps its timing; only the bare-wasm target
-    /// compiles it out and runs `f` unwrapped.
+    /// the host, so the bare-wasm target always runs `f` unwrapped.
     ///
-    /// Off without the `profile` feature, as in the decoder: two clock reads per
-    /// stage per granule sat on the shipping encode path.
+    /// The clock is behind the `profile` feature, as in the decoder: two clock
+    /// reads per stage per granule sat on the shipping encode path. Without it
+    /// every target runs `f` unwrapped and the stage buckets stay at zero.
     #[cfg(all(
         feature = "profile",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -191,6 +191,8 @@ pub mod prof {
             "--- encode stage profile (total {:.1} ms) ---",
             total as f64 / 1e6
         );
+        #[cfg(not(feature = "profile"))]
+        eprintln!("  (stage times need `--features profile`; built without it, they read 0)");
         for (name, b) in stages {
             let ns = b.swap(0, Ordering::Relaxed);
             eprintln!(
