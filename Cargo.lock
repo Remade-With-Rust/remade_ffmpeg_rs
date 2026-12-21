@@ -5014,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.43"
+version = "0.4.44"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5129,7 +5129,7 @@ dependencies = [
 
 [[package]]
 name = "rff-codec-mp3"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "rff-codec",
  "rff-core",
@@ -5490,7 +5490,7 @@ version = "0.9.13"
 
 [[package]]
 name = "rff-server"
-version = "0.3.60"
+version = "0.3.61"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -5958,7 +5958,7 @@ source = "git+https://github.com/Remade-With-Rust/rusty_json_turbo?branch=master
 
 [[package]]
 name = "rusty_mp3"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "rusty_alloc-api",
 ]

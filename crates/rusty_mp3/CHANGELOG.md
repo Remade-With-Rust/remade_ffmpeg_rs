@@ -7,6 +7,27 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [1.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.6.0...rusty_mp3-v1.7.0) - 2026-12-21
+
+### Changed
+
+- **VBR sizes each frame by its content** (#344, from ishubham21). 1.6.0's VBR gave
+  nearly every frame the same bitrate, so `-q` bought about the same file size for
+  every kind of material. Each long granule is now shaped at a fixed distance
+  between its noise and its masking threshold, set by the quality level, and the
+  frame takes the smallest bitrate that holds it, using the bit reservoir. On our
+  set at `-q 4`, speech now gets 64 kbps (1.6.0: 160), piano 134 (161), rock 209.
+  Sizes at each level are close to LAME's `-V` at the same number. VBR output bytes
+  change at 44.1 and 48 kHz; CBR is unchanged.
+- 32 kHz and the MPEG-2/2.5 rates keep 1.6.0's VBR, byte for byte.
+
+### Known issue
+
+- Speech at low rates: compared with LAME at the same bitrate, our 44.1 kHz stereo
+  speech clip scores +0.06 at 108 kbps and +0.04 at 78, but −0.15 at 64 and −0.69
+  at 46 (PEAQ ODG), so `-q 4` to `-q 6` on speech sound worse than LAME's. The
+  weakness was already in 1.6.0 at higher rates; work on it is in #349.
+
 ## [1.6.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.5.0...rusty_mp3-v1.6.0) - 2026-12-20
 
 ### Added
