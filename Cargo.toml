@@ -120,7 +120,7 @@ rusty_vp9 = { path = "crates/rusty_vp9", version = "0.4.0" }
 # hevc, flac: published from their own repositories, like rusty_jpeg.
 rusty_h265 = "1.0"
 rusty_flac = "0.6"
-rusty_mp3 = { path = "crates/rusty_mp3", version = "1.6.1" }
+rusty_mp3 = { path = "crates/rusty_mp3", version = "1.7.0" }
 rusty_aac = { path = "crates/rusty_aac", version = "2.3.1" }
 # exr: our own rusty_exr, pure-Rust OpenEXR decode + encode (wrapped by
 # rff-codec-exr / rff-format-exr).
