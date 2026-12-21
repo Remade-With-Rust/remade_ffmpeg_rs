@@ -5014,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "rff-cli"
-version = "0.4.42"
+version = "0.4.43"
 dependencies = [
  "remade-ffmpeg",
  "rff-core",
@@ -5129,7 +5129,7 @@ dependencies = [
 
 [[package]]
 name = "rff-codec-mp3"
-version = "1.1.22"
+version = "1.2.0"
 dependencies = [
  "rff-codec",
  "rff-core",
@@ -5490,7 +5490,7 @@ version = "0.9.12"
 
 [[package]]
 name = "rff-server"
-version = "0.3.59"
+version = "0.3.60"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_nvenc"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "rusty_alloc-api",
  "rusty_av1d",

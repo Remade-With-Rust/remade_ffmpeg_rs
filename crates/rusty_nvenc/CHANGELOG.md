@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.1...rusty_nvenc-v0.7.0) - 2026-12-21
+
+### Other
+
+- rusty_nvenc 0.7.0: Direct3D 11 input, watched encoder, live resize; new rusty_nvpower 0.1.0 ([#346](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/346))
+
 ### Added
 
 - **Direct3D 11 texture input (Windows).** `Encoder::with_d3d11` runs on the caller's device, and

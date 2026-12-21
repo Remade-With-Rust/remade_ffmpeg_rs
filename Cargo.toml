@@ -111,7 +111,7 @@ rff-codec-jxl = { path = "crates/rff-codec-jxl", version = "0.9.12" }
 rff-codec-aac = { path = "crates/rff-codec-aac", version = "1.1.40" }
 rff-codec-vp9 = { path = "crates/rff-codec-vp9", version = "0.9.12" }
 rff-codec-av2 = { path = "crates/rff-codec-av2", version = "0.9.12" }
-rff-codec-mp3 = { path = "crates/rff-codec-mp3", version = "1.1.22" }
+rff-codec-mp3 = { path = "crates/rff-codec-mp3", version = "1.2.0" }
 # Standalone, publishable codec cores (the `rusty_h264` pattern: pure codec
 # crate + thin rff-codec-* adapter). Each carries its OWN version â€” they ship
 # to crates.io on their own cadence, decoupled from the workspace version and
