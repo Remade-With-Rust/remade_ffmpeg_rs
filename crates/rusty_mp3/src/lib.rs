@@ -1167,6 +1167,11 @@ pub struct Mp3EncoderConfig {
     pub vbr_quality: Option<f32>,
 }
 
+/// The target bitrate of each VBR quality level, `-q 0` to `-q 9`.
+pub(crate) const VBR_KBPS: [f32; 10] = [
+    245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
+];
+
 /// Map an ffmpeg/LAME-style VBR quality index (`-q:a`, 0 = best … 9 = smallest)
 /// to the peak-NMR target [`Mp3EncoderConfig::vbr_quality`] expects.
 #[must_use]
@@ -1181,9 +1186,7 @@ pub fn vbr_quality_index(q: f32) -> f32 {
     //
     // The ladder tracks LAME's own V0..V9 average rates, so `-q:a N` lands near
     // where users expect it to.
-    const KBPS: [f32; 10] = [
-        245.0, 225.0, 190.0, 175.0, 165.0, 130.0, 115.0, 100.0, 85.0, 65.0,
-    ];
+    const KBPS: [f32; 10] = VBR_KBPS;
     let q = q.clamp(0.0, 9.0);
     let lo = q.floor() as usize;
     let hi = (lo + 1).min(9);
@@ -1254,6 +1257,7 @@ pub struct Mp3Encoder {
     resv_lookahead: bool,
     resv_frames_pcm: Vec<(FrameHeader, Vec<Vec<f32>>)>,
     assembler: encode::bitstream::Assembler,
+    vbr_banked: usize,
     eof: bool,
 }
 
@@ -1643,6 +1647,13 @@ impl Mp3Encoder {
                 self.emit(frame);
             }
         }
+        if !self.reservoir {
+            let mut out = Vec::new();
+            self.assembler.finish(&mut |f| out.push(f));
+            for frame in out {
+                self.emit(frame);
+            }
+        }
         // Complete the tag now that the totals are known: in place if the
         // placeholder is still queued, and kept for `lame_tag_frame`.
         let info = self.tag_info(header, self.input_samples);
@@ -1818,6 +1829,33 @@ impl Mp3Encoder {
                         queue.push_back(f);
                     });
                 }
+            } else if let Some(quality) = self.quality.filter(|_| encode::sizes_vbr_frames(&header))
+            {
+                let (mut h, si, data) = self.state.encode_frame_vbr(&header, block, quality);
+                h.bitrate_kbps = tables::BITRATE_V1_L3[1..15]
+                    .iter()
+                    .copied()
+                    .find(|&kbps| {
+                        let mut at = h.clone();
+                        at.bitrate_kbps = kbps;
+                        encode::bitstream::region_capacity(&at) + self.vbr_banked >= data.len()
+                    })
+                    .unwrap_or(320);
+                let room = encode::bitstream::region_capacity(&h);
+                self.vbr_banked = (self.vbr_banked + room).saturating_sub(data.len()).min(511);
+                let (assembler, queue, stats, placeholder) = (
+                    &mut self.assembler,
+                    &mut self.queue,
+                    &mut self.tag_stats,
+                    &mut self.tag_placeholder,
+                );
+                assembler.push(h, si, &data, &mut |f| {
+                    if let Some(stats) = stats.as_mut() {
+                        stats.add_frame(&f);
+                    }
+                    queue.extend(placeholder.take());
+                    queue.push_back(f);
+                });
             } else if let Ok(bytes) = self.state.encode_frame(&header, block, self.quality) {
                 // Not `emit`: `block` still borrows the staging buffers.
                 if let Some(stats) = self.tag_stats.as_mut() {
