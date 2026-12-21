@@ -285,6 +285,10 @@ unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
     }
 }
 
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 /// [`polyphase_impl`]'s NEON and wasm `simd128` form: the matrixing runs four
 /// passes at a time ([`matrixing4_neon`]), the windowing pass by pass as before.
 /// The last group starts at pass 14 and keeps only 16 and 17, whose values do not
@@ -292,10 +296,6 @@ unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
 ///
 /// # Safety
 /// The arch's SIMD must be available; `head` must be a multiple of 64.
-#[cfg(any(
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
 unsafe fn polyphase_batched(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
