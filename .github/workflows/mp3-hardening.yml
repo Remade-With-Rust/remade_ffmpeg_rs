@@ -51,6 +51,42 @@ jobs:
       - run: python3 tools/hardening/mp3_pattern_rules.py crates/rusty_mp3
       - run: python3 tools/hardening/mp3_pattern_rules.py crates/rff-codec-mp3
 
+  test-aarch64:
+    name: tests on aarch64 (NEON oracles)
+    # The NEON kernels and their bit-identity oracles are aarch64-only; the
+    # `check` job's x86 runner never compiles them.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo test -p rusty_mp3 --release --locked
+
+  test-wasm-simd128:
+    name: kernel oracles on wasm32-wasip1 + simd128
+    # The simd128 kernels compile only with the feature on. The release test
+    # build hits an LLVM instruction-selection crash on this target (in 1.7.0
+    # too), so the oracles build at opt-level 1. wasip1 has no threads and
+    # aborts on panic, so only the kernel modules' tests run.
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+simd128"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.95.0"
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: wasmtime@36.0.0
+      - run: cargo test -p rusty_mp3 --lib --locked --target wasm32-wasip1 -- decode::synthesis decode::imdct encode::filterbank encode::quantize
+
   supply-chain:
     name: audit + deny + vet + SBOM (crate closure)
     runs-on: ubuntu-latest
