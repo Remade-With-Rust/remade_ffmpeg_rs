@@ -1,6 +1,50 @@
-//! GPU devices an encode session can run on.
-//!
-//! Only CUDA so far, and only as much of it as opening a session needs. The
-//! Direct3D 11 device arrives with the Windows release.
+//! GPU devices an encode session can run on: a CUDA context, or on Windows a
+//! Direct3D 11 device.
+
+use core::ffi::c_void;
+use std::sync::Arc;
+
+use crate::{abi, CudaContext, Error};
 
 pub(crate) mod cuda;
+#[cfg(target_os = "windows")]
+pub(crate) mod d3d11;
+
+/// What a session runs on.
+#[derive(Debug)]
+pub(crate) enum Device {
+    Cuda(Arc<CudaContext>),
+    #[cfg(target_os = "windows")]
+    D3d11(d3d11::D3d11Device),
+}
+
+impl Device {
+    /// Makes the device ready for driver calls on this thread. A CUDA context
+    /// must be current; a Direct3D 11 device needs nothing.
+    #[inline]
+    pub(crate) fn make_current(&self) -> Result<Option<cuda::CurrentGuard<'_>>, Error> {
+        match self {
+            Self::Cuda(cuda) => cuda.make_current().map(Some),
+            #[cfg(target_os = "windows")]
+            Self::D3d11(_) => Ok(None),
+        }
+    }
+
+    /// The context, if this is one.
+    pub(crate) fn cuda(&self) -> Option<&Arc<CudaContext>> {
+        match self {
+            Self::Cuda(cuda) => Some(cuda),
+            #[cfg(target_os = "windows")]
+            Self::D3d11(_) => None,
+        }
+    }
+
+    /// The device type and pointer `nvEncOpenEncodeSessionEx` takes.
+    pub(crate) fn to_abi(&self) -> (abi::NV_ENC_DEVICE_TYPE, *mut c_void) {
+        match self {
+            Self::Cuda(cuda) => (abi::NV_ENC_DEVICE_TYPE_CUDA, cuda.as_ptr()),
+            #[cfg(target_os = "windows")]
+            Self::D3d11(device) => (abi::NV_ENC_DEVICE_TYPE_DIRECTX, device.as_raw()),
+        }
+    }
+}

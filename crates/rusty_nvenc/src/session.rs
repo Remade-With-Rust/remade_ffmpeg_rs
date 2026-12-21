@@ -77,6 +77,7 @@ use crate::abi::{
 use crate::caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, CAP_NAMES};
 use crate::config::{Config, Frame, PictureType, PixelFormat, RateControl, Sample};
 use crate::device::cuda::{DeviceBuffer, Stream};
+use crate::device::Device;
 
 use crate::probe::{time, Stage};
 use crate::{CudaContext, Driver, Error, Status};
@@ -124,8 +125,13 @@ fn usable_error_text(text: &str) -> Option<&str> {
     (plain && says_something).then_some(text)
 }
 
-/// Opens an encode session on `cuda` and returns the raw encoder handle.
-fn open_raw(driver: &Driver, cuda: &CudaContext) -> Result<NonNull<c_void>, Error> {
+/// Opens an encode session on `device` and returns the raw encoder handle.
+/// The caller passes a live device of the stated kind (a live CUDA context,
+/// current on this thread, or a live Direct3D 11 device).
+fn open_raw(
+    driver: &Driver,
+    (kind, device): (abi::NV_ENC_DEVICE_TYPE, *mut c_void),
+) -> Result<NonNull<c_void>, Error> {
     let table = driver.functions();
     let (Some(open), Some(destroy)) = (table.nvEncOpenEncodeSessionEx, table.nvEncDestroyEncoder)
     else {
@@ -137,17 +143,16 @@ fn open_raw(driver: &Driver, cuda: &CudaContext) -> Result<NonNull<c_void>, Erro
 
     let mut params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::ZERO;
     params.version = abi::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-    params.deviceType = abi::NV_ENC_DEVICE_TYPE_CUDA;
-    params.device = cuda.as_ptr();
+    params.deviceType = kind;
+    params.device = device;
     params.apiVersion = abi::NVENCAPI_VERSION;
 
-    let _current = cuda.make_current()?;
     let mut encoder: *mut c_void = core::ptr::null_mut();
     // SAFETY: `open` is the driver's `NvEncOpenEncodeSessionEx`, from a table
     // the driver filled in and that `driver` keeps alive. `params` is a live
     // struct with the layout the driver expects (proven in `abi::layout`),
     // its version set, its device a live CUDA context that is current on
-    // this thread, and its reserved fields zero. `encoder` is a live local
+    // this thread or a live Direct3D 11 device, and its reserved fields zero. `encoder` is a live local
     // the driver writes one pointer to.
     let opened = Status(unsafe { open(&mut params, &mut encoder) });
     match (opened.is_success(), NonNull::new(encoder)) {
@@ -192,14 +197,14 @@ fn open_raw(driver: &Driver, cuda: &CudaContext) -> Result<NonNull<c_void>, Erro
 ///   close cleanly.
 /// - [`Error::Cuda`]: the context could not be made current.
 pub fn probe_session(driver: &Driver, cuda: &CudaContext) -> Result<(), Error> {
-    let encoder = open_raw(driver, cuda)?;
+    let _current = cuda.make_current()?;
+    let encoder = open_raw(driver, (abi::NV_ENC_DEVICE_TYPE_CUDA, cuda.as_ptr()))?;
     let destroy = driver
         .functions()
         .nvEncDestroyEncoder
         .ok_or(Error::IncompleteFunctionTable {
             function: "nvEncDestroyEncoder",
         })?;
-    let _current = cuda.make_current()?;
     // SAFETY: `encoder` is the handle `open_raw` just returned, not yet
     // destroyed and not used again; its context is current.
     check("nvEncDestroyEncoder", unsafe { destroy(encoder.as_ptr()) })
@@ -241,7 +246,8 @@ struct Current {
 /// from any thread.
 pub struct Session {
     encoder: NonNull<c_void>,
-    initialized: Option<Initialized>,
+    /// What `initialize` settled; a resize changes the size in it.
+    initialized: Cell<Option<Initialized>>,
     /// The parameters the encoder runs with, as last handed to
     /// `nvEncInitializeEncoder` or `nvEncReconfigureEncoder`: what a
     /// reconfiguration starts from.
@@ -270,7 +276,7 @@ pub struct Session {
     /// encoder's queued work (measured: 0.6 to 1.45 ms per 1080p frame with
     /// B-frames, against 0.3 ms without). `None`: plain synchronous copies.
     copy_stream: Option<Stream>,
-    cuda: Arc<CudaContext>,
+    device: Device,
     driver: Arc<Driver>,
 }
 
@@ -296,17 +302,38 @@ impl Session {
     ///   and so on; the status says which).
     /// - [`Error::Cuda`]: the context could not be made current.
     pub fn open(driver: Arc<Driver>, cuda: Arc<CudaContext>) -> Result<Self, Error> {
-        let encoder = open_raw(&driver, &cuda)?;
+        Self::open_on(driver, Device::Cuda(cuda))
+    }
+
+    /// Opens an encode session on a Direct3D 11 device, for frames that are
+    /// textures of that device. It needs no CUDA.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotNvidia`] if the device is on another vendor's GPU;
+    /// [`Error::Driver`] with call `nvEncOpenEncodeSessionEx` if the driver
+    /// refuses the session.
+    #[cfg(target_os = "windows")]
+    pub fn open_d3d11(driver: Arc<Driver>, device: &crate::D3d11Device) -> Result<Self, Error> {
+        device.require_nvidia()?;
+        Self::open_on(driver, Device::D3d11(device.clone()))
+    }
+
+    fn open_on(driver: Arc<Driver>, device: Device) -> Result<Self, Error> {
+        let encoder = {
+            let _current = device.make_current()?;
+            open_raw(&driver, device.to_abi())?
+        };
         Ok(Self {
             encoder,
-            initialized: None,
+            initialized: Cell::new(None),
             current: RefCell::new(None),
             unflushed: Cell::new(false),
             picture: RefCell::new(Box::new(NV_ENC_PIC_PARAMS::ZERO)),
             lock: RefCell::new(Box::new(NV_ENC_LOCK_BITSTREAM::ZERO)),
             stream: None,
             copy_stream: None,
-            cuda,
+            device,
             driver,
         })
     }
@@ -317,10 +344,15 @@ impl Session {
         &self.driver
     }
 
-    /// The CUDA context this session runs on.
+    /// The CUDA context this session runs on, or `None` on a Direct3D 11
+    /// device.
     #[must_use]
-    pub fn cuda(&self) -> &Arc<CudaContext> {
-        &self.cuda
+    pub fn cuda(&self) -> Option<&Arc<CudaContext>> {
+        self.device.cuda()
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
     }
 
     /// The driver's description of the last error on this session, if it has
@@ -332,7 +364,7 @@ impl Session {
     #[must_use]
     pub fn last_error_string(&self) -> Option<String> {
         let get = self.driver.functions().nvEncGetLastErrorString?;
-        let _current = self.cuda.make_current().ok()?;
+        let _current = self.device.make_current().ok()?;
         // SAFETY: `self.encoder` is a live session handle with its context
         // current; the function takes nothing else.
         let text = unsafe { get(self.encoder.as_ptr()) };
@@ -352,14 +384,20 @@ impl Session {
     fn check(&self, call: &'static str, status: NVENCSTATUS) -> Result<(), Error> {
         let status = Status(status);
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(Error::Driver {
-                call,
-                status,
-                detail: self.last_error_string().unwrap_or_default(),
-            })
+            return Ok(());
         }
+        // A lost device is the cause, whatever the driver calls it.
+        #[cfg(target_os = "windows")]
+        if let Device::D3d11(device) = &self.device {
+            if let Some(lost) = device.lost() {
+                return Err(lost);
+            }
+        }
+        Err(Error::Driver {
+            call,
+            status,
+            detail: self.last_error_string().unwrap_or_default(),
+        })
     }
 
     /// Runs one of the driver's "count, then fill an array" query pairs.
@@ -392,7 +430,7 @@ impl Session {
         let get_count = entry!(self, nvEncGetEncodeGUIDCount)?;
         let get = entry!(self, nvEncGetEncodeGUIDs)?;
         let enc = self.encoder.as_ptr();
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         let guids = self.list(
             GUID::ZERO,
             |n| {
@@ -426,7 +464,7 @@ impl Session {
         param.version = abi::NV_ENC_CAPS_PARAM_VER;
         param.capsToQuery = cap;
         let mut value: c_int = 0;
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live session handle, context current. `param` is a live
         // struct with the driver's layout (proven in `abi::layout`), version
         // set, reserved fields zero. `value` is a live `int` the driver
@@ -448,7 +486,7 @@ impl Session {
     pub fn capabilities(&self, codec: Codec) -> Result<CodecCapabilities, Error> {
         let enc = self.encoder.as_ptr();
         let guid = codec.guid();
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
 
         let profile_count = entry!(self, nvEncGetEncodeProfileGUIDCount)?;
         let profile_get = entry!(self, nvEncGetEncodeProfileGUIDs)?;
@@ -544,8 +582,8 @@ impl Session {
     // eager value is a drop (`drop_in_place<Error>`) on every success, once
     // per frame; clippy cannot see that cost.
     #[allow(clippy::unnecessary_lazy_evaluations)]
-    pub(crate) fn initialized(&self) -> Result<&Initialized, Error> {
-        self.initialized.as_ref().ok_or_else(|| Error::InvalidCall {
+    pub(crate) fn initialized(&self) -> Result<Initialized, Error> {
+        self.initialized.get().ok_or_else(|| Error::InvalidCall {
             reason: "the session has no encoder initialised yet",
         })
     }
@@ -557,7 +595,7 @@ impl Session {
     /// no bitstream buffer) can exist yet.
     pub(crate) fn initialize(&mut self, config: &Config) -> Result<(), Error> {
         config.validate()?;
-        if self.initialized.is_some() {
+        if self.initialized.get().is_some() {
             return Err(Error::InvalidCall {
                 reason: "the session already has an encoder initialised",
             });
@@ -568,7 +606,7 @@ impl Session {
         let preset = config.preset.guid();
         let tuning = config.tuning.to_abi();
         let enc = self.encoder.as_ptr();
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
 
         let mut preset_config = Box::new(NV_ENC_PRESET_CONFIG::ZERO);
         preset_config.version = abi::NV_ENC_PRESET_CONFIG_VER;
@@ -629,8 +667,9 @@ impl Session {
         // their encoding (AV1 writes it into the sequence header); HEVC's
         // output already holds pictures over one raw frame, and AV1 reports
         // a picture too large for its buffer as an error.
-        let (mut max_width, mut max_height) = (config.width, config.height);
-        if config.codec == Codec::H264 {
+        let (mut max_width, mut max_height) =
+            config.max_size.unwrap_or((config.width, config.height));
+        if config.codec == Codec::H264 && config.max_size.is_none() {
             if let Ok(caps) = self.capabilities(config.codec) {
                 max_width = config
                     .width
@@ -713,7 +752,7 @@ impl Session {
             **l = NV_ENC_LOCK_BITSTREAM::ZERO;
             l.version = abi::NV_ENC_LOCK_BITSTREAM_VER;
         }
-        self.initialized = Some(Initialized {
+        self.initialized.set(Some(Initialized {
             width: config.width,
             height: config.height,
             gop_length: encode_config.gopLength,
@@ -722,7 +761,7 @@ impl Session {
             pixel_format: config.pixel_format,
             #[cfg(feature = "fault-injection")]
             fault: config.fault,
-        });
+        }));
         Ok(())
     }
 
@@ -742,8 +781,8 @@ impl Session {
 
     fn open_io_stream(&self) -> Option<Stream> {
         let set = self.driver.functions().nvEncSetIOCudaStreams?;
-        let stream = self.cuda.create_stream().ok()?;
-        let _current = self.cuda.make_current().ok()?;
+        let stream = self.device.cuda()?.create_stream().ok()?;
+        let _current = self.device.make_current().ok()?;
         let handle = stream.handle_ptr();
         // SAFETY: live, initialised session handle, context current. Both
         // arguments point at the stream's handle, which stays at that
@@ -762,7 +801,7 @@ impl Session {
     /// Makes the private stream synchronous uploads are queued on (see
     /// `copy_stream`). Without it they use plain synchronous copies.
     pub(crate) fn use_copy_stream(&mut self) {
-        self.copy_stream = self.cuda.create_stream().ok();
+        self.copy_stream = self.device.cuda().and_then(|c| c.create_stream().ok());
     }
 
     /// Waits for a queued upload to finish reading the caller's frame.
@@ -791,7 +830,7 @@ impl Session {
         request.version = abi::NV_ENC_RECONFIGURE_PARAMS_VER;
         request.reInitEncodeParams = *current.params;
         request.reInitEncodeParams.encodeConfig = &mut *config;
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live, initialised session handle, context current.
         // `request` is a live struct with the driver's layout (proven in
         // `abi::layout`), version set, `resetEncoder` and `forceIDR` zero,
@@ -808,6 +847,59 @@ impl Session {
         Ok(())
     }
 
+    /// Changes the picture size of the running encoder in place
+    /// (`nvEncReconfigureEncoder` with a reset and an IDR). Within the maximum
+    /// size the session was initialised with. The driver must hold no picture.
+    pub(crate) fn reconfigure_size(&self, width: u32, height: u32) -> Result<(), Error> {
+        let mut init = self.initialized()?;
+        let reconfigure = entry!(self, nvEncReconfigureEncoder)?;
+        let mut current = self.current.borrow_mut();
+        let current = current.as_mut().ok_or(Error::InvalidCall {
+            reason: "the session has no encoder initialised yet",
+        })?;
+        let (max_width, max_height) = (
+            current.params.maxEncodeWidth,
+            current.params.maxEncodeHeight,
+        );
+        if width > max_width || height > max_height {
+            return Err(Error::InvalidConfig {
+                reason: "the new size is larger than the encoder's maximum size (Config::max_size)",
+            });
+        }
+        let mut config = current.config.clone();
+        let mut request = Box::new(NV_ENC_RECONFIGURE_PARAMS::ZERO);
+        request.version = abi::NV_ENC_RECONFIGURE_PARAMS_VER;
+        request.reInitEncodeParams = *current.params;
+        request.reInitEncodeParams.encodeConfig = &mut *config;
+        request.reInitEncodeParams.encodeWidth = width;
+        request.reInitEncodeParams.encodeHeight = height;
+        request.reInitEncodeParams.darWidth = width;
+        request.reInitEncodeParams.darHeight = height;
+        let mut bits = NV_ENC_RECONFIGURE_PARAMS::resetEncoder.insert(request.bitfields, 1);
+        bits = NV_ENC_RECONFIGURE_PARAMS::forceIDR.insert(bits, 1);
+        request.bitfields = bits;
+        let _current = self.device.make_current()?;
+        // SAFETY: as in `reconfigure_rate_control`, with the size fields
+        // changed within the maximum the session was initialised with, and
+        // the reset and IDR flags set. No picture is held: the one caller,
+        // `Encoder::resize`, drains the session first.
+        self.check("nvEncReconfigureEncoder", unsafe {
+            reconfigure(self.encoder.as_ptr(), &mut *request)
+        })?;
+        current.params.encodeWidth = width;
+        current.params.encodeHeight = height;
+        current.params.darWidth = width;
+        current.params.darHeight = height;
+        current.config = config;
+        current.params.encodeConfig = &mut *current.config;
+        let mut p = self.picture.borrow_mut();
+        p.inputWidth = width;
+        p.inputHeight = height;
+        (init.width, init.height) = (width, height);
+        self.initialized.set(Some(init));
+        Ok(())
+    }
+
     /// The stream's parameter sets (SPS and PPS for H.264; VPS, SPS and PPS
     /// for HEVC), in Annex B form; for AV1, the sequence header OBU.
     pub(crate) fn parameter_sets(&self) -> Result<Vec<u8>, Error> {
@@ -820,7 +912,7 @@ impl Session {
         payload.inBufferSize = abi::NV_MAX_SEQ_HDR_LEN;
         payload.spsppsBuffer = buffer.as_mut_ptr().cast();
         payload.outSPSPPSPayloadSize = &mut written;
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live, initialised session handle, context current.
         // `payload` is a live struct with the driver's layout, version set;
         // `spsppsBuffer` points at `inBufferSize` writable bytes and
@@ -835,14 +927,17 @@ impl Session {
     /// Allocates CUDA memory for one NV12 or P010 picture of the session's
     /// size and registers it as an encoder input.
     pub(crate) fn create_input_surface(&self) -> Result<InputSurface<'_>, Error> {
-        let init = *self.initialized()?;
+        let init = self.initialized()?;
         let register = entry!(self, nvEncRegisterResource)?;
         let (width, height) = (init.width as usize, init.height as usize);
         // A row is `width` samples of one or two bytes.
         let row_bytes = width * init.pixel_format.bytes_per_sample();
         // NV12 and P010: `height` luma rows, then `height / 2` rows of
         // chroma pairs.
-        let buffer = self.cuda.alloc_pitched(row_bytes, height + height / 2)?;
+        let cuda = self.device.cuda().ok_or(Error::InvalidCall {
+            reason: "this encoder runs on a Direct3D 11 device: send it textures",
+        })?;
+        let buffer = cuda.alloc_pitched(row_bytes, height + height / 2)?;
         let pitch = u32::try_from(buffer.pitch()).map_err(|_| Error::Cuda {
             call: "cuMemAllocPitch_v2",
             // CUDA_ERROR_UNKNOWN: no real pitch is this large.
@@ -869,7 +964,7 @@ impl Session {
             _ => {}
         }
 
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live, initialised session handle, context current.
         // `params` is a live struct with the driver's layout, version set,
         // reserved fields zero. `resourceToRegister` is device memory of the
@@ -890,10 +985,71 @@ impl Session {
         Ok(InputSurface {
             session: self,
             registered,
-            buffer,
+            memory: Memory::Cuda(buffer),
             width: init.width,
             height: init.height,
             pitch,
+            pixel_format: init.pixel_format,
+        })
+    }
+
+    /// Registers the caller's texture as an encoder input: the driver reads
+    /// it where it is.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn register_texture(
+        &self,
+        texture: &crate::D3d11Texture,
+    ) -> Result<InputSurface<'_>, Error> {
+        let init = self.initialized()?;
+        let register = entry!(self, nvEncRegisterResource)?;
+        let Device::D3d11(device) = &self.device else {
+            return Err(Error::InvalidCall {
+                reason: "textures need an encoder made with `Encoder::with_d3d11`",
+            });
+        };
+        let invalid = |reason| Err(Error::InvalidFrame { reason });
+        if texture.device().as_raw() != device.as_raw() {
+            return invalid("the texture belongs to another Direct3D 11 device");
+        }
+        if texture.format() != init.pixel_format {
+            return invalid("the texture's format is not the encoder's pixel format");
+        }
+        if (texture.width(), texture.height()) != (init.width, init.height) {
+            return invalid("the texture's size is not the encoder's frame size");
+        }
+        let texture = texture.clone();
+        let mut params = NV_ENC_REGISTER_RESOURCE::ZERO;
+        params.version = abi::NV_ENC_REGISTER_RESOURCE_VER;
+        params.resourceType = abi::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+        params.width = init.width;
+        params.height = init.height;
+        // `pitch` stays 0: the API's rule for Direct3D resources.
+        params.resourceToRegister = texture.as_raw();
+        params.bufferFormat = init.pixel_format.to_abi();
+        params.bufferUsage = abi::NV_ENC_INPUT_IMAGE;
+        // SAFETY: live, initialised session handle on a Direct3D 11 device.
+        // `params` is a live struct with the driver's layout, version set,
+        // reserved fields zero. `resourceToRegister` is a live texture of
+        // that device with one plane set of the declared size and format
+        // (checked above); `texture`, a counted reference, keeps it alive for
+        // as long as the registration exists (it moves into the surface
+        // below).
+        self.check("nvEncRegisterResource", unsafe {
+            register(self.encoder.as_ptr(), &mut params)
+        })?;
+        let registered = NonNull::new(params.registeredResource).ok_or(Error::Driver {
+            call: "nvEncRegisterResource",
+            status: Status(abi::NV_ENC_ERR_RESOURCE_REGISTER_FAILED),
+            detail: String::new(),
+        })?;
+        Ok(InputSurface {
+            session: self,
+            registered,
+            memory: Memory::Texture(texture),
+            width: init.width,
+            height: init.height,
+            // The picture's `inputPitch` for Direct3D input is its width.
+            pitch: init.width,
             pixel_format: init.pixel_format,
         })
     }
@@ -904,7 +1060,7 @@ impl Session {
         let create = entry!(self, nvEncCreateBitstreamBuffer)?;
         let mut params = NV_ENC_CREATE_BITSTREAM_BUFFER::ZERO;
         params.version = abi::NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live, initialised session handle, context current.
         // `params` is a live struct with the driver's layout, version set,
         // everything else zero (size and heap are chosen by the driver).
@@ -965,7 +1121,7 @@ impl Session {
             _ => {}
         }
 
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // From here the driver may hold the picture, whatever it returns.
         self.unflushed.set(true);
         // SAFETY: live, initialised session handle, context current.
@@ -996,7 +1152,7 @@ impl Session {
         let mut params = Box::new(NV_ENC_PIC_PARAMS::ZERO);
         params.version = abi::NV_ENC_PIC_PARAMS_VER;
         params.encodePicFlags = abi::NV_ENC_PIC_FLAG_EOS.0;
-        let _current = self.cuda.make_current()?;
+        let _current = self.device.make_current()?;
         // SAFETY: live, initialised session handle, context current.
         // `params` is a live struct with the driver's layout, version set
         // and only the end-of-stream flag besides: the API takes no input
@@ -1028,7 +1184,7 @@ impl Drop for Session {
         self.flush_before_release();
         // If the context cannot be made current the destroy below fails
         // too; neither can be reported from `drop`.
-        let _current = self.cuda.make_current();
+        let _current = self.device.make_current();
         // SAFETY: `self.encoder` came from `nvEncOpenEncodeSessionEx` and is
         // destroyed only here. Nothing made from the session is left:
         // surfaces and buffers borrow it, so they are gone before it drops,
@@ -1044,7 +1200,7 @@ impl Drop for Session {
 impl core::fmt::Debug for Session {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Session")
-            .field("initialized", &self.initialized)
+            .field("initialized", &self.initialized.get())
             .finish_non_exhaustive()
     }
 }
@@ -1058,14 +1214,24 @@ pub(crate) struct Picture {
     pub(crate) force_keyframe: bool,
 }
 
-/// CUDA memory for one NV12 or P010 picture, registered with a session as an
-/// encoder input. Unregistered, then freed, on drop.
+/// Where a surface's picture is.
+enum Memory<'s> {
+    /// The session's own CUDA memory, which frames are uploaded to.
+    Cuda(DeviceBuffer<'s>),
+    /// The caller's texture, read in place. The counted reference keeps it
+    /// alive.
+    #[cfg(target_os = "windows")]
+    Texture(crate::D3d11Texture),
+}
+
+/// GPU memory holding one picture, registered with a session as an encoder
+/// input. Unregistered, then freed (or let go of), on drop.
 pub(crate) struct InputSurface<'s> {
     session: &'s Session,
     registered: NonNull<c_void>,
     /// Declared after `registered` is released in `drop`: the memory is
     /// freed only once the driver no longer knows it.
-    buffer: DeviceBuffer<'s>,
+    memory: Memory<'s>,
     width: u32,
     height: u32,
     pitch: u32,
@@ -1076,6 +1242,16 @@ impl<'s> InputSurface<'s> {
     /// The session the surface belongs to.
     pub(crate) fn session(&self) -> &'s Session {
         self.session
+    }
+
+    /// The caller's texture this surface is, by address; `None` for the
+    /// session's own memory.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn texture(&self) -> Option<*mut c_void> {
+        match &self.memory {
+            Memory::Texture(t) => Some(t.as_raw()),
+            Memory::Cuda(_) => None,
+        }
     }
 
     /// The row pitch of the device memory, in bytes.
@@ -1132,21 +1308,28 @@ impl<'s> InputSurface<'s> {
         height: usize,
         stream: Option<&Stream>,
     ) -> Result<(), Error> {
+        #[allow(clippy::infallible_destructuring_match)]
+        let buffer = match &mut self.memory {
+            Memory::Cuda(buffer) => buffer,
+            #[cfg(target_os = "windows")]
+            Memory::Texture(_) => {
+                return Err(Error::InvalidCall {
+                    reason: "a frame in CPU memory cannot be uploaded to the caller's texture",
+                })
+            }
+        };
         if y_pitch == uv_pitch {
             // One buffer holding the luma rows and then the chroma rows at
             // one pitch (what `Frame::from_nv12` and `from_p010` make):
             // one driver call for both planes instead of two.
-            if let Some(result) = self
-                .buffer
+            if let Some(result) = buffer
                 .copy_adjacent_planes_from_host(frame.y, frame.uv, y_pitch, row, height, stream)
             {
                 return result;
             }
         }
-        self.buffer
-            .copy_rows_from_host(frame.y, y_pitch, 0, row, height, stream)?;
-        self.buffer
-            .copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2, stream)
+        buffer.copy_rows_from_host(frame.y, y_pitch, 0, row, height, stream)?;
+        buffer.copy_rows_from_host(frame.uv, uv_pitch, height, row, height / 2, stream)
     }
 
     /// Maps the surface for encoding. The mapping owns the surface until it
@@ -1160,7 +1343,7 @@ impl<'s> InputSurface<'s> {
         let mut params = NV_ENC_MAP_INPUT_RESOURCE::ZERO;
         params.version = abi::NV_ENC_MAP_INPUT_RESOURCE_VER;
         params.registeredResource = self.registered.as_ptr();
-        let current = match self.session.cuda.make_current() {
+        let current = match self.session.device.make_current() {
             Ok(current) => current,
             Err(e) => return Err((e, self)),
         };
@@ -1199,12 +1382,12 @@ impl Drop for InputSurface<'_> {
         let Some(unregister) = self.session.driver.functions().nvEncUnregisterResource else {
             return;
         };
-        let _current = self.session.cuda.make_current();
+        let _current = self.session.device.make_current();
         // SAFETY: `self.registered` came from `nvEncRegisterResource` on
         // this session, which is still open (`self.session` is a live
         // borrow), is not mapped (a mapping owns the surface, so this drop
         // cannot run while one exists), and is unregistered only here. The
-        // device memory is freed after this, when `self.buffer` drops.
+        // memory is freed after this, when `self.memory` drops.
         unsafe {
             unregister(self.session.encoder.as_ptr(), self.registered.as_ptr());
         }
@@ -1250,7 +1433,7 @@ impl<'s> MappedInput<'s> {
         let Some(unmap) = surface.session.driver.functions().nvEncUnmapInputResource else {
             return;
         };
-        let _current = surface.session.cuda.make_current();
+        let _current = surface.session.device.make_current();
         // SAFETY: `mapped` came from `nvEncMapInputResource` on this
         // session, which is still open, and is unmapped exactly once: the
         // two callers (`unmap` and `drop`) are told apart by `surface`
@@ -1339,7 +1522,7 @@ impl<'s> BitstreamBuffer<'s> {
         // other inputs zero); the driver overwrites every output field.
         let mut params = self.session.lock.borrow_mut();
         params.outputBitstream = self.buffer.as_ptr();
-        let _current = self.session.cuda.make_current()?;
+        let _current = self.session.device.make_current()?;
         // SAFETY: live session handle, context current. `params` is a live
         // struct with the driver's layout, version set, reserved fields
         // zero (so `doNotWait` is 0: the call blocks until the picture is
@@ -1369,6 +1552,12 @@ impl<'s> BitstreamBuffer<'s> {
             });
         }
         Ok(guard)
+    }
+
+    /// The caller's texture of the submission it holds, by address.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn texture(&self) -> Option<*mut c_void> {
+        self.held.as_ref()?.surface.as_ref()?.texture()
     }
 
     /// Whether the buffer holds a submission whose output has not been
@@ -1408,7 +1597,7 @@ impl Drop for BitstreamBuffer<'_> {
         let Some(destroy) = self.session.driver.functions().nvEncDestroyBitstreamBuffer else {
             return;
         };
-        let _current = self.session.cuda.make_current();
+        let _current = self.session.device.make_current();
         // SAFETY: `self.buffer` came from `nvEncCreateBitstreamBuffer` on
         // this session, which is still open, is not locked (a lock borrows
         // the buffer, so this drop cannot run while one exists), and is
@@ -1455,7 +1644,7 @@ impl Drop for LockedBitstream<'_, '_> {
         let Some(unlock) = session.driver.functions().nvEncUnlockBitstream else {
             return;
         };
-        let _current = session.cuda.make_current();
+        let _current = session.device.make_current();
         // SAFETY: the buffer was locked by the `nvEncLockBitstream` call
         // that made this guard, on this session, which is still open; it is
         // unlocked only here.

@@ -26,15 +26,21 @@ pub enum PixelFormat {
     /// [`P010Frame`]s (`Frame` of `u16`). HEVC (it encodes Main 10) and AV1
     /// (a 10-bit Main stream).
     P010,
+    /// 8-bit blue, green, red, alpha, one byte each: what Windows captures and
+    /// games draw. The GPU converts it to 4:2:0 as it encodes. Only as a
+    /// Direct3D 11 texture (`Encoder::with_d3d11`), not from CPU memory.
+    Bgra8,
 }
 
 impl PixelFormat {
-    /// The sample type of the format's frames, in bytes.
+    /// The sample type of the format's frames, in bytes; a whole pixel for
+    /// [`PixelFormat::Bgra8`].
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Nv12 => 1,
             Self::P010 => 2,
+            Self::Bgra8 => 4,
         }
     }
 
@@ -44,14 +50,48 @@ impl PixelFormat {
         match self {
             Self::Nv12 => abi::NV_ENC_BUFFER_FORMAT_NV12,
             Self::P010 => abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+            Self::Bgra8 => abi::NV_ENC_BUFFER_FORMAT_ARGB,
         }
     }
 }
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
+pub(crate) mod sealed {
+    /// A buffer of samples of either type.
+    #[derive(Debug)]
+    pub enum Stored {
+        Eight(Vec<u8>),
+        Ten(Vec<u16>),
+    }
+
+    pub trait Sealed: Sized {
+        fn store(samples: Vec<Self>) -> Stored;
+        /// The buffer again, or a new one if it holds the other type.
+        fn reuse(stored: Stored) -> Vec<Self>;
+    }
+
+    impl Sealed for u8 {
+        fn store(samples: Vec<Self>) -> Stored {
+            Stored::Eight(samples)
+        }
+        fn reuse(stored: Stored) -> Vec<Self> {
+            match stored {
+                Stored::Eight(samples) => samples,
+                Stored::Ten(_) => Vec::new(),
+            }
+        }
+    }
+
+    impl Sealed for u16 {
+        fn store(samples: Vec<Self>) -> Stored {
+            Stored::Ten(samples)
+        }
+        fn reuse(stored: Stored) -> Vec<Self> {
+            match stored {
+                Stored::Ten(samples) => samples,
+                Stored::Eight(_) => Vec::new(),
+            }
+        }
+    }
 }
 
 /// A sample type a [`Frame`] can hold: `u8` for [`PixelFormat::Nv12`],
@@ -423,6 +463,12 @@ pub enum Fault {
     /// Send this `inputPixelBitDepthMinus8` in the AV1 configuration instead
     /// of the one the pixel format needs.
     Av1InputBitDepthMinus8(u32),
+    /// `WatchedEncoder` only: opening the session never returns. The driver is
+    /// not called, so this works on a machine without a GPU.
+    StuckOpen,
+    /// `WatchedEncoder` only: encoding the frame with this number (counted
+    /// from 0) never returns.
+    StuckEncode(u32),
 }
 
 /// Everything needed to start an encoder.
@@ -468,6 +514,14 @@ pub struct Config {
     /// it back for reordering. Meant for streams without B-frames; `None`
     /// keeps the preset's.
     pub zero_reorder_delay: Option<bool>,
+    /// Spatial adaptive quantization (`enableAQ`, `aqStrength`): fewer bits in
+    /// busy areas, more in flat ones. `Some(0)` turns it off, 1 to 15 is its
+    /// strength; `None` keeps the preset's (off). Not with constant QP.
+    pub spatial_aq: Option<u8>,
+    /// Temporal adaptive quantization (`enableTemporalAQ`): more bits for
+    /// what stays still across frames. `None` keeps the preset's (off). Not
+    /// with constant QP.
+    pub temporal_aq: Option<bool>,
     /// H.264 settings. Must be left at their defaults for another codec.
     pub h264: H264Options,
     /// HEVC settings. Must be left at their defaults for another codec.
@@ -489,6 +543,12 @@ pub struct Config {
     /// then waits for the caller to upload the next frame. With a delay the
     /// two overlap. (FFmpeg's `-delay` is the same idea.)
     pub output_delay: Option<u32>,
+    /// The largest size [`Encoder::resize`](crate::Encoder::resize) may change
+    /// to, as (width, height). `None`: the frame size, and for H.264 twice it
+    /// each way (within the GPU's limit). The encoder's buffers are sized for
+    /// it. For AV1 it is written into the sequence header, so set it only when
+    /// you will resize: the bytes then differ from FFmpeg's.
+    pub max_size: Option<(u32, u32)>,
     /// The GPU, by CUDA ordinal. Used by `Encoder::new`, which creates its
     /// own device context.
     pub device: u32,
@@ -505,10 +565,11 @@ impl Config {
 
     /// The output delay of the high-quality tuning when
     /// [`Config::output_delay`] is `None` and the stream may carry B-frames
-    /// or lookahead. Measured natively on Windows (RTX 4060, H.264 P4 with
-    /// two B-frames): delay 2 took 8.9 s, 4 took 5.6 s and 8 took 3.7 s,
-    /// level with FFmpeg; the stream is identical at every delay.
-    pub const REORDER_OUTPUT_DELAY: u32 = 8;
+    /// or lookahead. Measured natively on Windows (RTX 4060, 1080p, P4 with
+    /// two B-frames): 4 is level with 8 for H.264, HEVC and AV1; 2 is level
+    /// for the first two and 3% slower for AV1. (It was 8 while uploads still
+    /// waited behind queued pictures.) The stream is identical at every delay.
+    pub const REORDER_OUTPUT_DELAY: u32 = 4;
 
     /// The largest [`Config::output_delay`].
     pub const MAX_OUTPUT_DELAY: u32 = 32;
@@ -549,10 +610,13 @@ impl Config {
             gop_length: None,
             b_frames: None,
             zero_reorder_delay: None,
+            spatial_aq: None,
+            temporal_aq: None,
             h264: H264Options::default(),
             hevc: HevcOptions::default(),
             av1: Av1Options::default(),
             output_delay: None,
+            max_size: None,
             device: 0,
             #[cfg(feature = "fault-injection")]
             fault: None,
@@ -691,6 +755,18 @@ impl Config {
         {
             return invalid("the output delay is at most 32 pictures");
         }
+        if let Some((w, h)) = self.max_size {
+            if w < self.width || h < self.height || w % 2 != 0 || h % 2 != 0 {
+                return invalid("the maximum size must be even and at least the frame size");
+            }
+        }
+        if self.spatial_aq.is_some_and(|s| s > 15) {
+            return invalid("the spatial AQ strength is 0 (off) to 15");
+        }
+        let aq = self.spatial_aq.is_some_and(|s| s > 0) || self.temporal_aq == Some(true);
+        if aq && matches!(self.rate_control, RateControl::ConstQp { .. }) {
+            return invalid("adaptive quantization needs a bitrate mode, not a constant QP");
+        }
         if self.gop_length == Some(0) {
             return invalid("the keyframe distance must be at least 1");
         }
@@ -804,7 +880,7 @@ impl Config {
         // input and the stream (FFmpeg sets the same two fields).
         bits = NV_ENC_CONFIG_HEVC::chromaFormatIDC.insert(bits, 1);
         let depth_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
             PixelFormat::P010 => 2,
         };
         #[cfg(feature = "fault-injection")]
@@ -854,7 +930,7 @@ impl Config {
         // 4:2:0; the input's bit depth, and the stream's.
         bits = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(bits, 1);
         let input_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
             PixelFormat::P010 => 2,
         };
         let stream_minus_8 = self.stream_bit_depth() - 8;
@@ -909,6 +985,17 @@ impl Config {
         if let Some(on) = self.zero_reorder_delay {
             config.rcParams.bitfields = abi::NV_ENC_RC_PARAMS::zeroReorderDelay
                 .insert(config.rcParams.bitfields, u32::from(on));
+        }
+        let rc = &mut config.rcParams;
+        if let Some(strength) = self.spatial_aq {
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::enableAQ.insert(rc.bitfields, u32::from(strength > 0));
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::aqStrength.insert(rc.bitfields, u32::from(strength));
+        }
+        if let Some(on) = self.temporal_aq {
+            rc.bitfields =
+                abi::NV_ENC_RC_PARAMS::enableTemporalAQ.insert(rc.bitfields, u32::from(on));
         }
         self.rate_control.apply(&mut config.rcParams);
     }

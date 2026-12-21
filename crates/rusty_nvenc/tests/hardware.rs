@@ -2652,10 +2652,10 @@ fn reconfigure_changes_the_bitrate_in_place() {
     println!("20 frames before: {before} bytes, after: {after} bytes");
     assert!(after > 2 * before, "before {before}, after {after}");
 
-    // A constant QP is not a reconfiguration this method makes, and a bad
-    // bitrate is refused before the driver sees it; the encoder goes on.
+    // A QP the codec does not have and a bad bitrate are refused before the
+    // driver sees them; the encoder goes on.
     assert!(matches!(
-        encoder.reconfigure(RateControl::const_qp(30)),
+        encoder.reconfigure(RateControl::const_qp(52)),
         Err(Error::InvalidConfig { .. })
     ));
     assert!(matches!(
@@ -2671,6 +2671,86 @@ fn reconfigure_changes_the_bitrate_in_place() {
         encoder.reconfigure(RateControl::cbr(1_000_000)),
         Err(Error::InvalidCall { .. })
     ));
+}
+
+/// A constant QP changes in place too, and lands exactly on the next frame:
+/// the pictures report the new QP, and the stream still decodes.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn reconfigure_changes_a_constant_qp_in_place() {
+    let source = clip(40);
+    for mut config in [config(), hevc_config()] {
+        config.gop_length = Some(Config::INFINITE_GOP);
+        config.output_delay = Some(0);
+        config.rate_control = RateControl::const_qp(20);
+        let mut encoder = Encoder::new(&config).expect("encoder");
+        let mut sizes = Vec::new();
+        for (i, data) in source.iter().enumerate() {
+            if i == 20 {
+                encoder
+                    .reconfigure(RateControl::const_qp(38))
+                    .expect("reconfigure");
+            }
+            let p = encoder
+                .encode(&frame_of(data, i as u64))
+                .expect("encode")
+                .expect("packet");
+            assert_eq!(p.keyframe, i == 0, "frame {i}: no keyframe at the switch");
+            assert_eq!(p.average_qp, if i < 20 { 20 } else { 38 }, "frame {i}");
+            sizes.push(p.data.len());
+        }
+        let (before, after) = (sizes[19], sizes[20]);
+        println!(
+            "{}: {before} bytes at QP 20, {after} at QP 38",
+            config.codec
+        );
+        assert!(after < before / 2, "{before} then {after}");
+    }
+}
+
+/// The watched encoder: the same stream as the plain one, and a stuck encode
+/// that ends in a timeout, after which nothing waits.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn a_watched_encoder_gives_the_same_stream() {
+    use std::time::Duration;
+    let source = clip(30);
+    let limit = Duration::from_secs(10);
+    let mut c = config();
+    c.b_frames = Some(2);
+    let want = encode_any(&mut Encoder::new(&c).expect("encoder"), &source).expect("encode");
+    let mut e = rusty_nvenc::WatchedEncoder::new(&c, limit).expect("watched");
+    let mut got = Vec::new();
+    for (i, data) in source.iter().enumerate() {
+        got.extend(e.encode(&frame_of(data, 100 + i as u64)).expect("encode"));
+    }
+    e.finish().expect("finish");
+    while let Some(p) = e.receive_packet().expect("packet") {
+        got.push(p);
+    }
+    assert_eq!(got, want);
+
+    #[cfg(feature = "fault-injection")]
+    {
+        let mut c = config();
+        c.output_delay = Some(0);
+        c.fault = Some(rusty_nvenc::Fault::StuckEncode(3));
+        let mut e = rusty_nvenc::WatchedEncoder::new(&c, limit).expect("watched");
+        e.set_limit(Duration::from_millis(200));
+        for data in &source[..3] {
+            assert!(e.encode(&frame_of(data, 0)).expect("encode").is_some());
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(e.encode(&frame_of(&source[3], 0)), Err(Error::Timeout));
+        assert_eq!(e.encode(&frame_of(&source[4], 0)), Err(Error::Timeout));
+        assert_eq!(e.finish(), Err(Error::Timeout));
+        drop(e);
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 }
 
 /// Variable bitrate with a ceiling holds roughly to its average and decodes.
@@ -2693,4 +2773,106 @@ fn vbr_with_a_ceiling_encodes_and_decodes() {
     let rate = bits as f64 * 30.0 / (packets.len() - 1) as f64;
     println!("VBR: {rate:.0} bit/s for a 1 Mbit/s average, 2 Mbit/s ceiling");
     assert!(rate < 2_000_000.0 * 1.1, "{rate}");
+}
+
+/// A moving gradient at any size, NV12.
+fn sized_frame(w: usize, h: usize, t: usize) -> Vec<u8> {
+    let mut f = vec![128u8; w * h * 3 / 2];
+    for y in 0..h {
+        for x in 0..w {
+            f[y * w + x] = (((x + 3 * t) * 255 / w + y * 200 / h) % 220 + 16) as u8;
+        }
+    }
+    f
+}
+
+/// `Encoder::resize`: smaller, then larger than at the start, within the
+/// maximum size, with and without B-frames. Every frame comes out once, the
+/// first picture of each size is an IDR, decode timestamps keep rising, and
+/// the whole stream decodes with each picture at its size.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn resize_changes_the_picture_size_in_place() {
+    let sizes = [(640usize, 360usize), (320, 180), (960, 540)];
+    for codec in [rusty_nvenc::Codec::H264, rusty_nvenc::Codec::Hevc] {
+        for b in [0u32, 2] {
+            let mut c = match codec {
+                rusty_nvenc::Codec::H264 => Config::h264(640, 360),
+                _ => Config::hevc(640, 360),
+            };
+            c.rate_control = RateControl::const_qp(24);
+            c.gop_length = Some(Config::INFINITE_GOP);
+            c.b_frames = Some(b);
+            c.max_size = Some((960, 540));
+            let mut e = Encoder::new(&c).expect("encoder");
+            let (mut packets, mut keys_at, mut index) = (Vec::new(), Vec::new(), 0u64);
+            for (k, &(w, h)) in sizes.iter().enumerate() {
+                if k > 0 {
+                    packets.extend(e.resize(w as u32, h as u32).expect("resize"));
+                    keys_at.push(index);
+                    assert_eq!((e.width(), e.height()), (w as u32, h as u32));
+                }
+                for t in 0..12 {
+                    let f = sized_frame(w, h, t);
+                    let frame = Frame::from_nv12(&f, w as u32, h as u32, index).expect("frame");
+                    packets.extend(e.encode(&frame).expect("encode"));
+                    index += 1;
+                }
+            }
+            e.finish().expect("finish");
+            while let Some(p) = e.receive_packet().expect("packet") {
+                packets.push(p);
+            }
+            assert_eq!(packets.len(), 36, "{codec} b{b}: every frame once");
+            for k in &keys_at {
+                let p = packets.iter().find(|p| p.pts == *k).expect("packet");
+                assert!(p.keyframe, "{codec} b{b}: frame {k} starts a new size");
+            }
+            let dts: Vec<i64> = packets.iter().map(|p| p.dts).collect();
+            assert!(
+                dts.windows(2).all(|w| w[0] < w[1]),
+                "{codec} b{b}: dts {dts:?}"
+            );
+            let stream: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+            let got: Vec<(usize, usize)> = match codec {
+                rusty_nvenc::Codec::H264 => rusty_h264::Decoder::new()
+                    .decode_stream(&stream)
+                    .expect("decode")
+                    .iter()
+                    .map(|f| (f.width, f.height))
+                    .collect(),
+                _ => {
+                    let mut d = rusty_h265::Decoder::new();
+                    d.push_annexb(&stream, None).expect("decode");
+                    d.flush();
+                    let mut v = Vec::new();
+                    while let Ok(f) = d.next_frame() {
+                        v.push((f.width, f.height));
+                    }
+                    v
+                }
+            };
+            let want: Vec<(usize, usize)> = sizes.iter().flat_map(|&s| [s; 12]).collect();
+            assert_eq!(got, want, "{codec} b{b}");
+            println!("{codec} b{b}: 3 sizes, {} bytes, decodes", stream.len());
+        }
+    }
+    // Refused: odd, and above the maximum. The encoder goes on.
+    let mut c = Config::h264(640, 360);
+    c.b_frames = Some(0);
+    c.output_delay = Some(0);
+    let mut e = Encoder::new(&c).expect("encoder");
+    assert!(matches!(
+        e.resize(641, 360),
+        Err(Error::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        e.resize(2560, 1440),
+        Err(Error::InvalidConfig { .. })
+    ));
+    let f = sized_frame(640, 360, 0);
+    assert!(e
+        .encode(&Frame::from_nv12(&f, 640, 360, 0).expect("frame"))
+        .expect("encode")
+        .is_some());
 }

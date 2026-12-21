@@ -41,6 +41,13 @@
 //! high|mmcss` raises this example's own thread (Windows: `SetThreadPriority`
 //! or the MMCSS "Games" task); the library never changes thread priority.
 //!
+//! `--texture nv12|bgra` (Windows) encodes Direct3D 11 textures in place
+//! instead of frames in CPU memory. The pictures are on the GPU before the
+//! clock starts, as a capture or a game leaves them. `--texture-copy 1` also
+//! copies each one, on the GPU and on the clock, into a texture of the
+//! encoder's own first: what a host does whose capture API lends its texture
+//! only briefly. With `bgra` the pictures are the same frames converted.
+//!
 //! Built with `--features stage-timing`, it also prints p50/p99/max of each
 //! driver stage per frame (upload, map, encode, lock, unlock, ...), from the
 //! library's stage counters read before and after every frame, and the
@@ -96,6 +103,8 @@ struct Args {
     pace: u32,
     priority: String,
     pinned: bool,
+    texture: Option<String>,
+    texture_copy: bool,
 }
 
 fn usage() -> ! {
@@ -103,7 +112,8 @@ fn usage() -> ! {
         "usage: nvenc_lowlat [--codec hevc|h264|av1] [--size WxH] [--fps N] [--bitrate BPS] \
          [--vbv BITS] [--preset p1..p7] [--tune ull|ll|hq] [--frames N] [--warmup N] \
          [--idr-every N (0: never)] [--input clip.nv12] [--out stream] [--pace FPS] \
-         [--priority none|high|mmcss] [--pinned 0|1]"
+         [--priority none|high|mmcss] [--pinned 0|1] \
+         [--texture nv12|bgra [--texture-copy 0|1]]"
     );
     std::process::exit(2)
 }
@@ -126,6 +136,8 @@ fn parse_args() -> Args {
         pace: 0,
         priority: String::from("none"),
         pinned: false,
+        texture: None,
+        texture_copy: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -170,6 +182,8 @@ fn parse_args() -> Args {
             "--pace" => a.pace = number() as u32,
             "--priority" => a.priority = value,
             "--pinned" => a.pinned = value == "1",
+            "--texture" if ["nv12", "bgra"].contains(&value.as_str()) => a.texture = Some(value),
+            "--texture-copy" => a.texture_copy = value == "1",
             _ => usage(),
         }
     }
@@ -440,6 +454,96 @@ impl Stages {
     fn print(&self) {}
 }
 
+/// The frames as textures on the GPU (`--texture`).
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+struct Textures {
+    frames: Vec<rusty_nvenc::D3d11Texture>,
+    /// The encoder's own texture, for `--texture-copy 1`.
+    own: Option<rusty_nvenc::D3d11Texture>,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+impl Textures {
+    fn open(a: &Args, cfg: &mut Config, source: &[Vec<u8>]) -> Result<(Self, Encoder), Error> {
+        use rusty_nvenc::{D3d11Device, PixelFormat};
+        let (w, h) = (a.width as usize, a.height as usize);
+        let bgra = a.texture.as_deref() == Some("bgra");
+        if bgra {
+            cfg.pixel_format = PixelFormat::Bgra8;
+        }
+        let device = D3d11Device::create()?;
+        let encoder = Encoder::with_d3d11(cfg, &device)?;
+        let new = || device.create_texture(cfg.pixel_format, a.width, a.height);
+        // As many as the encoder remembers, less its own.
+        let frames = source.iter().take(Encoder::MAX_TEXTURES - 1);
+        let frames = frames
+            .map(|f| {
+                let t = new()?;
+                if bgra {
+                    t.write(&to_bgra(f, w, h), w * 4)?;
+                } else {
+                    t.write(f, w)?;
+                }
+                Ok(t)
+            })
+            .collect::<Result<_, Error>>()?;
+        let own = if a.texture_copy { Some(new()?) } else { None };
+        Ok((Self { frames, own }, encoder))
+    }
+
+    fn encode(
+        &self,
+        encoder: &mut Encoder,
+        i: usize,
+        force: bool,
+    ) -> Result<Option<rusty_nvenc::Packet>, Error> {
+        let mut texture = &self.frames[i % self.frames.len()];
+        if let Some(own) = &self.own {
+            own.copy_from(texture)?;
+            texture = own;
+        }
+        let mut frame = rusty_nvenc::TextureFrame::new(texture, i as u64);
+        frame.duration = 1;
+        frame.force_keyframe = force;
+        encoder.encode_texture(&frame)
+    }
+}
+
+/// NV12 (BT.601, limited range) to BGRA.
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+fn to_bgra(f: &[u8], w: usize, h: usize) -> Vec<u8> {
+    (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let at = w * h + y / 2 * w + x / 2 * 2;
+            let l = 1.164 * (f32::from(f[i]) - 16.0);
+            let (cb, cr) = (f32::from(f[at]) - 128.0, f32::from(f[at + 1]) - 128.0);
+            let (r, g, b) = (l + 1.596 * cr, l - 0.392 * cb - 0.813 * cr, l + 2.017 * cb);
+            [b as u8, g as u8, r as u8, 255]
+        })
+        .collect()
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+struct Textures;
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+impl Textures {
+    fn open(_: &Args, _: &mut Config, _: &[Vec<u8>]) -> Result<(Self, Encoder), Error> {
+        Err(Error::Unsupported {
+            reason: "textures need Windows x86-64",
+        })
+    }
+    fn encode(
+        &self,
+        _: &mut Encoder,
+        _: usize,
+        _: bool,
+    ) -> Result<Option<rusty_nvenc::Packet>, Error> {
+        Ok(None)
+    }
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -449,7 +553,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn run(a: &Args) -> Result<bool, Error> {
-    let cfg = config(a);
+    let mut cfg = config(a);
     let (w, h) = (a.width as usize, a.height as usize);
     let frame_bytes = w * h * 3 / 2;
     let source: Vec<Vec<u8>> = match &a.input {
@@ -494,7 +598,14 @@ fn run(a: &Args) -> Result<bool, Error> {
         },
         raise_priority(&a.priority)
     );
-    let mut encoder = Encoder::new(&cfg)?;
+    let (textures, mut encoder) = match &a.texture {
+        Some(kind) => {
+            println!("input: {kind} textures, GPU copy first: {}", a.texture_copy);
+            let (t, e) = Textures::open(a, &mut cfg, &source)?;
+            (Some(t), e)
+        }
+        None => (None, Encoder::new(&cfg)?),
+    };
     let mut stages = Stages::new();
     // `--pinned 1`: each frame is copied (outside the timed window, as a
     // capture would write it) into one page-locked buffer and sent from there.
@@ -536,7 +647,10 @@ fn run(a: &Args) -> Result<bool, Error> {
         }
         stages.start();
         let t0 = Instant::now();
-        let packet = encoder.encode(&frame)?;
+        let packet = match &textures {
+            Some(t) => t.encode(&mut encoder, i, force)?,
+            None => encoder.encode(&frame)?,
+        };
         let elapsed = t0.elapsed();
         stages.stop(i >= a.warmup, elapsed.as_secs_f64() * 1e3);
         let Some(packet) = packet else {
