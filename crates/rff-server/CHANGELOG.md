@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.61](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-server-v0.3.60...rff-server-v0.3.61) - 2026-12-21
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.3.60](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-server-v0.3.59...rff-server-v0.3.60) - 2026-12-21
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.3.59](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-server-v0.3.58...rff-server-v0.3.59) - 2026-12-17
 
 ### Other

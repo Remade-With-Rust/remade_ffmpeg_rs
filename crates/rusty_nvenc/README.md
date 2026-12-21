@@ -21,8 +21,8 @@ no `-sys` crate, no C toolchain in the build.
 - **AV1 needs an RTX 40 series GPU or later.** On an older GPU the encoder refuses an AV1
   configuration with `Error::UnsupportedConfig`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: D3D11 texture input on Windows (frames come from host memory, uploaded
-  through CUDA), 4:4:4 input, lossless, AV1 hierarchical GOPs and film grain.
+- Not here yet: Direct3D 12 and Vulkan input, GPU-memory input on Linux, 4:4:4 input,
+  lossless, AV1 hierarchical GOPs and film grain.
 
 ## What "pure Rust" means for a hardware encoder
 
@@ -118,7 +118,7 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
 - `send_frame`, `receive_packet` and `finish` are the three calls underneath; `encode` is
   `send_frame` then `receive_packet`.
 - Packets come out a little behind the frames. The encoder keeps `Config::output_delay`
-  pictures back (by default 8 when B-frames or lookahead may be on, 2 when they are off, 0 for the low-latency tunings) so that the GPU encodes one
+  pictures back (by default 4 when B-frames or lookahead may be on, 2 when they are off, 0 for the low-latency tunings) so that the GPU encodes one
   frame while the next is uploaded; B-frames and lookahead hold more. So the first calls to
   `encode` return `None`, and `finish` then `receive_packet` hands out the rest. The delay
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
@@ -147,6 +147,60 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
 - When every input surface is in use, `send_frame` returns `Error::QueueFull` and takes
   nothing: collect packets and send the frame again.
 - Dropping an encoder at any point is safe, including with frames still inside the driver.
+
+## Frames already on the GPU (Windows)
+
+A captured desktop or a game's picture is a Direct3D 11 texture. The encoder can read it where
+it is: no copy through CPU memory, and no CUDA. The stream is the same, byte for byte, as from
+the same picture uploaded.
+
+```rust,ignore
+use rusty_nvenc::{Config, D3d11Device, D3d11Texture, Encoder, PixelFormat, TextureFrame};
+
+// SAFETY: both pointers are live, from the `windows` crate's `as_raw()`.
+let device = unsafe { D3d11Device::from_raw(id3d11_device) }?;
+let texture = unsafe { D3d11Texture::from_raw(id3d11_texture2d) }?;
+
+let mut config = Config::hevc(texture.width(), texture.height());
+config.pixel_format = texture.format(); // Nv12, P010 or Bgra8
+config.output_delay = Some(0); // a packet from every call
+let mut encoder = Encoder::with_d3d11(&config, &device)?;
+let packet = encoder.encode_texture(&TextureFrame::new(&texture, 0))?;
+```
+
+- **Formats:** NV12, P010 and BGRA (`B8G8R8A8_UNORM`). The GPU converts BGRA to 4:2:0 as it
+  encodes, to BT.601 limited range (measured, driver 616.64). Textures must have the encoder's
+  exact size, with no mip levels, array or multisampling.
+- **The device must be on the NVIDIA GPU.** A laptop with two GPUs captures each screen on the GPU
+  it is wired to. `with_d3d11` answers `Error::NotNvidia` for the other one: encode that screen from
+  CPU memory with `Encoder::new`.
+- **Reuse textures.** The first frame in a texture registers it with the driver, and the encoder
+  remembers the last 16. `release_textures` lets go of them.
+- **Leave a texture alone until its packet is out.** Changing it earlier is not unsafe, but the
+  change may show. If your capture API only lends its texture, copy it on the GPU into one from
+  `D3d11Device::create_texture` with `D3d11Texture::copy_from`. Call `D3d11Device::flush` after it
+  if there is time before the encode; otherwise the copy may only start then.
+- Wrapping a device turns on the multithread protection of its immediate context, which the
+  encoder shares with you. A device created single-threaded is refused.
+
+### Laptops with two GPUs: use the Direct3D 11 encoder to capture screens
+
+`Encoder::new` creates a CUDA context, and on Windows that moves the whole process to the NVIDIA GPU
+for the rest of its life. On a laptop whose built-in screen is wired to the Intel GPU, that screen
+then disappears from the process: measured on an RTX 4060 laptop, the Intel GPU listed no outputs
+at all after a CUDA context was created, so Desktop Duplication had nothing to capture, even with
+a device made on the Intel adapter. Loading the encode driver alone did not do it, and neither did
+`Encoder::with_d3d11`, which uses no CUDA.
+
+So a program that captures the screen should use `Encoder::with_d3d11`. It takes frames in CPU
+memory as well as textures (`send_frame` and `encode` write them into textures of its own), and
+gives the same bytes as `Encoder::new`:
+
+```rust,ignore
+let device = D3d11Device::create()?; // the NVIDIA adapter, by vendor; never the default one
+let mut encoder = Encoder::with_d3d11(&config, &device)?;
+let packet = encoder.encode(&Frame::from_nv12(&nv12, width, height, pts)?)?;
+```
 
 ## Low latency and rate control
 
@@ -247,6 +301,22 @@ more on each axis. For AV1 the reported minimum is too high: the driver refuses 
 `CodecCapabilities::supports_size` and the encoder apply both. AV1's 31 B-frames need a
 hierarchical GOP; with the flat GOP this crate configures the driver stops at 7, and so does
 `CodecCapabilities::max_b_frames_flat_gop`.
+
+## The same bytes as FFmpeg
+
+At the same settings this crate and FFmpeg's `*_nvenc` encoders write identical streams, but both
+sides need telling. What our tests use, with FFmpeg 9.1 and constant QP:
+
+| | Set |
+|---|---|
+| FFmpeg, all codecs | `-rc constqp -qp N -i_qfactor 1 -i_qoffset 0 -b_qfactor 1 -b_qoffset 0 -b:v 0`, and the same `-preset`, `-tune`, `-profile:v`, `-g` and `-bf` as here |
+| FFmpeg, H.264 on Windows | also `-s12m_tc 0`, or a time code is written |
+| This crate, H.264 | `h264.picture_timing_sei`, `h264.bitstream_restriction` = `Some(true)`, `h264.slices` = `Some(1)` |
+| This crate, HEVC | `hevc.picture_timing_sei` = `Some(true)`, `hevc.slices` = `Some(1)` |
+
+Without the `-i_qfactor` and `-i_qoffset` pair FFmpeg gives keyframes a lower QP than `-qp` says, so
+sizes and quality do not compare. For latency, add `-delay 0`: FFmpeg otherwise keeps several frames
+in flight. Checked for H.264 Main and High, HEVC Main and Main 10, and AV1; not for H.264 Baseline.
 
 ## Evidence
 
@@ -414,7 +484,7 @@ hash of our stream against FFmpeg's file).
 | AV1 P4 10-bit (P010), 2 B-frames | **0.71** (6 of 6) | 0.62 | 1.00 (0.94..1.10) | 458 / 330 |
 | HEVC P1 ULL CBR 20 Mbit/s, one-frame VBV, output delay 0, against FFmpeg `-delay 0` | **0.76** (6 of 6) | 0.69 | 0.98 (0.93..1.03) | 427 / 326 |
 
-Default output delays throughout (2 without B-frames, 8 with them), unless the row says
+Output delays of that release (2 without B-frames, 8 with them; the latter is 4 now), unless the row says
 otherwise. H.264 P4 with B-frames is at parity on the clock: there the encoder engine itself is
 the limit (this crate, 0.5.0 and FFmpeg all run at 506 to 510 fps), so the only thing left to win
 was host time, which 0.6.0 cuts from 1.19 to 0.65 times FFmpeg's CPU. In every other cell this
@@ -449,6 +519,34 @@ performance" power setting. Pinned frames are a latency feature, not a throughpu
 in flight a copy from ordinary memory returns once the driver has staged it, and pinned frames
 measured 1.05 to 1.09 times slower at P1 with delay 2.
 
+### Textures against uploads (Windows)
+
+The same configuration at output delay 0 (HEVC 1080p60, CBR 20 Mbit/s, one-frame VBV, ULL, infinite
+GOP, an IDR every 120 frames), flat out, 900 frames, medians of 5 runs per arm at P1 and 2 at P4 in
+alternating order, 2026-12-20, RTX 4060 Laptop, driver 616.64, memory clock steady. The texture arms
+start with the picture on the GPU, as a capture leaves it; "GPU copy" adds, on the clock, the copy a
+host makes when its capture API only lends the texture. Milliseconds from call to packet:
+
+| Frames from | P1: p50 / p99 | CPU per frame | P4: p50 / p99 |
+|---|---|---|---|
+| a `Vec` | 1.57 / 2.37 | 0.57 | 2.83 / 3.59 |
+| the same again (noise) | 1.59 / 2.42 | 0.56 | 2.86 / 3.59 |
+| a `PinnedBuffer` | 1.48 / 2.21 | 0.66 | 2.73 / 3.48 |
+| **an NV12 texture** | **1.04 / 1.26** | **0.12** | **2.32 / 2.52** |
+| an NV12 texture, GPU copy first | 1.14 / 1.73 | 0.26 | 2.49 / 3.06 |
+| a BGRA texture | 1.09 / 1.64 | 0.10 | 2.41 / 2.91 |
+| a BGRA texture, GPU copy first | 1.28 / 1.82 | 0.19 | 2.60 / 3.25 |
+
+With several frames in flight the encoder engine is the limit and textures gain nothing in speed.
+
+**A light, steady load is slower.** At 30 frames a second the GPU drops to its low clocks after 2 to 8
+seconds (2,340 to 200-500 MHz here) and a 2560x1600 picture then takes 10 to 21 ms instead of 3 to 4.
+That is the driver's power management, for any encoder on a GPU with nothing else to do.
+What it costs a remote desktop, measured by mydesk in one 45-second run (RTX 4060 Laptop, driver
+616.64, H.264 Baseline P1 at 2560x1600 and 30 fps, PC to a MacBook over the LAN): capture to decoded
+picture rose from about 20 ms to 28-32 ms once the clocks dropped, and the GPU drew about 8 W instead
+of 20.
+
 ## Errors
 
 Every failure is a variant of `Error`; nothing panics on a driver or platform problem.
@@ -461,6 +559,8 @@ Every failure is a variant of `Error`; nothing panics on a driver or platform pr
 | `MissingSymbol`, `IncompleteFunctionTable` | the library is not a usable NVENC driver |
 | `Driver { call, status, detail }` | a driver call failed; `detail` is the driver's own description |
 | `Cuda { call, code }` | a CUDA call failed |
+| `D3d11 { call, code }` | a Direct3D 11 or DXGI call failed |
+| `NotNvidia { vendor }` | the Direct3D 11 device is on another vendor's GPU |
 | `InvalidConfig`, `UnsupportedConfig` | the configuration is wrong anywhere, or beyond this GPU |
 | `InvalidFrame` | a plane is too small for the frame size, or its sample type is not the encoder's pixel format; nothing was sent |
 | `InvalidCall`, `QueueFull` | the call does not fit the encoder's state |
@@ -471,6 +571,7 @@ Every failure is a variant of `Error`; nothing panics on a driver or platform pr
 |---|---|---|---|
 | `Driver` | yes | yes | a library handle and a function table that never changes after loading |
 | `CudaContext` | yes | yes | a CUDA context is made current per thread, and the CUDA driver API is thread-safe |
+| `D3d11Device`, `D3d11Texture` | yes | yes | counted references to free-threaded Direct3D objects |
 | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 | `Encoder` | yes | no | it owns a session and everything made from it |
 
@@ -519,13 +620,14 @@ the plan and its findings in
 ## `unsafe`
 
 Talking to a driver is FFI, so this crate has `unsafe`. The crate root is
-`#![deny(unsafe_code)]`; four private modules allow it, each behind a safe public API and
+`#![deny(unsafe_code)]`; five private modules allow it, each behind a safe public API and
 each block with a `// SAFETY:` comment:
 
 | Module | Why |
 |---|---|
 | `loader` | `dlopen`/`dlsym` (Linux) or `LoadLibraryExW`/`GetProcAddress` (Windows), the two calls the driver exports, `Send`/`Sync` for `Driver` |
 | `device::cuda` | calls into the CUDA driver library, `Send`/`Sync` for `CudaContext` |
+| `device::d3d11` | calls through Direct3D 11 and DXGI interfaces, the two system functions that create a device, `Send`/`Sync` for the counted references (Windows) |
 | `session` | calls through the driver's function table, reading a locked bitstream, `Send` for `Session` |
 | `encoder` | the encoder's borrow of its own session, and `Send` for `Encoder` |
 
@@ -534,8 +636,9 @@ borrow their session, a mapping owns its surface, a submitted input lives in its
 buffer until the picture has been read, and a buffer the driver may still hold is released
 only after the driver has been flushed. `abi` is data only and has no `unsafe`.
 
-One public function is `unsafe`: `Driver::load_from`, which loads a library the caller names
-and so asks the caller to vouch for it. `Driver::load` is the safe form.
+Three public functions are `unsafe`. `Driver::load_from` loads a library the caller names and so
+asks the caller to vouch for it; `Driver::load` is the safe form. `D3d11Device::from_raw` and
+`D3d11Texture::from_raw` take a pointer whose type nothing can check.
 
 The library never sets a global allocator.
 

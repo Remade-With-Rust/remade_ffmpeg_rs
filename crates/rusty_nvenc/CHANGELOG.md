@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.1...rusty_nvenc-v0.7.0) - 2026-12-21
+
+
+### Not done yet
+
+- A 10-minute session on battery power. On mains, a 10-minute 1080p60 stream held full clocks
+  with rusty_nvpower (comet to starfire, 0 decode errors).
+- Colour and text checked by eye on the receiving side; BT.601 limited-range conversion of BGRA
+  textures is measured, not yet judged by eye.
+- The cause of occasional 6-8 ms frames while the clocks are held at full speed.
+### Other
+
+- rusty_nvenc 0.7.0: Direct3D 11 input, watched encoder, live resize; new rusty_nvpower 0.1.0 ([#346](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/346))
+
+### Added
+
+- **Direct3D 11 texture input (Windows).** `Encoder::with_d3d11` runs on the caller's device, and
+  `send_texture` / `encode_texture` encode NV12, P010 and BGRA textures in place: nothing passes
+  through CPU memory, and CUDA is not used. New types: `D3d11Device`, `D3d11Texture`,
+  `TextureFrame`; new `PixelFormat::Bgra8`. `Session::open_d3d11` is the session underneath.
+- **`WatchedEncoder`**: an encoder on a thread of its own with a time limit on every call, opening and
+  closing included. A stuck driver ends in `Error::Timeout` instead of a frozen caller.
+- `Error::is_session_lost()`: the GPU was removed or reset, or its driver restarted. Not tested against a
+  real reset.
+- `Encoder::reconfigure` takes a constant QP too.
+- `D3d11Device::flush()`. Found by mydesk: without it a texture copy may only start when the encoder
+  asks for the result.
+- `Error::NotNvidia { vendor }` for a Direct3D 11 device on another vendor's GPU, and
+  `Error::D3d11 { call, code }`.
+- `nvenc_lowlat --texture nv12|bgra [--texture-copy 1]`, and `nvenc_bench --preload --nohash`, which
+  time the encoder without reading the clip and hashing the stream.
+
+### Changed
+
+- **Breaking:** `Session::cuda()` returns an `Option`: a session on a Direct3D 11 device has no CUDA
+  context.
+- With B-frames or lookahead the default `output_delay` is 4 pictures, not 8. Since 0.6.0 uploads no
+  longer wait behind queued pictures, so the extra four bought nothing: at 1080p P4 with two B-frames,
+  4 took 0.98 (H.264), 0.995 (HEVC) and 1.00 (AV1) of the time of 8. Packets arrive four pictures
+  earlier, and the encoder holds four input surfaces fewer.
+- The encoder makes its three spare input surfaces and output buffers only when a caller needs them.
+  Callers that collect packets as they come never did: at 1080p that is about 10 MB of GPU memory less for
+  NV12 and 20 MB for P010. `free_slots` counts them as before.
+
+No byte of any existing stream changes: 8-bit and 10-bit clips give identical streams from CPU
+memory and from textures in 10 configurations (H.264, HEVC, AV1).
+
 ## [0.6.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.0...rusty_nvenc-v0.6.1) - 2026-12-17
 
 ### Other

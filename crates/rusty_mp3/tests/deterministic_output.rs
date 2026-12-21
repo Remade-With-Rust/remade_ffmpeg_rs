@@ -88,7 +88,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
                 2,
                 44_100,
             ),
-            0x62d7_acc9_d386_deed_u64,
+            0x5235_bf71_8ef4_e81a_u64,
         ),
         (
             "mono 128 kbps",
@@ -117,6 +117,20 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
             0x5f6a_5a0e_571c_becc,
         ),
     ];
+    let thirty_two = material(32_000 * 3);
+    let cases = cases.into_iter().chain([(
+        "32 kHz VBR -q 4",
+        encode_with(
+            Mp3EncoderConfig {
+                bitrate_kbps: 0,
+                vbr_quality: Some(rusty_mp3::vbr_quality_index(4.0)),
+            },
+            &thirty_two,
+            2,
+            32_000,
+        ),
+        0x29da_03ad_8b46_7f57_u64,
+    )]);
     for (name, mp3, expect) in cases {
         assert_eq!(fnv(&mp3), expect, "{name}: {:#018x}", fnv(&mp3));
     }

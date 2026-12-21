@@ -16,15 +16,15 @@ user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.rff-codec]]
-version = "0.9.12"
-when = "2026-12-17"
+version = "0.9.13"
+when = "2026-12-21"
 user-id = 427321
 user-login = "Ttimmahlax"
 user-name = "farmer_timmm"
 
 [[publisher.rff-core]]
-version = "0.9.12"
-when = "2026-12-17"
+version = "0.9.13"
+when = "2026-12-21"
 user-id = 427321
 user-login = "Ttimmahlax"
 user-name = "farmer_timmm"

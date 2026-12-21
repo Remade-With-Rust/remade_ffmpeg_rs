@@ -143,6 +143,15 @@ impl Encoder {
         match self.never {}
     }
 
+    /// Changes the picture size.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn resize(&mut self, _width: u32, _height: u32) -> Result<Vec<Packet>, Error> {
+        match self.never {}
+    }
+
     /// Ends the stream.
     ///
     /// # Errors

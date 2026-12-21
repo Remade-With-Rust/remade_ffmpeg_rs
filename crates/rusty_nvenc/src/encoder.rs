@@ -105,6 +105,16 @@ pub struct Encoder {
     /// The pool. The `'static` is not real: every slot borrows `*session`.
     /// Declared before `session` and emptied first in `drop`.
     slots: Vec<Slot<'static>>,
+    /// How many slots there may be. The last [`SPARE_SLOTS`] are only made
+    /// when a caller turns out to need them.
+    max_slots: usize,
+    /// Registered textures that are not being encoded, least recently used
+    /// first (Direct3D 11 only).
+    textures: Vec<InputSurface<'static>>,
+    /// Textures of the encoder's own, for frames in CPU memory on a Direct3D
+    /// 11 device, and the buffer a frame is gathered in for its upload.
+    #[cfg(target_os = "windows")]
+    own: (Vec<crate::D3d11Texture>, Vec<u8>),
     /// The session, on the heap at a fixed address, owned by this struct
     /// (`Box::into_raw` in `with_session`, `Box::from_raw` in `drop`).
     session: NonNull<Session>,
@@ -114,6 +124,7 @@ pub struct Encoder {
     b_frames: u32,
     input_pitch: u32,
     pixel_format: PixelFormat,
+    max_qp: u8,
     frames_sent: u32,
     packets_out: u32,
     finished: bool,
@@ -132,6 +143,11 @@ impl Encoder {
     /// Loads the driver, creates a CUDA context on GPU `config.device`,
     /// opens a session and starts the encoder.
     ///
+    /// On Windows, a program that captures the screen on a laptop with two
+    /// GPUs should use [`Encoder::with_d3d11`] instead: a CUDA context moves
+    /// the whole process to the NVIDIA GPU, after which a screen wired to the
+    /// other GPU can no longer be captured. See there.
+    ///
     /// # Errors
     ///
     /// Any [`Error`]: no driver or GPU ([`Error::NoDriver`],
@@ -144,6 +160,37 @@ impl Encoder {
         let driver = Arc::new(Driver::load()?);
         let cuda = Arc::new(CudaContext::create(config.device)?);
         Self::with_session(Session::open(driver, cuda)?, config)
+    }
+
+    /// Loads the driver, opens a session on the caller's Direct3D 11 device
+    /// and starts the encoder, for frames that are textures of that device
+    /// ([`send_texture`](Encoder::send_texture)): nothing passes through the
+    /// CPU. Frames in CPU memory work too ([`send_frame`](Encoder::send_frame),
+    /// [`encode`](Encoder::encode)): they are written into textures of the
+    /// encoder's own. CUDA is not used, and `config.device` is not either.
+    ///
+    /// **On a laptop with two GPUs, use this rather than [`Encoder::new`] in a
+    /// program that captures the screen.** Creating a CUDA context, as
+    /// `Encoder::new` does, moves the whole process to the NVIDIA GPU for the
+    /// rest of its life: measured on an RTX 4060 laptop, the Intel GPU then
+    /// listed no outputs at all, so its screen could no longer be captured
+    /// (Desktop Duplication), even with a device made on the Intel adapter.
+    /// This constructor left the process where it was. Make the device on the
+    /// NVIDIA adapter with [`D3d11Device::create`](crate::D3d11Device::create),
+    /// which picks it by vendor and never uses the default adapter.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::new`], and [`Error::NotNvidia`] if the device is on
+    /// another vendor's GPU (a laptop's default device usually is): use
+    /// [`Encoder::new`] and frames in CPU memory for that screen.
+    #[cfg(target_os = "windows")]
+    pub fn with_d3d11(config: &Config, device: &crate::D3d11Device) -> Result<Self, Error> {
+        config.validate()?;
+        // Before loading the driver: the answer is the same without one.
+        device.require_nvidia()?;
+        let driver = Arc::new(Driver::load()?);
+        Self::with_session(Session::open_d3d11(driver, device)?, config)
     }
 
     /// Starts the encoder on a session the caller opened, for example to
@@ -178,6 +225,11 @@ impl Encoder {
                 reason: "this GPU does not offer the profile for the codec",
             });
         }
+        if config.pixel_format == PixelFormat::Bgra8 && session.cuda().is_some() {
+            return Err(Error::UnsupportedConfig {
+                reason: "BGRA frames are taken as Direct3D 11 textures only",
+            });
+        }
         if config.stream_bit_depth() == 10 {
             let format = BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
             let format_ok =
@@ -189,7 +241,7 @@ impl Encoder {
             }
         }
         session.initialize(config)?;
-        let init = *session.initialized()?;
+        let init = session.initialized()?;
         let output_delay = config.effective_output_delay() as usize;
         // One picture at a time (the low-latency shape): the upload can go
         // on the encoder's stream without queueing behind other pictures.
@@ -229,6 +281,10 @@ impl Encoder {
             }),
             spare: Vec::new(),
             slots: Vec::with_capacity(slot_count),
+            max_slots: slot_count,
+            textures: Vec::new(),
+            #[cfg(target_os = "windows")]
+            own: (Vec::new(), Vec::new()),
             session,
             width: init.width,
             height: init.height,
@@ -236,6 +292,7 @@ impl Encoder {
             b_frames: init.b_frames,
             input_pitch: 0,
             pixel_format: init.pixel_format,
+            max_qp: config.max_qp(),
             frames_sent: 0,
             packets_out: 0,
             finished: false,
@@ -243,26 +300,49 @@ impl Encoder {
         // From here on, `encoder` owns the session: if a slot fails to
         // build, dropping `encoder` releases the slots made so far and then
         // the session.
-        //
-        // SAFETY: `session` points at a `Session` in its own heap
-        // allocation, which nothing moves or frees before `Encoder::drop`
-        // does, and `drop` first drops every slot (and so every borrow made
-        // from this reference). The `'static` lifetime never leaves this
-        // struct: the slots are private, and no method returns anything
-        // that borrows from them for longer than `&self`. Only shared
-        // references to the session are made after this point.
-        let session: &'static Session = unsafe { session.as_ref() };
-        for index in 0..slot_count {
-            let surface = session.create_input_surface()?;
-            encoder.input_pitch = surface.pitch();
-            let output = session.create_bitstream_buffer()?;
-            encoder.slots.push(Slot {
-                idle: Some(surface),
-                output,
-            });
+        for _ in 0..slot_count - SPARE_SLOTS {
+            let index = encoder.make_slot()?;
             encoder.free.push(index);
         }
         Ok(encoder)
+    }
+
+    /// The session, for objects that are stored in this struct.
+    fn pool_session(&self) -> &'static Session {
+        // SAFETY: the pointer is to a `Session` in its own heap allocation,
+        // which nothing moves or frees before `Encoder::drop` does, and `drop`
+        // first drops every slot and texture (and so every borrow made from
+        // this reference). The `'static` lifetime never leaves this struct:
+        // those fields are private, and no method returns anything that
+        // borrows from them for longer than `&self`. Only shared references to
+        // the session are made after `with_session` leaked it.
+        unsafe { self.session.as_ref() }
+    }
+
+    /// Makes one more slot and returns its index, not yet on the free list.
+    fn make_slot(&mut self) -> Result<usize, Error> {
+        let session = self.pool_session();
+        // On a Direct3D 11 device the pictures are the caller's textures.
+        let idle = if session.cuda().is_some() {
+            let surface = session.create_input_surface()?;
+            self.input_pitch = surface.pitch();
+            Some(surface)
+        } else {
+            None
+        };
+        let output = session.create_bitstream_buffer()?;
+        self.slots.push(Slot { idle, output });
+        Ok(self.slots.len() - 1)
+    }
+
+    /// A slot for the next frame: a free one, or a new one while there may be
+    /// more.
+    fn take_slot(&mut self) -> Result<usize, Error> {
+        match self.free.pop() {
+            Some(index) => Ok(index),
+            None if self.slots.len() < self.max_slots => self.make_slot(),
+            None => Err(Error::QueueFull),
+        }
     }
 
     /// Frame width in pixels.
@@ -341,14 +421,19 @@ impl Encoder {
             });
         }
         let samples = self.width as usize * self.height as usize * 3 / 2;
-        self.session().cuda().alloc_pinned(samples)
+        self.session()
+            .cuda()
+            .ok_or(Error::InvalidCall {
+                reason: "this encoder runs on a Direct3D 11 device: send it textures",
+            })?
+            .alloc_pinned(samples)
     }
 
     /// How many frames [`send_frame`](Encoder::send_frame) can take before
     /// [`receive_packet`](Encoder::receive_packet) must make room.
     #[must_use]
     pub fn free_slots(&self) -> usize {
-        self.free.len()
+        self.free.len() + (self.max_slots - self.slots.len())
     }
 
     /// The layout of the frames the encoder takes.
@@ -365,8 +450,8 @@ impl Encoder {
     }
 
     /// Changes the rate control of the running encoder without a new
-    /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate
-    /// or VBV buffer size takes effect from the next frame sent, with no
+    /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate,
+    /// VBV buffer size or constant QP takes effect from the next frame sent, with no
     /// keyframe forced and nothing else changed. Typical use is live
     /// adaptation in a streaming host.
     ///
@@ -374,9 +459,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidConfig`]: the new rate control is not a bitrate mode
-    ///   ([`RateControl::Cbr`] or [`RateControl::Vbr`]), or fails the checks
-    ///   of [`Config::validate`](crate::Config::validate).
+    /// - [`Error::InvalidConfig`]: the new rate control fails the checks of
+    ///   [`Config::validate`](crate::Config::validate).
     /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
     /// - [`Error::Driver`]: the driver refused it (for example a switch the
     ///   driver cannot make without a reset); the encoder keeps its old
@@ -387,13 +471,75 @@ impl Encoder {
                 reason: "the encoder has been finished",
             });
         }
-        if rate_control.bitrate().is_none() {
-            return Err(Error::InvalidConfig {
-                reason: "reconfiguration takes a bitrate mode (CBR or VBR)",
+        rate_control.validate()?;
+        if let RateControl::ConstQp {
+            intra,
+            inter_p,
+            inter_b,
+        } = rate_control
+        {
+            if intra.max(inter_p).max(inter_b) > self.max_qp {
+                return Err(Error::InvalidConfig {
+                    reason: "a QP is above the codec's largest",
+                });
+            }
+        }
+        self.session().reconfigure_rate_control(&rate_control)
+    }
+
+    /// Changes the picture size without a new session: for a screen that
+    /// changes resolution, or a stream that must get smaller when the network
+    /// does. The next frame is an IDR with new parameter sets.
+    ///
+    /// The frames still inside the encoder are encoded at the old size first:
+    /// their packets are returned, in order. Then frames of the new size (and
+    /// textures of it) are taken. Up to [`Config::max_size`](crate::Config::max_size).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidConfig`]: zero, odd, or above the maximum size.
+    /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
+    /// - [`Error::Driver`]: the driver refused it. Frames sent before were
+    ///   returned already; the encoder then still has its old size.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<Vec<Packet>, Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder has been finished",
             });
         }
-        rate_control.validate()?;
-        self.session().reconfigure_rate_control(&rate_control)
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::InvalidConfig {
+                reason: "width and height must be even and non-zero",
+            });
+        }
+        // Everything the driver holds comes out first.
+        let mut packets = Vec::new();
+        if !self.pending.is_empty() || !self.ready.is_empty() {
+            self.session().end_of_stream()?;
+            self.ready
+                .extend(self.pending.drain(..).map(|(slot, _)| slot));
+            self.finished = true;
+            let drained = (|| {
+                while let Some(p) = self.receive_packet()? {
+                    packets.push(p);
+                }
+                Ok::<_, Error>(())
+            })();
+            self.finished = false;
+            drained?;
+        }
+        self.session().reconfigure_size(width, height)?;
+        (self.width, self.height) = (width, height);
+        // Surfaces of the old size go; new ones are made as frames come.
+        #[cfg(target_os = "windows")]
+        self.textures.clear();
+        self.free.clear();
+        self.slots.clear();
+        for _ in 0..self.max_slots - SPARE_SLOTS {
+            let index = self.make_slot()?;
+            self.free.push(index);
+        }
+        Ok(packets)
     }
 
     fn session(&self) -> &Session {
@@ -470,18 +616,219 @@ impl Encoder {
             });
         }
         self.check_frame(frame)?;
-        let Some(index) = self.free.pop() else {
-            return Err(Error::QueueFull);
+        // On a Direct3D 11 device the frame goes into a texture of the
+        // encoder's own, and from there in as a texture.
+        #[cfg(target_os = "windows")]
+        if self.session().cuda().is_none() {
+            return self.send_through_texture(frame);
+        }
+        let index = self.take_slot()?;
+        let picture = Picture {
+            frame_index: self.frames_sent,
+            force_keyframe: frame.force_keyframe,
+        };
+        let submitted = self.submit(index, frame, &picture);
+        // A surface that did not come back is one the driver may still use.
+        let usable = self.slots[index].idle.is_some();
+        self.book(index, submitted, usable, frame.pts, frame.duration)
+    }
+
+    /// Hands one frame in a Direct3D 11 texture to the encoder, which reads
+    /// it in place: no copy is made.
+    ///
+    /// The first frame in a texture registers it with the driver, and the
+    /// encoder remembers the last [`Encoder::MAX_TEXTURES`] it has seen, so
+    /// rotate through a few textures rather than making a new one per frame.
+    /// [`release_textures`](Encoder::release_textures) lets go of them.
+    ///
+    /// GPU work queued on the texture before this call is finished before the
+    /// encoder reads it. Do not change the texture until its packet has been
+    /// received: that is not unsafe, but the picture may show the change. With
+    /// an output delay of 0 the packet comes from the same
+    /// [`encode_texture`](Encoder::encode_texture) call.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::QueueFull`]: as [`send_frame`](Encoder::send_frame).
+    /// - [`Error::InvalidFrame`]: the texture is not the encoder's size, pixel
+    ///   format and device.
+    /// - [`Error::InvalidCall`]: the encoder was not made with
+    ///   [`Encoder::with_d3d11`], was finished, or is still encoding an earlier
+    ///   frame in the same texture.
+    /// - [`Error::Driver`]: the driver refused the frame.
+    #[cfg(target_os = "windows")]
+    pub fn send_texture(&mut self, frame: &crate::TextureFrame<'_>) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder was finished; it takes no more frames",
+            });
+        }
+        let key = frame.texture.as_raw();
+        if self.slots.iter().any(|s| s.output.texture() == Some(key)) {
+            return Err(Error::InvalidCall {
+                reason: "the texture is still being encoded: receive its packet first",
+            });
+        }
+        let known = self.textures.iter().position(|t| t.texture() == Some(key));
+        // A registered texture was checked when it was registered, and a
+        // texture's size and format never change.
+        let surface = match known {
+            Some(at) => self.textures.remove(at),
+            None => self.pool_session().register_texture(frame.texture)?,
+        };
+        let index = match self.take_slot() {
+            Ok(index) => index,
+            Err(e) => {
+                self.keep_texture(surface);
+                return Err(e);
+            }
         };
         let picture = Picture {
             frame_index: self.frames_sent,
             force_keyframe: frame.force_keyframe,
         };
-        match self.submit(index, frame, &picture) {
+        let submitted = match surface.map() {
+            Err((e, surface)) => {
+                self.keep_texture(surface);
+                Err(e)
+            }
+            Ok(mapped) => match self.slots[index].output.submit(mapped, &picture) {
+                Ok(output_ready) => Ok(output_ready),
+                Err((e, mapped)) => {
+                    // The driver refused the picture, so it holds nothing.
+                    if let Some(surface) = mapped.unmap() {
+                        self.keep_texture(surface);
+                    }
+                    Err(e)
+                }
+            },
+        };
+        self.book(index, submitted, true, frame.pts, frame.duration)
+    }
+
+    /// A frame in CPU memory, on a Direct3D 11 device: copied into one of the
+    /// encoder's own textures, which is then sent as any texture is.
+    #[cfg(target_os = "windows")]
+    fn send_through_texture<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
+        let crate::device::Device::D3d11(device) = self.pool_session().device() else {
+            return Err(Error::InvalidCall {
+                reason: "this encoder has no Direct3D 11 device",
+            });
+        };
+        // A texture not being encoded, or a new one while the queue may grow.
+        let busy = |t: &crate::D3d11Texture, slots: &[Slot<'_>]| {
+            slots.iter().any(|s| s.output.texture() == Some(t.as_raw()))
+        };
+        let (width, height) = (self.width, self.height);
+        let free = self
+            .own
+            .0
+            .iter()
+            .position(|t| !busy(t, &self.slots) && (t.width(), t.height()) == (width, height));
+        let at = match free {
+            Some(at) => at,
+            None => {
+                self.own
+                    .0
+                    .retain(|t| (t.width(), t.height()) == (width, height));
+                self.own
+                    .0
+                    .push(device.create_texture(self.pixel_format, width, height)?);
+                self.own.0.len() - 1
+            }
+        };
+        let (w, h) = (width as usize, height as usize);
+        let bytes = self.pixel_format.bytes_per_sample();
+        // Most frames are one buffer already, luma rows then chroma rows at
+        // one pitch (what `Frame::from_nv12` and `from_p010` make): the
+        // texture is written straight from it, with no copy.
+        if let Some(whole) = adjacent_planes(frame, h) {
+            let texture = self.own.0[at].clone();
+            texture.write(whole, frame.y_stride * bytes)?;
+            let mut tf = crate::TextureFrame::new(&texture, frame.pts);
+            tf.duration = frame.duration;
+            tf.force_keyframe = frame.force_keyframe;
+            return self.send_texture(&tf);
+        }
+        // Otherwise the rows are gathered into one buffer first.
+        let gathered = &mut self.own.1;
+        gathered.clear();
+        for (plane, stride, rows) in [
+            (frame.y, frame.y_stride, h),
+            (frame.uv, frame.uv_stride, h / 2),
+        ] {
+            for row in plane.chunks(stride).take(rows) {
+                let row = &row[..w];
+                // SAFETY: a `Sample` is `u8` or `u16` (sealed): plain integers
+                // with no padding, so their memory read as bytes is
+                // `size_of_val(row)` initialised bytes, borrowed for this line.
+                let row = unsafe {
+                    core::slice::from_raw_parts(
+                        row.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(row),
+                    )
+                };
+                gathered.extend_from_slice(row);
+            }
+        }
+        let texture = self.own.0[at].clone();
+        texture.write(&self.own.1, w * bytes)?;
+        let mut tf = crate::TextureFrame::new(&texture, frame.pts);
+        tf.duration = frame.duration;
+        tf.force_keyframe = frame.force_keyframe;
+        self.send_texture(&tf)
+    }
+
+    /// How many textures an encoder remembers between frames.
+    #[cfg(target_os = "windows")]
+    pub const MAX_TEXTURES: usize = 16;
+
+    /// Keeps a registered texture for its next frame.
+    #[cfg(target_os = "windows")]
+    fn keep_texture(&mut self, surface: InputSurface<'static>) {
+        if self.textures.len() == Self::MAX_TEXTURES {
+            self.textures.remove(0);
+        }
+        self.textures.push(surface);
+    }
+
+    /// Lets go of every texture that is not being encoded. Until then the
+    /// encoder holds a reference to each, which keeps its memory allocated.
+    #[cfg(target_os = "windows")]
+    pub fn release_textures(&mut self) {
+        self.textures.clear();
+    }
+
+    /// Sends one texture and takes one packet if one is ready:
+    /// [`send_texture`](Encoder::send_texture), then
+    /// [`receive_packet`](Encoder::receive_packet).
+    ///
+    /// # Errors
+    ///
+    /// Those of the two calls.
+    #[cfg(target_os = "windows")]
+    pub fn encode_texture(
+        &mut self,
+        frame: &crate::TextureFrame<'_>,
+    ) -> Result<Option<Packet>, Error> {
+        self.send_texture(frame)?;
+        self.receive_packet()
+    }
+
+    /// Records the outcome of a submission to slot `index`. After a failure
+    /// the slot is used again if it is `usable`.
+    fn book(
+        &mut self,
+        index: usize,
+        submitted: Result<bool, Error>,
+        usable: bool,
+        pts: u64,
+        duration: u64,
+    ) -> Result<(), Error> {
+        match submitted {
             Ok(output_ready) => {
-                self.in_flight
-                    .push((self.frames_sent, frame.pts, frame.duration));
-                self.timestamps.push(frame.pts, frame.duration);
+                self.in_flight.push((self.frames_sent, pts, duration));
+                self.timestamps.push(pts, duration);
                 self.frames_sent = self.frames_sent.wrapping_add(1);
                 let number = self.submitted;
                 self.submitted += 1;
@@ -503,7 +850,7 @@ impl Encoder {
                 Ok(())
             }
             Err(e) => {
-                if self.slots[index].idle.is_some() {
+                if usable {
                     self.free.push(index);
                 }
                 Err(e)
@@ -528,7 +875,7 @@ impl Encoder {
         // One context push for the upload, the map and the encode, instead
         // of one each. If it fails, each call pushes (and reports) on its
         // own, as without it.
-        let _current = surface.session().cuda().make_current().ok();
+        let _current = surface.session().device().make_current().ok();
         let session = surface.session();
         let uploaded = surface.upload(frame);
         let submitted = match uploaded {
@@ -662,7 +1009,7 @@ impl Encoder {
         // One context push for the lock, the unlock and the unmap, instead
         // of one each. If it fails, each call pushes (and reports) on its
         // own, as without it.
-        let _current = slot.output.session().cuda().make_current().ok();
+        let _current = slot.output.session().device().make_current().ok();
         let in_flight = &mut self.in_flight;
         let spare = &mut self.spare;
         let timestamps = &mut self.timestamps;
@@ -696,9 +1043,17 @@ impl Encoder {
         // If the lock failed the driver may still hold it: it stays where
         // it is, the slot stays out of use, and dropping the encoder
         // flushes before releasing it.
-        slot.idle = slot.output.take_input();
-        if slot.idle.is_some() {
-            self.free.push(index);
+        match slot.output.take_input() {
+            #[cfg(target_os = "windows")]
+            Some(surface) if surface.texture().is_some() => {
+                self.keep_texture(surface);
+                self.free.push(index);
+            }
+            Some(surface) => {
+                slot.idle = Some(surface);
+                self.free.push(index);
+            }
+            None => {}
         }
         let packet = packet?;
         self.packets_out = self.packets_out.wrapping_add(1);
@@ -755,7 +1110,7 @@ impl Encoder {
         // `with_session`); the guard borrowing it drops at the end of this
         // call, long before.
         let session: &Session = unsafe { self.session.as_ref() };
-        let _current = session.cuda().make_current().ok();
+        let _current = session.device().make_current().ok();
         self.send_frame(frame)?;
         self.receive_packet()
     }
@@ -800,6 +1155,33 @@ impl Encoder {
 
 /// [`Error::UnsupportedConfig`] unless `codec` is among the codecs the GPU
 /// lists.
+/// The bytes of a frame whose chroma plane starts right where its luma rows
+/// end, at the same stride: the whole frame as one slice, or `None`.
+#[cfg(target_os = "windows")]
+fn adjacent_planes<'a, S: Sample>(frame: &Frame<'a, S>, height: usize) -> Option<&'a [u8]> {
+    if frame.y_stride != frame.uv_stride {
+        return None;
+    }
+    let luma = height.checked_mul(frame.y_stride)?;
+    let chroma = (height / 2).checked_mul(frame.uv_stride)?;
+    let start = frame.y.as_ptr();
+    // `wrapping_add` only computes an address to compare; nothing is read.
+    if start.wrapping_add(luma) != frame.uv.as_ptr()
+        || frame.y.len() < luma
+        || frame.uv.len() < chroma
+    {
+        return None;
+    }
+    let total = (luma + chroma).checked_mul(core::mem::size_of::<S>())?;
+    // SAFETY: the luma slice covers `luma` samples from `start` and the chroma
+    // slice, which begins exactly there, covers `chroma` more (both checked
+    // above), so `luma + chroma` samples from `start` lie inside the two
+    // borrowed slices, which are one allocation (they touch). A `Sample` is
+    // `u8` or `u16` (sealed): no padding, every byte initialised. The result
+    // borrows for `'a`, as the two slices do.
+    Some(unsafe { core::slice::from_raw_parts(start.cast::<u8>(), total) })
+}
+
 fn check_codec_listed(listed: &[crate::Codec], codec: crate::Codec) -> Result<(), Error> {
     if listed.contains(&codec) {
         Ok(())
@@ -825,6 +1207,7 @@ impl Drop for Encoder {
         // of which calls into the session; then the session itself.
         self.session().flush_before_release();
         self.slots.clear();
+        self.textures.clear();
         // SAFETY: the pointer came from `Box::leak` in `with_session` and
         // is turned back into a `Box` only here; every borrow of the
         // session was held by a slot, and the slots are gone.
