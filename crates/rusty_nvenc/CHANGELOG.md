@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.1...rusty_nvenc-v0.7.0) - 2026-12-21
 
+
+### Not done yet
+
+- A 10-minute session on battery power. On mains, a 10-minute 1080p60 stream held full clocks
+  with rusty_nvpower (comet to starfire, 0 decode errors).
+- Colour and text checked by eye on the receiving side; BT.601 limited-range conversion of BGRA
+  textures is measured, not yet judged by eye.
+- The cause of occasional 6-8 ms frames while the clocks are held at full speed.
 ### Other
 
 - rusty_nvenc 0.7.0: Direct3D 11 input, watched encoder, live resize; new rusty_nvpower 0.1.0 ([#346](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/346))
