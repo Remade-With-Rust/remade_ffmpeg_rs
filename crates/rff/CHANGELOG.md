@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.14](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.13...remade-ffmpeg-v0.9.14) - 2026-12-22
+
+### Other
+
+- updated the following local packages: rff-codec-mp3
+
 ## [0.9.13](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.12...remade-ffmpeg-v0.9.13) - 2026-12-21
 
 ### Other

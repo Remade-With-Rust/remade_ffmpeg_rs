@@ -9,6 +9,8 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
+
 ### Performance
 
 - **Faster on ARM and in the browser, the same bytes everywhere** (#352, from
