@@ -22,8 +22,9 @@ exclude = ["lab-results/", "supply-chain/"]
 [dependencies]
 
 [features]
-# Decode stage clock (`decode::prof::time` / `dump`): two `Instant::now()` per
-# stage per granule and channel. Off by default -- it sat on the shipping path.
+# Decode and encode stage clocks (`decode::prof::time`, `encode::prof::time`):
+# two `Instant::now()` per stage per granule and channel. Off by default -- they
+# sat on the shipping path.
 # `cargo run --release --example decprof --features profile -- <file.mp3>`.
 profile = []
 # Measurement switches read from the ENVIRONMENT: `MP3_ISA=scalar` forces the

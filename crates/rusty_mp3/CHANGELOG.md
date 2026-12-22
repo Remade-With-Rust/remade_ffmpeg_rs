@@ -7,6 +7,30 @@ decoder output is bit-exact and stable; encoder output may change in minor
 releases when quality improves. Engineering notes for releases before 1.0.0
 are in [`docs/history.md`](docs/history.md).
 
+## [Unreleased]
+
+### Performance
+
+- **Faster on ARM and in the browser, the same bytes everywhere** (#352, from
+  ishubham21). New NEON kernels for the encoder's noise-measure error sum and for
+  decoder synthesis, which now matrixes four passes at a time. New wasm `simd128`
+  kernels for decoder synthesis and the 36-point IMDCT, and for the encoder's
+  filterbank, line quantizer and error sum. One thread, CPU time: decoding is 17%
+  faster on aarch64 and 44% faster on wasm32 with `simd128`; encoding is 3% faster
+  on aarch64 and 17% faster on wasm32 with `simd128`. Every kernel keeps the
+  scalar code's lane order with a separate multiply and add, so output is
+  byte-identical to 1.7.0 on every target.
+
+### Changed
+
+- `decode::isa::simd_available()` returns `true` on wasm32 builds with `simd128`
+  enabled (the wasm kernels are chosen at compile time; there is no runtime
+  detection on wasm).
+- The encoder's stage clock is behind the `profile` feature, as the decoder's
+  already was. Without it, `encode::prof::time` runs the stage untimed and the
+  stage counters (`FILTERBANK`, `PSY`, `MDCT`, `QUANT`, `HUFF`) stay at zero;
+  `prof::dump` says so. `encprof` needs `--features profile` for its stage times.
+
 ## [1.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.6.0...rusty_mp3-v1.7.0) - 2026-12-21
 
 ### Changed

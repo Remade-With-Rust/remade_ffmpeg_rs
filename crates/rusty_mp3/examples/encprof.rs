@@ -1,7 +1,7 @@
 //! `encprof` — encoder stage profile + noise-shaping census on a REAL file.
 //!
 //! ```text
-//!   cargo run -p rusty_mp3 --release --example encprof -- input.wav 192
+//!   cargo run -p rusty_mp3 --release --example encprof --features profile -- input.wav 192
 //! ```
 //!
 //! The census is the point. The distortion loop's whole job is per-band noise

@@ -194,42 +194,260 @@ unsafe fn expand_g_avx(acc: &[std::arch::x86_64::__m256; 4], dst: &mut [f32; 64]
     }
 }
 
-/// NEON twin of [`matrixing_avx`], 4 of the 32 `G[m]` per lane. Each 4-lane
-/// group starts on an even `m`, so the even/odd input split is the fixed lane
-/// pattern `[plus, minus, plus, minus]`. Separate `vmulq` + `vaddq` keep it
-/// bit-identical to `matrixing_fast` (pinned by `matrixing_simd_matches_scalar`,
-/// run under qemu-aarch64).
+/// NEON matrixing for four consecutive passes `v..v + 4` at once, into
+/// `g[pass][m]`: the 32 distinct values `G[m]` before [`expand_g`].
+///
+/// The lane is the PASS here. Each `G[m]` of each pass still accumulates its 16
+/// terms in the original `k` order, from the same sum and difference of the same
+/// two subband samples, with separate mul+add -- bit-identical to
+/// [`matrixing_fast`] (pinned by `matrixing4_matches_scalar`). `time` is
+/// subband-major, so a pass group's samples of one subband are contiguous: one
+/// load replaces four strided gathers, and each cosine is loaded once for four
+/// passes instead of once per pass.
+///
+/// # Safety
+/// NEON is baseline on AArch64. `v + 4 <= SUBBAND_LINES`, checked.
+#[cfg(target_arch = "aarch64")]
+unsafe fn matrixing4_neon(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 32]; 4]) {
+    use std::arch::aarch64::*;
+    assert!(v + 4 <= SUBBAND_LINES);
+    let ct = half_dct_t();
+    for half in 0..2 {
+        // SAFETY: a register constant.
+        #[allow(unused_unsafe)]
+        let mut acc = [unsafe { vdupq_n_f32(0.0) }; 16];
+        for k in 0..16 {
+            // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above,
+            // and `half * 16 + 16 <= 32`.
+            unsafe {
+                let a = vld1q_f32(time.as_ptr().add(k * SUBBAND_LINES + v));
+                let b = vld1q_f32(time.as_ptr().add((31 - k) * SUBBAND_LINES + v));
+                let (plus, minus) = (vaddq_f32(a, b), vsubq_f32(a, b));
+                for q in 0..4 {
+                    let c = vld1q_f32(ct[k].as_ptr().add(half * 16 + q * 4));
+                    let r = &mut acc[q * 4..q * 4 + 4];
+                    r[0] = vaddq_f32(r[0], vmulq_laneq_f32::<0>(plus, c));
+                    r[1] = vaddq_f32(r[1], vmulq_laneq_f32::<1>(minus, c));
+                    r[2] = vaddq_f32(r[2], vmulq_laneq_f32::<2>(plus, c));
+                    r[3] = vaddq_f32(r[3], vmulq_laneq_f32::<3>(minus, c));
+                }
+            }
+        }
+        for q in 0..4 {
+            let mut block = [0f32; 16];
+            // SAFETY: `block` holds the four interleaved four-lane vectors.
+            unsafe {
+                vst4q_f32(
+                    block.as_mut_ptr(),
+                    float32x4x4_t(acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]),
+                );
+            }
+            for (pass, row) in g.iter_mut().enumerate() {
+                let m = half * 16 + q * 4;
+                row[m..m + 4].copy_from_slice(&block[pass * 4..pass * 4 + 4]);
+            }
+        }
+    }
+}
+
+/// [`expand_g`] straight into the FIFO slot, in vector stores: the windowing
+/// reads the slot back as vectors at once, and a vector load over four scalar
+/// stores cannot be forwarded from the store buffer. Signs flip exactly and
+/// `V[16]` is written as `+0.0`, so the slot is bit-identical to [`expand_g`]'s.
 ///
 /// # Safety
 /// NEON is baseline on AArch64; all accesses are into fixed-size arrays.
 #[cfg(target_arch = "aarch64")]
-unsafe fn matrixing_neon(s: &[f32; SUBBANDS]) -> [f32; 64] {
+unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
     use std::arch::aarch64::*;
+    // SAFETY: every offset below is a four-float run inside `g` (32) or `slot` (64).
+    unsafe {
+        let (gp, sp) = (g.as_ptr(), slot.as_mut_ptr());
+        for t in 0..4 {
+            let x = vld1q_f32(gp.add(t * 4));
+            vst1q_f32(sp.add(t * 4), vld1q_f32(gp.add(16 + t * 4)));
+            vst1q_f32(sp.add(48 + t * 4), vnegq_f32(x));
+        }
+        let rev = |at: usize| {
+            let x = vrev64q_f32(vld1q_f32(gp.add(at)));
+            vextq_f32::<2>(x, x)
+        };
+        let mut before = vdupq_n_f32(0.0);
+        for t in 0..8 {
+            let now = rev(28 - 4 * t);
+            let mut v = vnegq_f32(vextq_f32::<3>(before, now));
+            if t == 0 {
+                v = vsetq_lane_f32::<0>(0.0, v);
+            }
+            vst1q_f32(sp.add(16 + 4 * t), v);
+            before = now;
+        }
+    }
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+/// [`polyphase_impl`]'s NEON and wasm `simd128` form: the matrixing runs four
+/// passes at a time ([`matrixing4_neon`]), the windowing pass by pass as before.
+/// The last group starts at pass 14 and keeps only 16 and 17, whose values do not
+/// depend on which group computed them.
+///
+/// # Safety
+/// The arch's SIMD must be available; `head` must be a multiple of 64.
+unsafe fn polyphase_batched(
+    time: &[f32; GRANULE_LINES],
+    fifo: &mut [f32; 1024],
+    mut head: usize,
+    pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
+) {
+    #[cfg(target_arch = "aarch64")]
+    use self::{expand_g_neon as expand, matrixing4_neon as matrixing4, window_neon as window};
+    #[cfg(target_arch = "wasm32")]
+    use self::{expand_g_wasm as expand, matrixing4_wasm as matrixing4, window_wasm as window};
+    let d = &SYNTH_D;
+    let mut g = [[0f32; 32]; 4];
+    for (from, keep) in [(0, 0), (4, 0), (8, 0), (12, 0), (14, 2)] {
+        // SAFETY: this fn's contract; `from + 4 <= 18`.
+        unsafe { matrixing4(time, from, &mut g) };
+        for (j, gj) in g.iter().enumerate().skip(keep) {
+            let v = from + j;
+            head = (head + 1024 - 64) & 0x3C0;
+            let slot: &mut [f32; 64] = (&mut fifo[head..head + 64])
+                .try_into()
+                .expect("head is a multiple of 64 below 1024");
+            // SAFETY: this fn's contract.
+            unsafe { expand(gj, slot) };
+            let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
+                .first_chunk_mut()
+                .expect("granule is 18 blocks of 32");
+            // SAFETY: `head` is a multiple of 64.
+            unsafe { window(fifo, d, head, out) };
+        }
+    }
+}
+
+/// wasm `simd128` twin of [`matrixing4_neon`]: the pass is the lane, each `G[m]`
+/// sums its 16 terms in `k` order with separate `f32x4_mul` and `f32x4_add`.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here. `v + 4 <= SUBBAND_LINES`, checked.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 32]; 4]) {
+    use std::arch::wasm32::*;
+    assert!(v + 4 <= SUBBAND_LINES);
     let ct = half_dct_t();
-    // SAFETY: a register constant -- no memory access; the ISA is this fn's contract. Redundant from Rust 1.86 (safe target-feature calls), required at the crate's MSRV (1.85).
-    #[allow(unused_unsafe)]
-    let mut acc = [unsafe { vdupq_n_f32(0.0) }; 8];
-    for k in 0..16 {
-        let (p, m) = (s[k] + s[31 - k], s[k] - s[31 - k]);
-        let pm = [p, m, p, m];
-        // SAFETY: `pm` is `[f32; 4]`; `ct[k]` is `[f32; 32]` and `v * 4 + 4 <= 32` for `v < 8`.
-        unsafe {
-            let src = vld1q_f32(pm.as_ptr());
-            for (v, accv) in acc.iter_mut().enumerate() {
-                let c = vld1q_f32(ct[k].as_ptr().add(v * 4));
-                *accv = vaddq_f32(*accv, vmulq_f32(c, src));
+    for half in 0..2 {
+        let mut acc = [f32x4_splat(0.0); 16];
+        for k in 0..16 {
+            // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above.
+            let (a, b) = unsafe {
+                (
+                    v128_load(time.as_ptr().add(k * SUBBAND_LINES + v).cast()),
+                    v128_load(time.as_ptr().add((31 - k) * SUBBAND_LINES + v).cast()),
+                )
+            };
+            let (plus, minus) = (f32x4_add(a, b), f32x4_sub(a, b));
+            for (m, accm) in acc.iter_mut().enumerate() {
+                let src = if m & 1 == 0 { plus } else { minus };
+                let c = f32x4_splat(ct[k][half * 16 + m]);
+                *accm = f32x4_add(*accm, f32x4_mul(src, c));
+            }
+        }
+        for q in 0..4 {
+            let [a, b, c, d] = [acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]];
+            let (t0, t1) = (
+                i32x4_shuffle::<0, 4, 1, 5>(a, b),
+                i32x4_shuffle::<2, 6, 3, 7>(a, b),
+            );
+            let (t2, t3) = (
+                i32x4_shuffle::<0, 4, 1, 5>(c, d),
+                i32x4_shuffle::<2, 6, 3, 7>(c, d),
+            );
+            let rows = [
+                i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+                i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+                i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+                i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+            ];
+            for (row, r) in g.iter_mut().zip(rows) {
+                // SAFETY: `half * 16 + q * 4 + 4 <= 32`.
+                unsafe { v128_store(row.as_mut_ptr().add(half * 16 + q * 4).cast(), r) };
             }
         }
     }
-    let mut g = [0f32; 32];
-    for (v, accv) in acc.iter().enumerate() {
-        // SAFETY: `g` is `[f32; 32]`; `v * 4 + 4 <= 32` for `v < 8`.
-        unsafe { vst1q_f32(g.as_mut_ptr().add(v * 4), *accv) };
-    }
-    expand_g(&g)
 }
 
-/// This arch's SIMD matrixing (AVX / NEON / scalar).
+/// wasm `simd128` twin of [`expand_g_neon`].
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; all accesses are into fixed-size arrays.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn expand_g_wasm(g: &[f32; 32], slot: &mut [f32; 64]) {
+    use std::arch::wasm32::*;
+    // SAFETY: every offset below is a four-float run inside `g` (32) or `slot` (64).
+    unsafe {
+        let (gp, sp) = (g.as_ptr(), slot.as_mut_ptr());
+        for t in 0..4 {
+            v128_store(sp.add(t * 4).cast(), v128_load(gp.add(16 + t * 4).cast()));
+            v128_store(
+                sp.add(48 + t * 4).cast(),
+                f32x4_neg(v128_load(gp.add(t * 4).cast())),
+            );
+        }
+        let mut before = f32x4_splat(0.0);
+        for t in 0..8 {
+            let x = v128_load(gp.add(28 - 4 * t).cast());
+            let now = i32x4_shuffle::<3, 2, 1, 0>(x, x);
+            let mut v = f32x4_neg(i32x4_shuffle::<3, 4, 5, 6>(before, now));
+            if t == 0 {
+                v = f32x4_replace_lane::<0>(v, 0.0);
+            }
+            v128_store(sp.add(16 + 4 * t).cast(), v);
+            before = now;
+        }
+    }
+}
+
+/// wasm `simd128` twin of [`window_neon`]: the same lanes, the same order.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; `head` is masked inside.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn window_wasm(
+    fifo: &[f32; 1024],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 32],
+) {
+    use std::arch::wasm32::*;
+    let head = head & !63;
+    let mut acc = [f32x4_splat(0.0); 8];
+    for i in 0..8 {
+        let a = (head + i * 128) & 0x3C0;
+        let b = (head + i * 128 + 96) & 1023;
+        for (v, accv) in acc.iter_mut().enumerate() {
+            // SAFETY: as in `window_neon`: `a <= 960`, `b <= 992`, `d` offsets end by 512.
+            unsafe {
+                let fa = v128_load(fifo.as_ptr().add(a + v * 4).cast());
+                let da = v128_load(d.as_ptr().add(i * 64 + v * 4).cast());
+                *accv = f32x4_add(*accv, f32x4_mul(fa, da));
+                let fb = v128_load(fifo.as_ptr().add(b + v * 4).cast());
+                let db = v128_load(d.as_ptr().add(i * 64 + 32 + v * 4).cast());
+                *accv = f32x4_add(*accv, f32x4_mul(fb, db));
+            }
+        }
+    }
+    for (v, accv) in acc.iter().enumerate() {
+        // SAFETY: `out` holds 32 f32 slots; `v * 4 + 4 <= 32` for `v < 8`.
+        unsafe { v128_store(out.as_mut_ptr().cast::<f32>().add(v * 4).cast(), *accv) };
+    }
+}
+
+/// This arch's SIMD matrixing, one pass at a time: AVX on x86_64. NEON and wasm
+/// `simd128` matrix four passes at once in [`polyphase_batched`] and never come
+/// here, so elsewhere this is [`matrixing_fast`].
 ///
 /// # Safety
 /// Caller must have checked [`super::isa::simd_available`].
@@ -240,12 +458,7 @@ unsafe fn matrixing_simd(s: &[f32; SUBBANDS], dst: &mut [f32; 64]) {
     unsafe {
         matrixing_avx(s, dst);
     }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: forwards this fn's contract (the caller checked `simd_available()`).
-    unsafe {
-        *dst = matrixing_neon(s);
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         *dst = matrixing_fast(s);
     }
@@ -370,7 +583,7 @@ unsafe fn window_neon(
     }
 }
 
-/// This arch's SIMD windowing (AVX / NEON / scalar).
+/// This arch's SIMD windowing (AVX / NEON / wasm `simd128` / scalar).
 ///
 /// # Safety
 /// Caller must have checked [`super::isa::simd_available`], and `head` must be a
@@ -392,7 +605,16 @@ unsafe fn window_simd(
     unsafe {
         window_neon(fifo, d, head, out)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: forwards this fn's contract (`simd128` is enabled).
+    unsafe {
+        window_wasm(fifo, d, head, out);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     window_scalar_into(fifo, d, head, out)
 }
 
@@ -501,6 +723,15 @@ pub(crate) fn polyphase_into(
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
         unsafe { polyphase_avx(time, fifo, head, out) };
+        return;
+    }
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    if simd {
+        // SAFETY: `use_simd()` means NEON or simd128 here; `head` is a multiple of 64.
+        unsafe { polyphase_batched(time, fifo, head, out) };
         return;
     }
     polyphase_impl(time, fifo, head, out, simd);
@@ -982,6 +1213,7 @@ mod tests {
     /// reassociated. (Reducing over `k` instead — the natural SIMD shape — would
     /// be a horizontal sum and would NOT be bit-identical.)
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn matrixing_simd_matches_scalar() {
         if !have_simd() {
             eprintln!("no SIMD twin on this host - scalar path only, gate skipped");
@@ -1036,6 +1268,172 @@ mod tests {
             // SAFETY: gated on `have_simd()`; `head` steps by 64.
             unsafe { window_simd(&fifo, d, head, as_uninit(&mut b)) };
             assert_eq!(a, b, "SIMD/scalar mismatch at head={head}");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    use super::{expand_g_neon as expand_g_batched, matrixing4_neon as matrixing4};
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use super::{expand_g_wasm as expand_g_batched, matrixing4_wasm as matrixing4};
+
+    /// Inputs a decoder can be fed when the stream is hostile: signed zeros,
+    /// denormals, the edges of the finite range, infinities and NaN, between
+    /// ordinary values at magnitudes from 1e-30 to 1e+8.
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn hostile(seed: u32, i: usize) -> f32 {
+        let mut st = seed
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(i as u32 * 40_503);
+        st ^= st >> 13;
+        st = st.wrapping_mul(0x5bd1_e995);
+        st ^= st >> 15;
+        let sign = if st & 1 == 0 { 1.0 } else { -1.0 };
+        match st % 20 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => sign * f32::from_bits(st >> 9),
+            3 => sign * f32::MIN_POSITIVE,
+            4 => sign * 3.0e38,
+            5 => sign * f32::MAX,
+            6 if seed % 8 == 0 => sign * f32::INFINITY,
+            7 if seed % 8 == 1 => f32::NAN,
+            _ => f32::from_bits((st & 0x807f_ffff) | (((st >> 23) % 130 + 27) << 23)),
+        }
+    }
+
+    /// Bit-identical, except that two NaNs match whatever their payloads.
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn same(a: f32, b: f32) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    /// The four-pass matrixing and the vector expand against `matrixing_fast`,
+    /// bit for bit, at every pass group the batched synthesis uses and more.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn matrixing4_matches_scalar() {
+        let mut st = 0x2468_ace1u32;
+        let smooth: [f32; GRANULE_LINES] = std::array::from_fn(|i| {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (st >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            if i % 13 == 0 {
+                -0.0
+            } else {
+                x * 10f32.powi((i % 9) as i32 - 4)
+            }
+        });
+        for seed in 0..64 {
+            let time = if seed == 0 {
+                smooth
+            } else {
+                std::array::from_fn(|i| hostile(seed, i))
+            };
+            for v in 0..=SUBBAND_LINES - 4 {
+                let mut g = [[0f32; 32]; 4];
+                // SAFETY: this arch's SIMD is a compile-time baseline; `v + 4 <= 18`.
+                unsafe { matrixing4(&time, v, &mut g) };
+                for (j, gj) in g.iter().enumerate() {
+                    let s: [f32; SUBBANDS] =
+                        std::array::from_fn(|k| time[k * SUBBAND_LINES + v + j]);
+                    let want = matrixing_fast(&s);
+                    let mut got = [f32::NAN; 64];
+                    // SAFETY: this arch's SIMD is a compile-time baseline.
+                    unsafe { expand_g_batched(gj, &mut got) };
+                    assert_eq!(expand_g(gj).map(f32::to_bits), got.map(f32::to_bits));
+                    for i in 0..64 {
+                        assert!(
+                            same(want[i], got[i]),
+                            "seed {seed} pass {} V[{i}]: {:e} vs {:e}",
+                            v + j,
+                            want[i],
+                            got[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The vector expand is a pure sign flip: every lane BIT-identical to
+    /// `expand_g`, signed zeros, infinities and NaN payloads included.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn expand_g_batched_matches_scalar() {
+        for seed in 0..256 {
+            let mut g: [f32; 32] = std::array::from_fn(|i| hostile(seed, i));
+            g[(seed as usize) % 32] = f32::from_bits(0x7fc0_1234 | ((seed & 1) << 31));
+            let mut got = [f32::NAN; 64];
+            // SAFETY: this arch's SIMD is a compile-time baseline.
+            unsafe { expand_g_batched(&g, &mut got) };
+            assert_eq!(
+                expand_g(&g).map(f32::to_bits),
+                got.map(f32::to_bits),
+                "{seed}"
+            );
+        }
+    }
+
+    /// The windowing twin on hostile FIFO contents, at every legal `head`.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn window_simd_matches_scalar_hostile() {
+        let d = &SYNTH_D;
+        for seed in 0..32 {
+            let fifo: [f32; 1024] = std::array::from_fn(|i| hostile(seed, i));
+            for head in (0..1024).step_by(64) {
+                let mut a = [0f32; 32];
+                let mut b = [0f32; 32];
+                window_scalar(&fifo, d, head, &mut a);
+                // SAFETY: this arch's SIMD is a compile-time baseline; `head` steps by 64.
+                unsafe { window_simd(&fifo, d, head, as_uninit(&mut b)) };
+                for j in 0..32 {
+                    assert!(same(a[j], b[j]), "seed {seed} head {head} out[{j}]");
+                }
+            }
+        }
+    }
+
+    /// The shipping NEON / `simd128` synthesis against the scalar body, carried
+    /// over consecutive granules from every starting `head`: the PCM and the
+    /// whole FIFO, bit for bit.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn polyphase_batched_matches_scalar() {
+        for seed in 0..64u32 {
+            let (mut fa, mut fb) = ([0f32; 1024], [0f32; 1024]);
+            let mut head = (seed as usize * 64) & 1023;
+            for gr in 0..4 {
+                let time: [f32; GRANULE_LINES] = std::array::from_fn(|i| hostile(seed * 7 + gr, i));
+                let (mut a, mut b) = ([0f32; GRANULE_LINES], [0f32; GRANULE_LINES]);
+                polyphase_impl(&time, &mut fa, head, as_uninit(&mut a), false);
+                // SAFETY: this arch's SIMD is a compile-time baseline; `head` is a multiple of 64.
+                unsafe { polyphase_batched(&time, &mut fb, head, as_uninit(&mut b)) };
+                for i in 0..GRANULE_LINES {
+                    assert!(same(a[i], b[i]), "seed {seed} granule {gr} pcm[{i}]");
+                }
+                for i in 0..1024 {
+                    assert!(same(fa[i], fb[i]), "seed {seed} granule {gr} fifo[{i}]");
+                }
+                head = head_after(head);
+            }
         }
     }
 

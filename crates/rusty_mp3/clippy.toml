@@ -6,4 +6,4 @@ doc-valid-idents = ["FFmpeg", "AArch64", "JointStereo", "LeakSanitizer", "Addres
 # The SIMD kernels import the intrinsic namespaces whole -- hundreds of `_mm256_*`
 # / `vld1q_*` names, where a glob is the universal convention. No other module
 # may glob-import.
-allowed-wildcard-imports = ["x86_64", "aarch64"]
+allowed-wildcard-imports = ["x86_64", "aarch64", "wasm32"]
