@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.45](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.44...rff-cli-v0.4.45) - 2026-12-22
+
+### Other
+
+- updated the following local packages: remade-ffmpeg
+
 ## [0.4.44](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.43...rff-cli-v0.4.44) - 2026-12-21
 
 ### Other

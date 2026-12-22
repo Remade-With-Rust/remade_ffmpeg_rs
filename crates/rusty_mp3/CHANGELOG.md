@@ -9,6 +9,14 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
+
+### Other
+
+- *(rusty_mp3)* keep polyphase_batched's Safety doc next to the fn for the pattern rules
+- *(rusty_mp3)* pin the NEON and simd128 kernels that ship, drop dead dispatch
+- Merge remote-tracking branch 'origin/main' into one-thread-speed
+
 ### Performance
 
 - **Faster on ARM and in the browser, the same bytes everywhere** (#352, from
