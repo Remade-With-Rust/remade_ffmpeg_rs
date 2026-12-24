@@ -300,6 +300,239 @@ fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE
     cells
 }
 
+/// Sixteen costs, one for each lane of [`pair_costs`].
+type Lanes = [u16; 16];
+
+/// What the lanes 13 and 14, the escape books, gain per escape at each
+/// [`escape_width`]: the `linbits` of [`COVERING`].
+const LINBITS: [Lanes; MOST_LINBITS + 1] = {
+    let mut linbits = [[0; 16]; MOST_LINBITS + 1];
+    let mut width = 0;
+    while width <= MOST_LINBITS {
+        linbits[width][13] = COVERING[0][width].1 as u16;
+        linbits[width][14] = COVERING[1][width].1 as u16;
+        width += 1;
+    }
+    linbits
+};
+/// All ones in the lanes of the books that reach 15 without an escape, 13 and 15,
+/// for a band with a value past that.
+const PAST_15: [Lanes; 2] = {
+    let mut past = [[0; 16]; 2];
+    past[1][11] = u16::MAX;
+    past[1][12] = u16::MAX;
+    past
+};
+
+/// The sums over the lanes that the table search is made of. `WIDE` runs them on
+/// AVX2, and only what is compiled for it may ask for that ([`select_avx2`] and
+/// its like, which are called where the CPU has it).
+struct Sums<const WIDE: bool>;
+
+impl<const WIDE: bool> Sums<WIDE> {
+    /// The rows of all `cells` added up, saturating.
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
+    fn of(cells: &[u8]) -> Lanes {
+        let costs = pair_costs();
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            // SAFETY: `WIDE` is only asked for where the CPU has AVX2.
+            return unsafe { rows_avx2(cells, costs) };
+        }
+        rows(cells, costs)
+    }
+
+    /// See [`next_band`].
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
+    fn next_band(band: &Lanes, width: usize, before: &Run) -> (Run, u16) {
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            // SAFETY: as in `of`.
+            return unsafe { next_band_avx2(band, width, before) };
+        }
+        next_band(band, width, before)
+    }
+
+    /// See [`cheapest`].
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
+    fn cheapest(from: &Run, to: &Run, width: usize) -> u16 {
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            // SAFETY: as in `of`.
+            return unsafe { cheapest_avx2(from, to, width) };
+        }
+        cheapest(from, to, width)
+    }
+}
+
+/// Running sums up to a band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    /// Cost per book (lanes as in `pair_costs`); a band a book cannot code adds 0.
+    cost: Lanes,
+    /// How many bands so far each book cannot code.
+    miss: Lanes,
+}
+
+/// The rows of all `cells` added up, saturating.
+#[inline]
+fn rows(cells: &[u8], costs: &[Lanes; 256]) -> Lanes {
+    let mut sums = [0u16; 16];
+    for &cell in cells {
+        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell)]) {
+            *sum = sum.saturating_add(cost);
+        }
+    }
+    sums
+}
+
+/// The running sums past a band whose rows add up to `band` and whose peak has
+/// that [`escape_width`], and the least the band can cost: under its cheapest book,
+/// with the linbits its own peak takes, which a region of it and others has too, or
+/// more.
+#[inline]
+fn next_band(band: &Lanes, width: usize, before: &Run) -> (Run, u16) {
+    let (linbits, past) = (&LINBITS[width], &PAST_15[usize::from(width > 0)]);
+    let mut after = *before;
+    let mut least = UNCOVERED;
+    for k in 0..16 {
+        if band[k] == UNCOVERED || past[k] != 0 {
+            after.miss[k] += 1;
+        } else {
+            after.cost[k] += band[k];
+            if k < 15 {
+                least = least.min(band[k] + linbits[k] * band[15]);
+            }
+        }
+    }
+    (after, least)
+}
+
+/// Bits of the bands between two running sums, whose peak has that
+/// [`escape_width`], under their cheapest book.
+///
+/// No sum passes 6,048 and 13 linbits for each of 576 lines, so all of them are
+/// far below the `i16::MAX` that stands for a book that cannot code the region.
+#[inline]
+fn cheapest(from: &Run, to: &Run, width: usize) -> u16 {
+    let escapes = to.cost[15] - from.cost[15];
+    let mut least = i16::MAX as u16;
+    for k in 0..15 {
+        if from.miss[k] == to.miss[k] {
+            least = least.min(to.cost[k] - from.cost[k] + LINBITS[width][k] * escapes);
+        }
+    }
+    least
+}
+
+/// AVX2 twin of [`rows`].
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn rows_avx2(cells: &[u8], costs: &[Lanes; 256]) -> Lanes {
+    use std::arch::x86_64::*;
+    let mut lanes = [0u16; 16];
+    // SAFETY: every load is of a whole row of `costs`, the store of `lanes`, 16
+    // lanes of 16 bits each.
+    unsafe {
+        let mut sums = _mm256_setzero_si256();
+        for &cell in cells {
+            let row = &costs[usize::from(cell)];
+            sums = _mm256_adds_epu16(sums, _mm256_loadu_si256(row.as_ptr().cast()));
+        }
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sums);
+    }
+    lanes
+}
+
+/// AVX2 twin of [`next_band`].
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn next_band_avx2(band: &Lanes, width: usize, before: &Run) -> (Run, u16) {
+    use std::arch::x86_64::*;
+    let (linbits, past) = (&LINBITS[width], &PAST_15[usize::from(width > 0)]);
+    let mut after = *before;
+    // SAFETY: every load and store is of a whole `Lanes`, 16 lanes of 16 bits.
+    let least = unsafe {
+        let load = |lanes: &Lanes| _mm256_loadu_si256(lanes.as_ptr().cast());
+        let sums = load(band);
+        let missed = _mm256_cmpeq_epi16(sums, _mm256_set1_epi16(-1));
+        let missed = _mm256_or_si256(missed, load(past));
+        let cost = _mm256_add_epi16(load(&before.cost), _mm256_andnot_si256(missed, sums));
+        let miss = _mm256_sub_epi16(load(&before.miss), missed);
+        _mm256_storeu_si256(after.cost.as_mut_ptr().cast(), cost);
+        _mm256_storeu_si256(after.miss.as_mut_ptr().cast(), miss);
+        let escapes = _mm256_set1_epi16(band[15] as i16);
+        let whole = _mm256_add_epi16(sums, _mm256_mullo_epi16(load(linbits), escapes));
+        least_avx2(_mm256_or_si256(
+            whole,
+            _mm256_or_si256(missed, load(&NO_BOOK)),
+        ))
+    };
+    (after, least)
+}
+
+/// AVX2 twin of [`cheapest`].
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn cheapest_avx2(from: &Run, to: &Run, width: usize) -> u16 {
+    use std::arch::x86_64::*;
+    // SAFETY: every load is of a whole `Lanes`, 16 lanes of 16 bits.
+    unsafe {
+        let load = |lanes: &Lanes| _mm256_loadu_si256(lanes.as_ptr().cast());
+        let escapes = _mm256_set1_epi16((to.cost[15] - from.cost[15]) as i16);
+        let cost = _mm256_sub_epi16(load(&to.cost), load(&from.cost));
+        let linbits = _mm256_mullo_epi16(load(&LINBITS[width]), escapes);
+        let whole = _mm256_add_epi16(cost, linbits);
+        let coded = _mm256_cmpeq_epi16(load(&from.miss), load(&to.miss));
+        // All ones in a lane without a book for this, the largest there is.
+        let missed = _mm256_xor_si256(coded, _mm256_set1_epi16(-1));
+        let least = least_avx2(_mm256_or_si256(
+            whole,
+            _mm256_or_si256(missed, load(&NO_BOOK)),
+        ));
+        least.min(i16::MAX as u16)
+    }
+}
+
+/// All ones in lane 15, which counts escapes and is no book's.
+#[cfg(target_arch = "x86_64")]
+const NO_BOOK: Lanes = {
+    let mut none = [0; 16];
+    none[15] = u16::MAX;
+    none
+};
+
+/// The least of 16 unsigned lanes.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn least_avx2(lanes: std::arch::x86_64::__m256i) -> u16 {
+    use std::arch::x86_64::*;
+    let halves = _mm_min_epu16(
+        _mm256_castsi256_si128(lanes),
+        _mm256_extracti128_si256::<1>(lanes),
+    );
+    _mm_extract_epi16::<0>(_mm_minpos_epu16(halves)) as u16
+}
+
 /// Cheapest pair table covering `coeffs[lo..hi]` (whole pairs), and its bit cost;
 /// `(0, usize::MAX)` if the region holds a value beyond every escape. `cells` is
 /// [`spectrum_cells`] of `coeffs`, up to `hi` or further.
@@ -314,7 +547,7 @@ fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE
 /// `best_pair_table_matches_ref`.
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn best_pair_table(
+fn best_pair_table<const WIDE: bool>(
     coeffs: &[i32; GRANULE_LINES],
     cells: &[u8; GRANULE_LINES / 2],
     lo: usize,
@@ -326,13 +559,7 @@ fn best_pair_table(
     debug_assert!(lo % 2 == 0 && hi % 2 == 0, "regions are whole pairs");
     let cells = &cells[lo / 2..hi / 2];
 
-    let costs = pair_costs();
-    let mut sums = [0u16; 16];
-    for &cell in cells {
-        for (sum, &cost) in sums.iter_mut().zip(&costs[usize::from(cell)]) {
-            *sum = sum.saturating_add(cost);
-        }
-    }
+    let sums = Sums::<WIDE>::of(cells);
     // Table 1 codes a (0, 0) pair in one bit and every other pair in three or more
     // (or not at all), so one bit a pair means the region is all zero -- which the
     // empty book codes at no cost.
@@ -376,26 +603,23 @@ fn best_pair_table(
 }
 
 /// The cheapest book for a region from its per-book sums (lanes as in
-/// [`pair_costs`], unsaturated) and its peak magnitude, as [`best_pair_table`]
-/// chooses: `None` if the region holds a value beyond every escape. The peak
-/// only counts where a coordinate escapes.
-fn book_for(sums: &[u32; 16], pairs: usize, peak: i32) -> Option<(u8, usize)> {
+/// [`pair_costs`], unsaturated) and the [`escape_width`] of its peak, as
+/// [`best_pair_table`] chooses: `None` if the region holds a value beyond every
+/// escape.
+fn book_for(sums: &[u32; 16], pairs: usize, width: usize) -> Option<(u8, usize)> {
     if pairs == 0 || sums[0] as usize == pairs {
         return Some((0, 0));
     }
-    let escapes = sums[15] as usize;
-    let peak = if escapes == 0 { 0 } else { peak };
-    let plain = if peak > 15 { 11 } else { 13 };
+    let plain = if width > 0 { 11 } else { 13 };
     let mut best = (usize::from(UNCOVERED), 0u8);
     for (&table, &cost) in BOOKS[..plain].iter().zip(sums) {
         if (cost as usize) < best.0 {
             best = (cost as usize, table);
         }
     }
-    let width = escape_width(peak);
     for (family, &cost) in COVERING.iter().zip(&sums[13..15]) {
         let &(table, linbits) = family.get(width)?;
-        let cost = cost as usize + usize::from(linbits) * escapes;
+        let cost = cost as usize + usize::from(linbits) * sums[15] as usize;
         if cost < best.0 {
             best = (cost, table);
         }
@@ -405,14 +629,14 @@ fn book_for(sums: &[u32; 16], pairs: usize, peak: i32) -> Option<(u8, usize)> {
 
 /// Per-band running sums for the split search.
 struct BandSums {
-    /// Cost per book (lanes as in `pair_costs`); a band a book cannot code adds 0.
-    cost: [[i16; 16]; 23],
-    /// How many bands so far each book cannot code.
-    miss: [[i16; 16]; 23],
-    /// Running sum of each band's cheapest book: a lower bound.
+    /// Up to each band's start.
+    run: [Run; 23],
+    /// Running sum of the least each band can cost: a lower bound.
     least: [usize; 23],
-    /// The peak of each band with a coordinate of 15 or more; 0 for the others.
-    peaks: [i32; 22],
+    /// How many bands so far hold a line that is not zero.
+    loud: [u8; 23],
+    /// The [`escape_width`] of each band's peak.
+    width: [u8; 22],
     edge: [usize; 23],
     bands: usize,
 }
@@ -421,64 +645,44 @@ impl BandSums {
     /// `None` if a value is beyond every escape.
     #[allow(clippy::inline_always)] // see `select_avx2`
     #[inline(always)]
-    fn new(sfb: &[u16; 23], coeffs: &[i32; GRANULE_LINES], big_end: usize) -> Option<Self> {
+    fn new<const WIDE: bool>(
+        sfb: &[u16; 23],
+        coeffs: &[i32; GRANULE_LINES],
+        big_end: usize,
+    ) -> Option<Self> {
         let cells = spectrum_cells(coeffs, big_end);
-        let costs = pair_costs();
+        let start = Run {
+            cost: [0; 16],
+            miss: [0; 16],
+        };
         let mut s = Self {
-            cost: [[0; 16]; 23],
-            miss: [[0; 16]; 23],
+            run: [start; 23],
             least: [0; 23],
-            peaks: [0; 22],
+            loud: [0; 23],
+            width: [0; 22],
             edge: sfb.map(|e| usize::from(e).min(big_end)),
             bands: 22,
         };
-        // Loops over the lanes, here and in `price`, and not `array::from_fn`,
-        // which is not compiled for AVX2 with its caller.
         for i in 0..22 {
             let (lo, hi) = (s.edge[i], s.edge[i + 1]);
-            let mut band = [0u16; 16];
-            for &cell in &cells[lo / 2..hi / 2] {
-                for (sum, &c) in band.iter_mut().zip(&costs[usize::from(cell)]) {
-                    *sum = sum.saturating_add(c);
-                }
-            }
-            let mut lost = [0i16; 16];
-            for k in 0..16 {
-                lost[k] = i16::from(band[k] == UNCOVERED);
-            }
-            // What each book costs at the least: the band's own linbits, which a
-            // region of it and others has too, or more.
-            let mut floor = band;
-            floor[15] = UNCOVERED;
+            let band = Sums::<WIDE>::of(&cells[lo / 2..hi / 2]);
+            let mut width = 0;
             if band[15] > 0 {
                 let peak = coeffs[lo..hi]
                     .iter()
                     .fold(0, |m, c| m.max(c.unsigned_abs()));
-                s.peaks[i] = peak as i32;
-                if peak > 15 {
-                    // Books 13 and 15 have no escape.
-                    for k in [11, 12] {
-                        lost[k] = 1;
-                        floor[k] = UNCOVERED;
-                    }
-                }
-                let width = escape_width(peak as i32);
-                for (family, cost) in COVERING.iter().zip(&mut floor[13..15]) {
-                    *cost += u16::from(family.get(width)?.1) * band[15];
+                width = escape_width(peak as i32);
+                if width > MOST_LINBITS {
+                    return None;
                 }
             }
-            let mut least = UNCOVERED;
-            for &f in &floor {
-                least = least.min(f);
-            }
-            let zero = usize::from(band[0]) == (hi - lo) / 2;
-            s.least[i + 1] = s.least[i] + if zero { 0 } else { usize::from(least) };
-            for k in 0..16 {
-                // A covered band is at most 6,048 bits, so the cast is exact.
-                let covered = if lost[k] == 0 { band[k] as i16 } else { 0 };
-                s.cost[i + 1][k] = s.cost[i][k] + covered;
-                s.miss[i + 1][k] = s.miss[i][k] + lost[k];
-            }
+            s.width[i] = width as u8;
+            // As in `best_pair_table`, one bit a pair means all zero.
+            let loud = usize::from(band[0]) != (hi - lo) / 2;
+            let (run, least) = Sums::<WIDE>::next_band(&band, width, &s.run[i]);
+            s.run[i + 1] = run;
+            s.least[i + 1] = s.least[i] + if loud { usize::from(least) } else { 0 };
+            s.loud[i + 1] = s.loud[i] + u8::from(loud);
             if hi == big_end {
                 s.bands = i + 1;
                 break;
@@ -487,49 +691,35 @@ impl BandSums {
         Some(s)
     }
 
-    fn pairs(&self, a: usize, b: usize) -> usize {
-        (self.edge[b] - self.edge[a]) / 2
+    /// The [`escape_width`] of the peak of bands `a..b`.
+    fn width(&self, a: usize, b: usize) -> u8 {
+        self.width[a..b].iter().fold(0, |m, &w| m.max(w))
     }
 
-    fn peak(&self, a: usize, b: usize) -> i32 {
-        self.peaks[a..b].iter().fold(0, |m, &p| m.max(p))
-    }
-
-    /// Bits of bands `a..b`, whose peak is `peak`, under their cheapest table, as
-    /// `book_for` finds them.
+    /// Bits of bands `a..b`, with `width` that of their peak, under their cheapest
+    /// table, as `book_for` finds them.
     #[allow(clippy::inline_always)] // see `select_avx2`
     #[inline(always)]
-    fn price(&self, a: usize, b: usize, peak: i32) -> usize {
-        let (ca, cb) = (&self.cost[a], &self.cost[b]);
-        let (ma, mb) = (&self.miss[a], &self.miss[b]);
-        if (cb[0] - ca[0]) as usize == self.pairs(a, b) && ma[0] == mb[0] {
+    fn price<const WIDE: bool>(&self, a: usize, b: usize, width: u8) -> usize {
+        if self.loud[a] == self.loud[b] {
             return 0; // empty or all zero
         }
-        // `new` let no peak past the widest escape.
-        let width = escape_width(peak).min(MOST_LINBITS);
-        let escapes = cb[15] - ca[15];
-        let mut linbits = [0i16; 16];
-        linbits[13] = i16::from(COVERING[0][width].1) * escapes;
-        linbits[14] = i16::from(COVERING[1][width].1) * escapes;
-        linbits[15] = i16::MAX - escapes; // no book
-        let mut least = i16::MAX;
-        for k in 0..16 {
-            let cost = cb[k] - ca[k] + linbits[k];
-            let cost = if ma[k] == mb[k] { cost } else { i16::MAX };
-            least = least.min(cost);
-        }
-        least as usize
+        // `new` let no wider one pass; `min` is for the compiler.
+        let width = usize::from(width).min(MOST_LINBITS);
+        usize::from(Sums::<WIDE>::cheapest(&self.run[a], &self.run[b], width))
     }
 
     fn table(&self, a: usize, b: usize) -> Option<u8> {
+        let (from, to) = (&self.run[a], &self.run[b]);
         let sums: [u32; 16] = std::array::from_fn(|k| {
-            if self.miss[a][k] == self.miss[b][k] {
-                (self.cost[b][k] - self.cost[a][k]) as u32
+            if from.miss[k] == to.miss[k] {
+                u32::from(to.cost[k] - from.cost[k])
             } else {
                 1 << 20
             }
         });
-        book_for(&sums, self.pairs(a, b), self.peak(a, b)).map(|t| t.0)
+        let pairs = (self.edge[b] - self.edge[a]) / 2;
+        book_for(&sums, pairs, usize::from(self.width(a, b))).map(|t| t.0)
     }
 }
 
@@ -550,58 +740,56 @@ impl BandSums {
 /// (`split_search_matches_pricing_every_split`).
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn best_regions(
+fn best_regions<const WIDE: bool>(
     sfb: &[u16; 23],
     coeffs: &[i32; GRANULE_LINES],
     big_end: usize,
     fixed: (u8, u8),
 ) -> Option<Regions> {
-    let s = BandSums::new(sfb, coeffs, big_end)?;
+    let s = BandSums::new::<WIDE>(sfb, coeffs, big_end)?;
     let bands = s.bands;
     // The split in hand is one of those searched, so nothing dearer can win.
     let f1 = (usize::from(fixed.0) + 1).min(bands);
     let f2 = (usize::from(fixed.0) + usize::from(fixed.1) + 2).min(bands);
-    let price = |a: usize, b: usize| s.price(a, b, s.peak(a, b));
+    let price = |a: usize, b: usize| s.price::<WIDE>(a, b, s.width(a, b));
     let in_hand = price(0, f1) + price(f1, f2) + price(f2, bands);
     let mut limit = in_hand + 1;
-    let mut tails = [usize::MAX; 23];
+    // The bits of region 2 for each start of it.
+    let mut tails = [0; 23];
+    let mut width = 0;
+    for i2 in (1..bands).rev() {
+        width = width.max(s.width[i2]);
+        tails[i2] = s.price::<WIDE>(i2, bands, width);
+    }
     let mut best = None;
-    let mut peak0 = 0;
-    for r0c in 0..16u8 {
-        let i1 = (usize::from(r0c) + 1).min(bands);
-        peak0 = peak0.max(s.peaks[i1 - 1]);
-        let c0 = s.price(0, i1, peak0);
+    let mut width0 = 0;
+    for i1 in 1..=bands.min(16) {
+        width0 = width0.max(s.width[i1 - 1]);
+        let c0 = s.price::<WIDE>(0, i1, width0);
         // What region 0 costs over its bound never falls as it grows, so no
         // later start of region 1 can win either.
-        if c0 + s.least[bands] - s.least[i1] >= limit {
+        let over = c0 - s.least[i1];
+        if over + s.least[bands] >= limit {
             break;
         }
-        let mut peak1 = 0;
-        for r1c in 0..8u8 {
-            let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(bands);
-            peak1 = peak1.max(s.peaks[i2 - 1]);
-            if tails[i2] == usize::MAX {
-                tails[i2] = price(i2, bands);
-            }
-            let c2 = tails[i2];
-            if c0 + s.least[i2] - s.least[i1] + c2 < limit {
-                let bits = c0 + s.price(i1, i2, peak1) + c2;
+        // Splits past the last band cost what the one that ends there does, so
+        // of those only the first is searched. With region 0 up to the last band,
+        // that is the empty region 1.
+        let mut width1 = 0;
+        for i2 in (i1 + 1).min(bands)..=(i1 + 8).min(bands) {
+            width1 = width1.max(s.width[i2 - 1]);
+            if over + s.least[i2] + tails[i2] < limit {
+                let bits = c0 + s.price::<WIDE>(i1, i2, width1) + tails[i2];
                 if bits < limit {
                     limit = bits;
-                    best = Some((r0c, r1c, i1, i2));
+                    best = Some((i1, i2));
                 }
             }
-            if i2 >= bands {
-                break;
-            }
-        }
-        if i1 >= bands {
-            break;
         }
     }
-    let (r0c, r1c, i1, i2) = best?;
+    let (i1, i2) = best?;
     Some(Regions {
-        counts: (r0c, r1c),
+        counts: ((i1 - 1) as u8, i2.saturating_sub(i1 + 1) as u8),
         tables: [s.table(0, i1)?, s.table(i1, i2)?, s.table(i2, bands)?],
         #[cfg(test)]
         bits: limit,
@@ -632,7 +820,7 @@ pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranu
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
         return unsafe { resplit_avx2(header, quant) };
     }
-    resplit_any(header, quant);
+    resplit_any::<false>(header, quant);
 }
 
 /// [`resplit_any`] compiled for AVX2, as [`select_avx2`] is.
@@ -642,13 +830,16 @@ pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranu
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn resplit_avx2(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
-    resplit_any(header, quant);
+    resplit_any::<true>(header, quant);
 }
 
 /// [`resplit`] on whatever the caller is compiled for.
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn resplit_any(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+fn resplit_any<const WIDE: bool>(
+    header: &FrameHeader,
+    quant: &mut super::quantize::QuantizedGranule,
+) {
     let gi = &mut quant.side;
     if gi.window_switching || gi.big_values == 0 {
         return;
@@ -656,7 +847,7 @@ fn resplit_any(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranu
     let sfb = tables::sfb_long_offsets(header.sample_rate);
     let big_end = (gi.big_values as usize * 2).min(GRANULE_LINES);
     let fixed = (gi.region0_count, gi.region1_count);
-    if let Some(r) = best_regions(sfb, &quant.coeffs, big_end, fixed) {
+    if let Some(r) = best_regions::<WIDE>(sfb, &quant.coeffs, big_end, fixed) {
         (gi.region0_count, gi.region1_count) = r.counts;
         gi.table_select = r.tables;
     }
@@ -676,7 +867,7 @@ pub fn select_split(
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
         return unsafe { select_split_avx2(header, coeffs, block_type) };
     }
-    select_split_any(header, coeffs, block_type)
+    select_split_any::<false>(header, coeffs, block_type)
 }
 
 /// [`select_split_any`] compiled for AVX2, as [`select_avx2`] is.
@@ -690,27 +881,27 @@ unsafe fn select_split_avx2(
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
-    select_split_any(header, coeffs, block_type)
+    select_split_any::<true>(header, coeffs, block_type)
 }
 
 /// [`select_split`] on whatever the caller is compiled for.
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn select_split_any(
+fn select_split_any<const WIDE: bool>(
     header: &FrameHeader,
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
     if block_type != BlockType::Long {
-        return select_any(header, coeffs, block_type);
+        return select_any::<WIDE>(header, coeffs, block_type);
     }
     let (common, big_end, count1_bits) = ends(coeffs);
     if big_end == 0 {
-        return select_any(header, coeffs, block_type);
+        return select_any::<WIDE>(header, coeffs, block_type);
     }
     let sfb = tables::sfb_long_offsets(header.sample_rate);
-    let Some(r) = best_regions(sfb, coeffs, big_end, choose_regions(sfb, big_end)) else {
-        return select_any(header, coeffs, block_type);
+    let Some(r) = best_regions::<WIDE>(sfb, coeffs, big_end, choose_regions(sfb, big_end)) else {
+        return select_any::<WIDE>(header, coeffs, block_type);
     };
     let side = GranuleSideInfo {
         region0_count: r.counts.0,
@@ -839,7 +1030,7 @@ pub fn select(
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
         return unsafe { select_avx2(header, coeffs, block_type) };
     }
-    select_any(header, coeffs, block_type)
+    select_any::<false>(header, coeffs, block_type)
 }
 
 /// [`select_any`] compiled for AVX2: the same integer sums, a [`pair_costs`] row
@@ -854,7 +1045,7 @@ unsafe fn select_avx2(
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
-    select_any(header, coeffs, block_type)
+    select_any::<true>(header, coeffs, block_type)
 }
 
 /// Where the big values of `coeffs` end, the side info that follows from the ends
@@ -883,7 +1074,7 @@ fn ends(coeffs: &[i32; GRANULE_LINES]) -> (GranuleSideInfo, usize, usize) {
 /// [`select`] on whatever the caller is compiled for.
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn select_any(
+fn select_any<const WIDE: bool>(
     header: &FrameHeader,
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
@@ -895,9 +1086,9 @@ fn select_any(
         let (r0c, r1c) = choose_regions(sfb, big_end);
         let (r1, r2) = region_bounds_long(sfb, r0c, r1c, big_end);
         let cells = spectrum_cells(coeffs, big_end);
-        let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
-        let (t1, c1) = best_pair_table(coeffs, &cells, r1, r2);
-        let (t2, c2) = best_pair_table(coeffs, &cells, r2, big_end);
+        let (t0, c0) = best_pair_table::<WIDE>(coeffs, &cells, 0, r1);
+        let (t1, c1) = best_pair_table::<WIDE>(coeffs, &cells, r1, r2);
+        let (t2, c2) = best_pair_table::<WIDE>(coeffs, &cells, r2, big_end);
         (
             GranuleSideInfo {
                 region0_count: r0c,
@@ -908,7 +1099,7 @@ fn select_any(
             c0 + c1 + c2,
         )
     } else {
-        let (tables, big_bits) = windowed_table_select(coeffs, big_end);
+        let (tables, big_bits) = windowed_table_select::<WIDE>(coeffs, big_end);
         (
             GranuleSideInfo {
                 window_switching: true,
@@ -930,11 +1121,14 @@ fn select_any(
 #[must_use]
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
+fn windowed_table_select<const WIDE: bool>(
+    coeffs: &[i32; GRANULE_LINES],
+    bv2: usize,
+) -> ([u8; 3], usize) {
     let r1 = 36.min(bv2);
     let cells = spectrum_cells(coeffs, bv2);
-    let (t0, c0) = best_pair_table(coeffs, &cells, 0, r1);
-    let (t1, c1) = best_pair_table(coeffs, &cells, r1, bv2);
+    let (t0, c0) = best_pair_table::<WIDE>(coeffs, &cells, 0, r1);
+    let (t1, c1) = best_pair_table::<WIDE>(coeffs, &cells, r1, bv2);
     ([t0, t1, 0], c0 + c1)
 }
 
@@ -1100,7 +1294,7 @@ mod tests {
             let (a, b) = (a.min(bands), b.min(bands));
             let sums: [u32; 16] = std::array::from_fn(|k| run[b][k] - run[a][k]);
             let peak = peaks[a..b].iter().copied().max().unwrap_or(0);
-            book_for(&sums, (edge(b) - edge(a)) / 2, peak)
+            book_for(&sums, (edge(b) - edge(a)) / 2, escape_width(peak))
         };
         let mut tails = [None; 23];
         let mut best: Option<(u8, u8, [u8; 3], usize)> = None;
@@ -1163,12 +1357,67 @@ mod tests {
                 choose_regions(sfb, big_end)
             };
             assert_eq!(
-                best_regions(sfb, &c, big_end, fixed)
+                best_regions::<false>(sfb, &c, big_end, fixed)
                     .map(|r| (r.counts.0, r.counts.1, r.tables, r.bits)),
                 best_regions_full(sfb, &c, big_end),
                 "trial {trial}: rate {rate}, big_end {big_end}, from {fixed:?}"
             );
         }
+    }
+
+    /// The AVX2 sums are the plain ones: any cells, bands with and without books
+    /// that miss them, every escape width, regions of one band and of many.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(miri, ignore = "needs AVX2")]
+    fn wide_sums_match_the_plain_ones() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut st = 0x0BAD_CAFEu32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (st >> 8) as usize
+        };
+        let costs = pair_costs();
+        for trial in 0..3000 {
+            let mut runs = vec![Run {
+                cost: [0; 16],
+                miss: [0; 16],
+            }];
+            let mut left = 288;
+            while left > 0 && runs.len() < 23 {
+                let n = (rng() % 40).min(left);
+                left -= n;
+                let top = [1, 2, 4, 8, 15, 16][rng() % 6];
+                let cells: Vec<u8> = (0..n)
+                    .map(|_| ((rng() % top) * 16 + rng() % top) as u8)
+                    .collect();
+                let band = rows(&cells, costs);
+                // SAFETY: AVX2 was detected above.
+                assert_eq!(unsafe { rows_avx2(&cells, costs) }, band, "trial {trial}");
+                let width = if band[15] > 0 { rng() % 14 } else { 0 };
+                let before = runs[runs.len() - 1];
+                let plain = next_band(&band, width, &before);
+                // SAFETY: AVX2 was detected above.
+                let wide = unsafe { next_band_avx2(&band, width, &before) };
+                assert_eq!(wide, plain, "trial {trial}: {band:?}, width {width}");
+                runs.push(plain.0);
+            }
+            for _ in 0..40 {
+                let b = 1 + rng() % (runs.len() - 1);
+                let (from, to) = (&runs[rng() % b], &runs[b]);
+                let width = rng() % (MOST_LINBITS + 1);
+                let plain = cheapest(from, to, width);
+                // SAFETY: AVX2 was detected above.
+                let wide = unsafe { cheapest_avx2(from, to, width) };
+                assert_eq!(wide, plain, "trial {trial}: {from:?} to {to:?}, {width}");
+            }
+        }
+        // Enough cells to saturate every lane.
+        let full = [0xFF; 5000];
+        // SAFETY: AVX2 was detected above.
+        assert_eq!(unsafe { rows_avx2(&full, costs) }, rows(&full, costs));
     }
 
     /// The copies compiled for AVX2 choose what the baseline ones do: every block
@@ -1201,7 +1450,7 @@ mod tests {
                 BlockType::Short,
                 BlockType::Stop,
             ] {
-                let base = select_any(&h, &c, bt);
+                let base = select_any::<false>(&h, &c, bt);
                 // SAFETY: AVX2 was detected above.
                 let wide = unsafe { select_avx2(&h, &c, bt) };
                 assert_eq!(wide, base, "trial {trial}: {bt:?}, span {span}");
@@ -1211,12 +1460,12 @@ mod tests {
                     scalefactors: [0; 39],
                 };
                 let (mut a, mut b) = (granule(), granule());
-                resplit_any(&h, &mut a);
+                resplit_any::<false>(&h, &mut a);
                 // SAFETY: AVX2 was detected above.
                 unsafe { resplit_avx2(&h, &mut b) };
                 assert_eq!(a.side, b.side, "trial {trial}: {bt:?}, span {span}");
                 // One pass gives what the two give, at the fixed split's cost.
-                let once = select_split_any(&h, &c, bt);
+                let once = select_split_any::<false>(&h, &c, bt);
                 assert_eq!(once, (a.side, base.1), "trial {trial}: {bt:?}, span {span}");
                 // SAFETY: AVX2 was detected above.
                 let wide = unsafe { select_split_avx2(&h, &c, bt) };
@@ -1463,7 +1712,7 @@ mod tests {
             let lo = (rng() as usize % 100) & !1;
             let hi = (lo + 2 + ((rng() as usize % 300) & !1)).min(GRANULE_LINES);
             assert_eq!(
-                best_pair_table(&c, &spectrum_cells(&c, hi), lo, hi),
+                best_pair_table::<false>(&c, &spectrum_cells(&c, hi), lo, hi),
                 best_pair_table_ref(&c, lo, hi),
                 "trial {trial}: span {span}, region [{lo},{hi})"
             );
@@ -1578,7 +1827,7 @@ mod tests {
         let seed = [4, -3, 2, -1, 5, 6, -2, 1];
         c[..seed.len()].copy_from_slice(&seed);
         let cells = spectrum_cells(&c, seed.len());
-        let (table, _) = best_pair_table(&c, &cells, 0, seed.len());
+        let (table, _) = best_pair_table::<false>(&c, &cells, 0, seed.len());
         let est = estimate_bits(&c[0..seed.len()], table);
 
         let t = PAIR_TABLES[table as usize];
