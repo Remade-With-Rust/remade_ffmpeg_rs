@@ -692,6 +692,32 @@ fn hybrid_impl(
 mod tests {
     use super::*;
 
+    #[test]
+    fn silent_sees_one_nonzero_line_in_every_lane() {
+        assert!(silent(&[0.0; SUBBAND_LINES]));
+        assert!(silent(&[-0.0; SUBBAND_LINES]));
+        let loud = [
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            -1e-30,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for at in 0..SUBBAND_LINES {
+            for &v in &loud {
+                let mut l = [0.0; SUBBAND_LINES];
+                l[at] = v;
+                assert!(!silent(&l), "line {at} = {v:e} read as silent");
+            }
+            let mut l = [0.0; SUBBAND_LINES];
+            l[at] = -0.0;
+            assert!(silent(&l), "line {at} = -0 read as loud");
+        }
+    }
+
     /// The pre-D15 hybrid IMDCT body, verbatim, on the scalar kernel (scalar
     /// mirror, window and overlap-add). The oracle `hybrid` is gated against
     /// BIT-wise, signed zeros included.
