@@ -1099,7 +1099,7 @@ fn select_any<const WIDE: bool>(
             c0 + c1 + c2,
         )
     } else {
-        let (tables, big_bits) = windowed_table_select::<WIDE>(coeffs, big_end);
+        let (tables, big_bits) = windowed_tables::<WIDE>(coeffs, big_end);
         (
             GranuleSideInfo {
                 window_switching: true,
@@ -1119,9 +1119,14 @@ fn select_any<const WIDE: bool>(
 /// (used by short, start, and stop blocks), with the two regions' total bits.
 /// Region 2 is empty.
 #[must_use]
+pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
+    windowed_tables::<false>(coeffs, bv2)
+}
+
+/// [`windowed_table_select`], its sums as wide as `WIDE` says ([`Sums`]).
 #[allow(clippy::inline_always)] // see `select_avx2`
 #[inline(always)]
-fn windowed_table_select<const WIDE: bool>(
+fn windowed_tables<const WIDE: bool>(
     coeffs: &[i32; GRANULE_LINES],
     bv2: usize,
 ) -> ([u8; 3], usize) {
@@ -1415,7 +1420,7 @@ mod tests {
             }
         }
         // Enough cells to saturate every lane.
-        let full = [0xFF; 5000];
+        let full = vec![0xFF; 33_000];
         // SAFETY: AVX2 was detected above.
         assert_eq!(unsafe { rows_avx2(&full, costs) }, rows(&full, costs));
     }
