@@ -9,6 +9,19 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.8.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.0...rusty_mp3-v1.8.1) - 2026-12-24
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into perf/decoder-wasm-simd-followup
+- *(rusty_mp3)* pin the +0 start of the mono NEON and simd128 windows
+- *(rusty_mp3)* whole long subband in NEON registers on aarch64
+- *(rusty_mp3)* fuzz the table Huffman decode against the pre-D9 oracle
+- *(rusty_mp3)* pin the +0 start of every NEON and simd128 accumulator
+- *(rusty_mp3)* take the silent-subband span like its neighbours
+- *(rusty_mp3)* one hostile-input generator for the imdct and synthesis oracles
+- *(rusty_mp3)* one pass driver for the mono and stereo batched synthesis
+
 - **Long blocks have a NEON transform of their own** (#373, from ishubham21), as
   they already had on AVX and WebAssembly `simd128`, and mono and stereo batched
   synthesis share one pass driver. Byte-identical on every target.
