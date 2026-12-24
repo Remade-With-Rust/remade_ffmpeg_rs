@@ -333,6 +333,9 @@ unsafe fn polyphase_batched(
 
 /// wasm `simd128` twin of [`matrixing4_neon`]: the pass is the lane, each `G[m]`
 /// sums its 16 terms in `k` order with separate `f32x4_mul` and `f32x4_add`.
+/// The sixteen accumulators are named locals, even `m` on `plus` and odd on
+/// `minus`: as an array indexed in a loop, LLVM kept them in linear memory (a
+/// load and a store per multiply-add) and chose the source with a select.
 ///
 /// # Safety
 /// `simd128` is a compile-time feature here. `v + 4 <= SUBBAND_LINES`, checked.
@@ -342,7 +345,9 @@ unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 
     assert!(v + 4 <= SUBBAND_LINES);
     let ct = half_dct_t();
     for half in 0..2 {
-        let mut acc = [f32x4_splat(0.0); 16];
+        let z = f32x4_splat(0.0);
+        let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) = (z, z, z, z, z, z, z, z);
+        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7) = (z, z, z, z, z, z, z, z);
         for k in 0..16 {
             // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above.
             let (a, b) = unsafe {
@@ -352,12 +357,25 @@ unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 
                 )
             };
             let (plus, minus) = (f32x4_add(a, b), f32x4_sub(a, b));
-            for (m, accm) in acc.iter_mut().enumerate() {
-                let src = if m & 1 == 0 { plus } else { minus };
-                let c = f32x4_splat(ct[k][half * 16 + m]);
-                *accm = f32x4_add(*accm, f32x4_mul(src, c));
-            }
+            let r = ct[k][half * 16..].first_chunk::<16>().expect("half of 32");
+            e0 = f32x4_add(e0, f32x4_mul(plus, f32x4_splat(r[0])));
+            o0 = f32x4_add(o0, f32x4_mul(minus, f32x4_splat(r[1])));
+            e1 = f32x4_add(e1, f32x4_mul(plus, f32x4_splat(r[2])));
+            o1 = f32x4_add(o1, f32x4_mul(minus, f32x4_splat(r[3])));
+            e2 = f32x4_add(e2, f32x4_mul(plus, f32x4_splat(r[4])));
+            o2 = f32x4_add(o2, f32x4_mul(minus, f32x4_splat(r[5])));
+            e3 = f32x4_add(e3, f32x4_mul(plus, f32x4_splat(r[6])));
+            o3 = f32x4_add(o3, f32x4_mul(minus, f32x4_splat(r[7])));
+            e4 = f32x4_add(e4, f32x4_mul(plus, f32x4_splat(r[8])));
+            o4 = f32x4_add(o4, f32x4_mul(minus, f32x4_splat(r[9])));
+            e5 = f32x4_add(e5, f32x4_mul(plus, f32x4_splat(r[10])));
+            o5 = f32x4_add(o5, f32x4_mul(minus, f32x4_splat(r[11])));
+            e6 = f32x4_add(e6, f32x4_mul(plus, f32x4_splat(r[12])));
+            o6 = f32x4_add(o6, f32x4_mul(minus, f32x4_splat(r[13])));
+            e7 = f32x4_add(e7, f32x4_mul(plus, f32x4_splat(r[14])));
+            o7 = f32x4_add(o7, f32x4_mul(minus, f32x4_splat(r[15])));
         }
+        let acc = [e0, o0, e1, o1, e2, o2, e3, o3, e4, o4, e5, o5, e6, o6, e7, o7];
         for q in 0..4 {
             let [a, b, c, d] = [acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]];
             let (t0, t1) = (
