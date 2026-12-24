@@ -343,6 +343,141 @@ fn best_pair_table(
     (best.1, best.0)
 }
 
+/// The cheapest book for a region from its per-book sums (lanes as in
+/// [`pair_costs`], unsaturated) and its peak magnitude, as [`best_pair_table`]
+/// chooses: `None` if the region holds a value beyond every escape.
+fn book_for(sums: &[u32; 16], pairs: usize, peak: impl FnOnce() -> i32) -> Option<(u8, usize)> {
+    if pairs == 0 || sums[0] as usize == pairs {
+        return Some((0, 0));
+    }
+    let escapes = sums[15] as usize;
+    let peak = if escapes == 0 { 0 } else { peak() };
+    let plain = if peak > 15 { 11 } else { 13 };
+    let mut best = (usize::from(UNCOVERED), 0u8);
+    for (&table, &cost) in BOOKS[..plain].iter().zip(sums) {
+        if (cost as usize) < best.0 {
+            best = (cost as usize, table);
+        }
+    }
+    for (first, cost) in [(16u8, sums[13]), (24, sums[14])] {
+        // With no escapes the first table of a family covers the region and its
+        // linbits cost nothing.
+        let (table, linbits) = if escapes == 0 {
+            (first, 0)
+        } else {
+            let table = (first..first + 8)
+                .find(|&t| pair_table_max(PAIR_TABLES[usize::from(t)]) >= peak)?;
+            (
+                table,
+                usize::from(PAIR_TABLES[usize::from(table)].linbits) * escapes,
+            )
+        };
+        let cost = cost as usize + linbits;
+        if cost < best.0 {
+            best = (cost, table);
+        }
+    }
+    Some((best.1, best.0))
+}
+
+/// The long-block region split, of every one `region0_count` and
+/// `region1_count` can signal, whose three regions code `coeffs` below
+/// `big_end` in the fewest bits, with their tables and that cost.
+///
+/// ISO/IEC 11172-3 2.4.2.7 leaves the split to the encoder: the decoder only
+/// reads where each region ends, at a scalefactor band boundary. Each band's
+/// cost under every book is summed once; a region's cost under a book is then a
+/// difference of running sums, so the 128 splits cost a few hundred lookups,
+/// not 128 walks of the spectrum.
+fn best_regions(
+    sfb: &[u16; 23],
+    coeffs: &[i32; GRANULE_LINES],
+    big_end: usize,
+) -> Option<(u8, u8, [u8; 3], usize)> {
+    let cells = spectrum_cells(coeffs, big_end);
+    let costs = pair_costs();
+    let edge = |i: usize| (sfb[i] as usize).min(big_end);
+    // Bands from here on lie past `big_end`: empty, as is any region of them.
+    let bands = (1..=22).find(|&i| edge(i) == big_end).unwrap_or(22);
+    let mut run = [[0u32; 16]; 23];
+    let mut peaks = [0i32; 22];
+    for i in 0..bands {
+        // A band's sums fit 16 bits unless a book cannot code it, which then
+        // saturates, as in `best_pair_table`.
+        let mut band = [0u16; 16];
+        for &cell in &cells[edge(i) / 2..edge(i + 1) / 2] {
+            for (sum, &cost) in band.iter_mut().zip(&costs[usize::from(cell)]) {
+                *sum = sum.saturating_add(cost);
+            }
+        }
+        run[i + 1] = std::array::from_fn(|k| {
+            run[i][k]
+                + if band[k] == UNCOVERED {
+                    1 << 20
+                } else {
+                    u32::from(band[k])
+                }
+        });
+        // Only a region with an escape asks for its peak, and then a band with
+        // none, all under 15, cannot be the one that sets it.
+        if band[15] > 0 {
+            peaks[i] = coeffs[edge(i)..edge(i + 1)]
+                .iter()
+                .map(|c| c.unsigned_abs() as i32)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+    let region = |a: usize, b: usize| {
+        let (a, b) = (a.min(bands), b.min(bands));
+        let sums: [u32; 16] = std::array::from_fn(|k| run[b][k] - run[a][k]);
+        let peak = || peaks[a..b].iter().copied().max().unwrap_or(0);
+        book_for(&sums, (edge(b) - edge(a)) / 2, peak)
+    };
+    let mut tails = [None; 23];
+    let mut best: Option<(u8, u8, [u8; 3], usize)> = None;
+    for r0c in 0..16u8 {
+        let i1 = (usize::from(r0c) + 1).min(22);
+        let Some((t0, c0)) = region(0, i1) else {
+            continue;
+        };
+        for r1c in 0..8u8 {
+            let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(22);
+            let tail = *tails[i2].get_or_insert_with(|| region(i2, 22));
+            if let (Some((t1, c1)), Some((t2, c2))) = (region(i1, i2), tail) {
+                let bits = c0 + c1 + c2;
+                if best.is_none_or(|b| bits < b.3) {
+                    best = Some((r0c, r1c, [t0, t1, t2], bits));
+                }
+            }
+            // Splits past the last band cost what this one did.
+            if i2 >= bands {
+                break;
+            }
+        }
+        if i1 >= bands {
+            break;
+        }
+    }
+    best
+}
+
+/// Re-split a long granule's big-values region at the cheapest boundaries
+/// ([`best_regions`]), keeping its quantized lines. The rate loop prices
+/// candidates with the cheaper fixed split of [`select`]; this runs once on the
+/// granule it settles on, and the bits it frees go to the granules after it.
+pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    let gi = &mut quant.side;
+    if gi.window_switching || gi.big_values == 0 {
+        return;
+    }
+    let sfb = tables::sfb_long_offsets(header.sample_rate);
+    let big_end = (gi.big_values as usize * 2).min(GRANULE_LINES);
+    if let Some((r0c, r1c, tables, _)) = best_regions(sfb, &quant.coeffs, big_end) {
+        (gi.region0_count, gi.region1_count, gi.table_select) = (r0c, r1c, tables);
+    }
+}
+
 /// Codeword lengths of the 16 quad symbols under count1 tables A and B.
 fn quad_lens() -> &'static [[u8; 16]; 2] {
     static LENS: std::sync::OnceLock<[[u8; 16]; 2]> = std::sync::OnceLock::new();
@@ -637,6 +772,43 @@ mod tests {
             original: true,
             emphasis: 0,
         }
+    }
+
+    /// The searched split is never dearer than the fixed one, and `resplit`
+    /// leaves side info whose cost is what `encode` writes.
+    #[test]
+    fn resplit_costs_no_more_and_round_trips() {
+        let h = hdr();
+        let mut st = 0x2545_F491u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let mut saved = 0usize;
+        for trial in 0..if cfg!(miri) { 20 } else { 1500 } {
+            let mut c = [0i32; GRANULE_LINES];
+            let fill = (rng() as usize % 560) + 1;
+            for (i, v) in c.iter_mut().take(fill).enumerate() {
+                // Larger values low, as in music; an escape now and then.
+                let span =
+                    [24i32, 9, 3, 1][(i * 4 / fill).min(3)] * if trial % 7 == 0 { 40 } else { 1 };
+                let m = (rng() as i32) % (span + 1);
+                *v = if rng() & 1 == 0 { m } else { -m };
+            }
+            let (side, fixed) = select(&h, &c, BlockType::Long);
+            let mut q = QuantizedGranule {
+                coeffs: c,
+                side,
+                scalefactors: [0; 39],
+            };
+            resplit(&h, &mut q);
+            let searched = cost(&q.side, &c, &h);
+            assert!(searched <= fixed, "trial {trial}: {searched} > {fixed}");
+            let mut w = BitWriter::with_capacity(4096);
+            assert_eq!(encode(&q, &h, &mut w), searched, "trial {trial}");
+            saved += fixed - searched;
+        }
+        assert!(saved > 0);
     }
 
     /// What lets `best_pair_table` cost one table per escape family: within 16-23
