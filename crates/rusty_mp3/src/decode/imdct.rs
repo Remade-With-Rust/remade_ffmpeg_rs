@@ -690,6 +690,7 @@ fn hybrid_impl(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_inputs::{hostile, same};
     use super::*;
 
     #[test]
@@ -917,25 +918,6 @@ mod tests {
     /// NaNs match whatever their payloads.
     #[test]
     fn hybrid_matches_reference_hostile() {
-        let mut st = 0x2545_F491u32;
-        let mut hostile = move || {
-            st ^= st << 13;
-            st ^= st >> 17;
-            st ^= st << 5;
-            let sign = if st & 1 == 0 { 1.0 } else { -1.0 };
-            match st % 24 {
-                0 => -0.0,
-                1 => 0.0,
-                2 => sign * f32::from_bits(st >> 9),
-                3 => sign * f32::MIN_POSITIVE,
-                4 => sign * 3.0e38,
-                5 => sign * f32::MAX,
-                6 => sign * f32::INFINITY,
-                7 => f32::NAN,
-                _ => f32::from_bits((st & 0x807f_ffff) | (((st >> 23) % 130 + 27) << 23)),
-            }
-        };
-        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
         for simd in [true, false] {
             if simd && !have_simd() {
                 continue;
@@ -953,9 +935,10 @@ mod tests {
                     ..Default::default()
                 };
                 for g in 0..64 {
-                    let mut ov_a: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let mut ov_a: [f32; GRANULE_LINES] =
+                        std::array::from_fn(|i| hostile(g + 67, i));
                     let mut ov_b = ov_a;
-                    let lines: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| hostile(g, i));
                     let mut a = [f32::NAN; GRANULE_LINES];
                     hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);

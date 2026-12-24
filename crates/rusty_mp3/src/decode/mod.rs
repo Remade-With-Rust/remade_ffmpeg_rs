@@ -705,6 +705,39 @@ pub fn decode_frame_stub() -> Result<()> {
     Err(Error::Unimplemented("mp3 decode: pipeline not yet built"))
 }
 
+/// Inputs and comparisons shared by the SIMD oracle tests.
+#[cfg(test)]
+pub(crate) mod test_inputs {
+    /// Inputs a decoder can be fed when the stream is hostile: signed zeros,
+    /// denormals, the edges of the finite range, infinities and NaN, between
+    /// ordinary values at magnitudes from 1e-30 to 1e+8.
+    pub fn hostile(seed: u32, i: usize) -> f32 {
+        let mut st = seed
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(i as u32 * 40_503);
+        st ^= st >> 13;
+        st = st.wrapping_mul(0x5bd1_e995);
+        st ^= st >> 15;
+        let sign = if st & 1 == 0 { 1.0 } else { -1.0 };
+        match st % 20 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => sign * f32::from_bits(st >> 9),
+            3 => sign * f32::MIN_POSITIVE,
+            4 => sign * 3.0e38,
+            5 => sign * f32::MAX,
+            6 if seed % 8 == 0 => sign * f32::INFINITY,
+            7 if seed % 8 == 1 => f32::NAN,
+            _ => f32::from_bits((st & 0x807f_ffff) | (((st >> 23) % 130 + 27) << 23)),
+        }
+    }
+
+    /// Bit-identical, except that two NaNs match whatever their payloads.
+    pub fn same(a: f32, b: f32) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
