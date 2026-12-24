@@ -646,9 +646,11 @@ const E_CODE: u16 = 1 << 15;
 const PAIR_BITS_CAP: u32 = 11;
 /// The count1 table width: the longest quad codeword (6) plus four sign bits.
 const QUAD_BITS: u32 = 10;
-/// The most bits one pair can take through the table paths: an 11-bit codeword,
-/// two 13-bit linbits fields and two sign bits.
-const PAIR_MAX_BITS: u32 = PAIR_BITS_CAP + 2 * 13 + 2;
+/// The most bits an [`E_CODE`] pair reads after its codeword: two 13-bit
+/// linbits fields and two sign bits. The cache is refilled before a lookup only
+/// when it holds less than one table width, and again here when needed, rather
+/// than keeping a whole worst-case pair available before every lookup.
+const PAIR_ESCAPE_BITS: u32 = 2 * 13 + 2;
 
 /// One pair book's flat decode table (empty for the zero-dimension books).
 struct FastPair {
@@ -793,7 +795,7 @@ fn decode_pairs<S: LineSink>(
     let linbits = u32::from(table.linbits);
     let maxc = i32::from(table.dim) - 1;
     while *i < end && r.pos < part2_3_end {
-        if r.avail < PAIR_MAX_BITS {
+        if r.avail < PAIR_BITS_CAP {
             r.refill();
         }
         let e = lut[r.peek(fast.bits) as usize & mask];
@@ -804,6 +806,9 @@ fn decode_pairs<S: LineSink>(
             ((e << 22) >> 27, (e << 17) >> 27)
         } else if len != 0 {
             r.consume(len);
+            if r.avail < PAIR_ESCAPE_BITS {
+                r.refill();
+            }
             let mut x = i32::from((e >> 5) & 31);
             let mut y = i32::from((e >> 10) & 31);
             if linbits > 0 && x == maxc {
