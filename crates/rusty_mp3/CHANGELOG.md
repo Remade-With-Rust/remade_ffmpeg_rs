@@ -9,42 +9,16 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
-## [1.7.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.7.2) - 2026-12-24
+## [1.8.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.8.0) - 2026-12-24
 
-### Other
-
-- Merge the last two commits of #370: a test for the silent-subband check
-- *(rusty_mp3)* silent subband test sees one nonzero line in every lane
-- *(rusty_mp3)* stereo synthesis Safety doc directly above its fn
-- *(rusty_mp3)* end the stereo store blocks with a semicolon
-- *(rusty_mp3)* test a subband for silence with simd128 compares on wasm
-- *(rusty_mp3)* fused stereo synthesis on NEON
-- *(rusty_mp3)* refill the pair bit cache only when a lookup needs it
-- *(rusty_mp3)* fused stereo synthesis on wasm simd128
-- *(rusty_mp3)* rustfmt the simd128 matrixing kernels
-- *(rusty_mp3)* matrix the last two synthesis passes one at a time
-- *(rusty_mp3)* whole long subband in simd128 registers on wasm
-- *(rusty_mp3)* keep the wasm matrixing accumulators in registers
-- *(rusty_mp3)* one pass fewer per granule, and escape tables looked up
-- *(rusty_mp3)* changelog and unsafe audit for the encoder speed work
-- *(rusty_mp3)* table selection and the split search compiled for AVX2
-- *(rusty_mp3)* satisfy clippy in the attack detector's oracle test
-- Merge remote-tracking branch 'origin/main' into integrate/mp3-360-365
-- *(rusty_mp3)* cheaper region split search and attack detector, same output
-- *(rusty_mp3)* expected hashes with #362, #363 and #364 together
-- *(rusty_mp3)* run the huffman fuzz target; changelog and hardening notes for #360-#365
-- Merge PR #364 into integrate/mp3-360-365
-- Merge PR #363 into integrate/mp3-360-365
-- Merge PR #362 into integrate/mp3-360-365
-- Merge PR #365 into integrate/mp3-360-365
-- Merge PR #361 into integrate/mp3-360-365
-- *(rusty_mp3)* pin that a shaping try is reused only on a full repeat
-- *(rusty_mp3)* code a shaping try once when it repeats the one before
+Better sound at the same bitrate, and faster encoding and decoding. Most of it is
+from ishubham21 (#360 to #365, and #370).
 
 ### Quality
 
-Encoder output changes. All three are from ishubham21, as are the parallel VBR, the
-reused tries and the faster decoding below.
+Encoder output changes. On our test clips the PEAQ score rises by 0.15 on average at
+CBR 96 and by 0.06 at CBR 128 and 192. VBR `-q:a 4` files are 3.4% smaller and score
+0.11 higher on average, though not on every clip.
 
 - **Cheapest split of the big-values region** (#362). Long granules priced one
   fixed split into thirds; the encoder now takes the cheapest of all 128 the
@@ -57,36 +31,41 @@ reused tries and the faster decoding below.
 
 ### Performance
 
+Against 1.7.1, on one thread:
+
+| | |
+| --- | --- |
+| Decoding, wasm32 with `simd128` | 1.47x to 1.71x faster |
+| Decoding, wasm32 without `simd128` | 1.23x to 1.43x faster |
+| Decoding, aarch64 | 1.07x to 1.26x faster |
+| Decoding, x86-64 | about the same (0.99x to 1.05x) |
+| Encoding, x86-64 | 2% to 7% fewer instructions, the new searches included |
+
+Decoder output is byte-identical to 1.7.1 on every target.
+
 - **`encode_f32_parallel` runs VBR, CBR above 256 kbps and the MPEG-2/2.5
-  rates on several threads.** Their frames are coded from the analysis state
+  rates on several threads** (#360). Their frames are coded from the analysis state
   alone, so pieces meet as CBR pieces do; the VBR frame sizes are assembled
   afterwards, in order. Five minutes of stereo at VBR `-q:a 4`, 8 threads on an
   M4 Pro: 0.67 s to 0.12 s wall time. Output is byte-identical to one thread.
-- **Shaping codes a try once when it repeats the one before.** About a fifth of
-  the distance search's tries at 128 kbps stereo come to the same global gain
-  and scalefactors as the try before; they reuse its bits instead of
-  quantizing and costing the granule again. Byte-identical.
+- **Stereo decoding on aarch64 and wasm `simd128` synthesises both channels
+  together** (#370). Long blocks also have a `simd128` transform of their own, and on
+  every target the Huffman reader refills its bits only when it runs low.
 - **Decoding skips the transform on silent subbands** (#365). A long block's
   36-point IMDCT has a known answer when all its input lines are zero, so it is
   written instead of computed. The scalar transforms, used on WebAssembly
   without `simd128`, also keep their sums independent of each other.
-  Byte-identical on every target.
-- **Stereo decoding on ARM and WebAssembly `simd128` synthesises both channels
-  together** (#370, from ishubham21), and long blocks have a `simd128` transform of
-  their own. On every target the Huffman reader refills its bits only when it runs
-  low. Byte-identical.
-- **Choosing Huffman tables uses AVX2 where the CPU has it**, for every try of the
-  rate search and for the split search above. The search also keeps the granule
-  it has when its last plan is the one that granule was coded with. Output is
-  the same with and without AVX2.
-- **One pass less over every granule.** The split search prices the last coding of
-  a granule as well, and at VBR, where the distance is given, there is no trial
+- **Shaping codes a try once when it repeats the one before** (#361). About a fifth
+  of the distance search's tries at 128 kbps stereo come to the same global gain
+  and scalefactors as the try before; they reuse its bits instead of
+  quantizing and costing the granule again.
+- **Choosing Huffman tables and splits uses AVX2 where the CPU has it** (#367, #369).
+  Output is the same with and without it.
+- **One pass less over every granule** (#367). The split search prices the last coding
+  of a granule as well, and at VBR, where the distance is given, there is no trial
   coding before it. Tables with escapes are looked up by the size of the peak,
   codewords are written with their escapes and signs as one field, and the attack
   detector sums each block once for the granules that share it.
-  Two rare cases come out differently from pricing the long way: a VBR granule
-  whose trial would have passed 4,095 bits keeps its quality target, and an attack
-  within rounding of the detector's threshold may be judged the other way.
 
 ### Testing
 
