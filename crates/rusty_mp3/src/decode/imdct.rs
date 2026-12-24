@@ -744,6 +744,13 @@ mod tests {
                             (r >> 8) as f32 / (1u32 << 24) as f32 - 0.5
                         };
                     }
+                    for lone in [f32::from_bits(1), -1e-30, 0.25] {
+                        let sb = next() as usize % SUBBANDS;
+                        let band = &mut lines[sb * SUBBAND_LINES..(sb + 1) * SUBBAND_LINES];
+                        if band.iter().all(|&x| x == 0.0) {
+                            band[next() as usize % SUBBAND_LINES] = lone;
+                        }
+                    }
                     // NaN-filled: `hybrid_into` relies on writing every line, so
                     // a line it skipped would surface here as a NaN mismatch.
                     let mut a = [f32::NAN; GRANULE_LINES];
