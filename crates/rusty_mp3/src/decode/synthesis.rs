@@ -1015,6 +1015,13 @@ pub(crate) fn polyphase_stereo_into(
         unsafe { polyphase_stereo_avx(time, fifo, head, out) };
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if simd {
+        super::prof::kernel_tally(&super::prof::K_SYNTH_SIMD, 2 * SUBBAND_LINES as u64);
+        // SAFETY: `simd128` is a compile-time feature here; `head` is a multiple of 64.
+        unsafe { polyphase_stereo_wasm(time, fifo, head, out) };
+        return;
+    }
     // Elsewhere: two mono passes and an interleave (NEON keeps its kernels).
     let [f0, f1] = fifo;
     let (mut a, mut b) = ([0f32; GRANULE_LINES], [0f32; GRANULE_LINES]);
@@ -1023,6 +1030,112 @@ pub(crate) fn polyphase_stereo_into(
     for ((o, &l), &r) in out.chunks_exact_mut(2).zip(&a).zip(&b) {
         o[0].write(l);
         o[1].write(r);
+    }
+}
+
+/// The wasm `simd128` body of [`polyphase_stereo`]: per channel the passes of
+/// [`polyphase_batched`], with both channels windowed together in
+/// [`window2_wasm`], which loads each window row once for the two channels and
+/// writes the interleaved PCM itself.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; `head` must be a multiple of 64.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn polyphase_stereo_wasm(
+    time: [&[f32; GRANULE_LINES]; 2],
+    fifo: [&mut [f32; 1024]; 2],
+    mut head: usize,
+    out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
+) {
+    let d = &SYNTH_D;
+    let [f0, f1] = fifo;
+    let mut step = |v: usize, g0: &[f32; 32], g1: &[f32; 32]| {
+        head = (head + 1024 - 64) & 0x3C0;
+        for (f, g) in [(&mut *f0, g0), (&mut *f1, g1)] {
+            let slot: &mut [f32; 64] = (&mut f[head..head + 64])
+                .try_into()
+                .expect("head is a multiple of 64 below 1024");
+            // SAFETY: `simd128` is a compile-time feature here.
+            unsafe { expand_g_wasm(g, slot) };
+        }
+        let o: &mut [MaybeUninit<f32>; 64] = out[v * 64..]
+            .first_chunk_mut()
+            .expect("granule is 18 blocks of 64");
+        // SAFETY: `head` is a multiple of 64.
+        unsafe { window2_wasm([&*f0, &*f1], d, head, o) };
+    };
+    let (mut g0, mut g1) = ([[0f32; 32]; 4], [[0f32; 32]; 4]);
+    for from in (0..16).step_by(4) {
+        // SAFETY: `from + 4 <= 16`.
+        unsafe {
+            matrixing4_wasm(time[0], from, &mut g0);
+            matrixing4_wasm(time[1], from, &mut g1);
+        }
+        for j in 0..4 {
+            step(from + j, &g0[j], &g1[j]);
+        }
+    }
+    for v in 16..SUBBAND_LINES {
+        // SAFETY: `v < 18`.
+        unsafe {
+            matrixing1_wasm(time[0], v, &mut g0[0]);
+            matrixing1_wasm(time[1], v, &mut g1[0]);
+        }
+        step(v, &g0[0], &g1[0]);
+    }
+}
+
+/// [`window_wasm`] for two channels at once, into interleaved PCM
+/// (`out[2 * j + ch]`). Each output sums the same products in the same order as
+/// [`window_wasm`]; the window rows are loaded once for both channels, and the
+/// 32 outputs run as two halves of four vectors per channel, eight accumulators
+/// live.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; `head` is masked inside.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn window2_wasm(
+    fifo: [&[f32; 1024]; 2],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 64],
+) {
+    use std::arch::wasm32::*;
+    let head = head & !63;
+    let [f0, f1] = fifo;
+    for half in 0..2 {
+        let z = f32x4_splat(0.0);
+        let (mut l, mut r) = ([z; 4], [z; 4]);
+        for i in 0..8 {
+            let a = (head + i * 128) & 0x3C0;
+            let b = (head + i * 128 + 96) & 1023;
+            for q in 0..4 {
+                let v = half * 16 + q * 4;
+                // SAFETY: as in `window_wasm`: `a <= 960` and `b <= 992` with
+                // `v + 4 <= 32`, and the `d` offsets end by 512.
+                unsafe {
+                    let da = v128_load(d.as_ptr().add(i * 64 + v).cast());
+                    let db = v128_load(d.as_ptr().add(i * 64 + 32 + v).cast());
+                    let la = v128_load(f0.as_ptr().add(a + v).cast());
+                    let ra = v128_load(f1.as_ptr().add(a + v).cast());
+                    l[q] = f32x4_add(l[q], f32x4_mul(la, da));
+                    r[q] = f32x4_add(r[q], f32x4_mul(ra, da));
+                    let lb = v128_load(f0.as_ptr().add(b + v).cast());
+                    let rb = v128_load(f1.as_ptr().add(b + v).cast());
+                    l[q] = f32x4_add(l[q], f32x4_mul(lb, db));
+                    r[q] = f32x4_add(r[q], f32x4_mul(rb, db));
+                }
+            }
+        }
+        for q in 0..4 {
+            let at = 2 * (half * 16 + q * 4);
+            // SAFETY: `at + 8 <= 64`.
+            unsafe {
+                let o = out.as_mut_ptr().cast::<f32>().add(at);
+                v128_store(o.cast(), i32x4_shuffle::<0, 4, 1, 5>(l[q], r[q]));
+                v128_store(o.add(4).cast(), i32x4_shuffle::<2, 6, 3, 7>(l[q], r[q]));
+            }
+        }
     }
 }
 
@@ -1599,6 +1712,52 @@ mod tests {
                 }
                 for i in 0..1024 {
                     assert!(same(fa[i], fb[i]), "seed {seed} granule {gr} fifo[{i}]");
+                }
+                head = head_after(head);
+            }
+        }
+    }
+
+    /// The `simd128` stereo synthesis against two scalar mono passes on hostile
+    /// inputs, carried over consecutive granules from every starting `head`: the
+    /// interleaved PCM and both FIFOs, bit for bit.
+    #[test]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn polyphase_stereo_wasm_matches_scalar() {
+        for seed in 0..64u32 {
+            let mut fa = [[0f32; 1024]; 2];
+            let mut fb = [[0f32; 1024]; 2];
+            let mut head = (seed as usize * 64) & 1023;
+            for gr in 0..4 {
+                let t: [[f32; GRANULE_LINES]; 2] = std::array::from_fn(|c| {
+                    std::array::from_fn(|i| hostile(seed * 11 + gr * 2 + c as u32, i))
+                });
+                let mut got = [0f32; 2 * GRANULE_LINES];
+                let [g0, g1] = &mut fa;
+                // SAFETY: `simd128` is a compile-time feature here; `head` is a multiple of 64.
+                unsafe {
+                    super::polyphase_stereo_wasm(
+                        [&t[0], &t[1]],
+                        [g0, g1],
+                        head,
+                        as_uninit(&mut got),
+                    )
+                };
+                for c in 0..2 {
+                    let mut want = [0f32; GRANULE_LINES];
+                    polyphase_impl(&t[c], &mut fb[c], head, as_uninit(&mut want), false);
+                    for n in 0..GRANULE_LINES {
+                        assert!(
+                            same(got[2 * n + c], want[n]),
+                            "seed {seed} granule {gr} ch {c} pcm[{n}]"
+                        );
+                    }
+                    for i in 0..1024 {
+                        assert!(
+                            same(fa[c][i], fb[c][i]),
+                            "seed {seed} granule {gr} ch {c} fifo[{i}]"
+                        );
+                    }
                 }
                 head = head_after(head);
             }
