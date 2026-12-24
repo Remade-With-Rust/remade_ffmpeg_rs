@@ -11,11 +11,12 @@ are in [`docs/history.md`](docs/history.md).
 
 ### Quality
 
-Encoder output changes. From ishubham21, as is everything else in this release.
+Encoder output changes. All three are from ishubham21, as are the parallel VBR, the
+reused tries and the faster decoding below.
 
 - **Cheapest split of the big-values region** (#362). Long granules priced one
-  fixed split into thirds; the encoder now prices all 128 the side info can
-  signal and takes the cheapest.
+  fixed split into thirds; the encoder now takes the cheapest of all 128 the
+  side info can signal, passing over those that cannot win.
 - **Block switching that looks ahead** (#363). Attacks are judged on the samples a
   granule's short windows really hold, against the energy before them, and the
   granule before an attack becomes a start window in time. Less pre-echo.
@@ -38,6 +39,10 @@ Encoder output changes. From ishubham21, as is everything else in this release.
   written instead of computed. The scalar transforms, used on WebAssembly
   without `simd128`, also keep their sums independent of each other.
   Byte-identical on every target.
+- **Choosing Huffman tables uses AVX2 where the CPU has it**, for every try of the
+  rate search and for the split search above. The search also keeps the granule
+  it has when its last plan is the one that granule was coded with. Output is
+  the same with and without AVX2.
 
 ### Testing
 

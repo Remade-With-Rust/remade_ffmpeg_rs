@@ -1051,7 +1051,7 @@ mod tests {
     }
 
     /// The copies compiled for AVX2 choose what the baseline ones do: every block
-    /// type, silence, small values, the escape edge and values out of reach.
+    /// type, silence, small values, the escape edge and the largest codable ones.
     #[test]
     #[cfg(target_arch = "x86_64")]
     #[cfg_attr(miri, ignore = "needs AVX2")]
