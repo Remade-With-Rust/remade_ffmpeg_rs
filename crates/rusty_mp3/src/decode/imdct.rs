@@ -240,14 +240,17 @@ fn imdct36_scalar(lines: &[f32], out: &mut [f32; 24]) {
     let Some(lines) = lines.first_chunk::<18>() else {
         return;
     };
-    let cos36 = &kernels().cos36;
-    for (j, &n) in IMDCT_N.iter().enumerate() {
-        let row = &cos36[n];
-        let mut acc = 0f32;
-        for k in 0..18 {
-            acc += lines[k] * row[k];
+    // `k` outer over the transposed kernel: each output still sums its 18 terms
+    // in `k` order (bit-identical, pinned by `imdct36_scalar_matches_serial`),
+    // but the 24 accumulators are independent instead of one chain of 18
+    // dependent adds per output. This is the kernel on wasm32 without simd128.
+    let ct = cos36_t();
+    out.fill(0.0);
+    for (k, row) in ct.iter().enumerate() {
+        let x = lines[k];
+        for (o, &c) in out.iter_mut().zip(row) {
+            *o += x * c;
         }
-        out[j] = acc;
     }
 }
 
@@ -499,47 +502,60 @@ fn hybrid_impl(
                     _ => 0,
                 }
             };
-            // **D3** — half the dot products are free. The kernel has two exact
-            // symmetries, and they hold BIT-EXACTLY in the stored f32 tables
-            // (pinned by `imdct_kernel_symmetries_are_bit_exact`):
-            //
-            //   cos36[17−n][k] == −cos36[n][k]   (first half, antisymmetric)
-            //   cos36[53−n][k] == +cos36[n][k]   (second half, symmetric)
-            //
-            // Because IEEE multiplication and round-to-nearest-even are both
-            // sign-symmetric, `Σ lines[k]·(−c[k])` is EXACTLY `−Σ lines[k]·c[k]`.
-            // So the mirrored output is bit-identical to computing its own dot
-            // product, not an approximation of it — 36×18 MACs become 18×18.
-            //
-            // **D6** — those 18 dot products now run 8-wide with the OUTPUT index
-            // as the lane, so each still accumulates over `k` in the original
-            // order and the result is bit-identical (not merely close).
-            #[cfg(target_arch = "x86_64")]
-            if simd {
-                let l: &[f32; 18] = lines[base..base + 18].try_into().expect("18 lines");
-                let ov: &mut [f32; 18] = (&mut overlap[base..base + 18])
-                    .try_into()
-                    .expect("18 lines");
-                let o: &mut [f32; 18] = (&mut out[base..base + 18]).try_into().expect("18 lines");
-                // SAFETY: `simd` came from `use_simd()`, which on x86_64 means AVX.
-                unsafe { long_subband_avx(l, &t.win[wt], ov, o, sb & 1 == 1) };
-                continue;
-            }
-            let mut dp = [0f32; 24];
-            if simd {
-                // SAFETY: `simd` came from `use_simd()` before the loop.
-                unsafe { imdct36_simd(&lines[base..base + 18], &mut dp) };
+            // **D21** — a silent subband costs no dot products. Lines that are all
+            // ±0.0 give every accumulator exactly +0.0 (`+0 + ±0 == +0` under
+            // round-to-nearest), so the windowed samples are +0.0 except the negated
+            // mirror `17 - n` (n < 9), which is -0.0; the tail becomes +0.0. Writing
+            // that pattern is bit-identical to computing it, on every kernel twin
+            // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
+            // silent subbands of both zero signs). Encoders low-pass, so the top
+            // subbands are silent in nearly every long granule.
+            if lines[base..base + SUBBAND_LINES].iter().all(|&x| x == 0.0) {
+                samp[9..18].fill(-0.0);
             } else {
-                imdct36_scalar(&lines[base..base + 18], &mut dp);
-            }
-            for (j, &n) in IMDCT_N.iter().enumerate() {
-                let acc = dp[j];
-                if n < 9 {
-                    samp[n] = acc * t.win[wt][n];
-                    samp[17 - n] = -acc * t.win[wt][17 - n];
+                // **D3** — half the dot products are free. The kernel has two exact
+                // symmetries, and they hold BIT-EXACTLY in the stored f32 tables
+                // (pinned by `imdct_kernel_symmetries_are_bit_exact`):
+                //
+                //   cos36[17−n][k] == −cos36[n][k]   (first half, antisymmetric)
+                //   cos36[53−n][k] == +cos36[n][k]   (second half, symmetric)
+                //
+                // Because IEEE multiplication and round-to-nearest-even are both
+                // sign-symmetric, `Σ lines[k]·(−c[k])` is EXACTLY `−Σ lines[k]·c[k]`.
+                // So the mirrored output is bit-identical to computing its own dot
+                // product, not an approximation of it — 36×18 MACs become 18×18.
+                //
+                // **D6** — those 18 dot products now run 8-wide with the OUTPUT index
+                // as the lane, so each still accumulates over `k` in the original
+                // order and the result is bit-identical (not merely close).
+                #[cfg(target_arch = "x86_64")]
+                if simd {
+                    let l: &[f32; 18] = lines[base..base + 18].try_into().expect("18 lines");
+                    let ov: &mut [f32; 18] = (&mut overlap[base..base + 18])
+                        .try_into()
+                        .expect("18 lines");
+                    let o: &mut [f32; 18] =
+                        (&mut out[base..base + 18]).try_into().expect("18 lines");
+                    // SAFETY: `simd` came from `use_simd()`, which on x86_64 means AVX.
+                    unsafe { long_subband_avx(l, &t.win[wt], ov, o, sb & 1 == 1) };
+                    continue;
+                }
+                let mut dp = [0f32; 24];
+                if simd {
+                    // SAFETY: `simd` came from `use_simd()` before the loop.
+                    unsafe { imdct36_simd(&lines[base..base + 18], &mut dp) };
                 } else {
-                    samp[n] = acc * t.win[wt][n];
-                    samp[53 - n] = acc * t.win[wt][53 - n];
+                    imdct36_scalar(&lines[base..base + 18], &mut dp);
+                }
+                for (j, &n) in IMDCT_N.iter().enumerate() {
+                    let acc = dp[j];
+                    if n < 9 {
+                        samp[n] = acc * t.win[wt][n];
+                        samp[17 - n] = -acc * t.win[wt][17 - n];
+                    } else {
+                        samp[n] = acc * t.win[wt][n];
+                        samp[53 - n] = acc * t.win[wt][53 - n];
+                    }
                 }
             }
         }
@@ -728,6 +744,13 @@ mod tests {
                             (r >> 8) as f32 / (1u32 << 24) as f32 - 0.5
                         };
                     }
+                    for lone in [f32::from_bits(1), -1e-30, 0.25] {
+                        let sb = next() as usize % SUBBANDS;
+                        let band = &mut lines[sb * SUBBAND_LINES..(sb + 1) * SUBBAND_LINES];
+                        if band.iter().all(|&x| x == 0.0) {
+                            band[next() as usize % SUBBAND_LINES] = lone;
+                        }
+                    }
                     // NaN-filled: `hybrid_into` relies on writing every line, so
                     // a line it skipped would surface here as a NaN mismatch.
                     let mut a = [f32::NAN; GRANULE_LINES];
@@ -889,6 +912,35 @@ mod tests {
                 b[..18],
                 "IMDCT SIMD/scalar mismatch on trial {trial}"
             );
+        }
+    }
+
+    /// The scalar 36-point kernel runs `k` outer for independent accumulators;
+    /// this is the one-dot-product-per-output form it replaced, and the two must
+    /// agree bit for bit, signed zeros included.
+    #[test]
+    fn imdct36_scalar_matches_serial() {
+        let cos36 = &kernels().cos36;
+        let mut st = 0xBB67_AE85u32;
+        for trial in 0..512 {
+            let lines: [f32; 18] = std::array::from_fn(|k| {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match (st >> 28, k + trial) {
+                    (0, _) => 0.0,
+                    (1, _) => -0.0,
+                    (_, x) if x % 5 == 0 => 0.0,
+                    _ => (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5,
+                }
+            });
+            let mut a = [f32::NAN; 24];
+            imdct36_scalar(&lines, &mut a);
+            for (j, &n) in IMDCT_N.iter().enumerate() {
+                let mut acc = 0f32;
+                for k in 0..18 {
+                    acc += lines[k] * cos36[n][k];
+                }
+                assert_eq!(a[j].to_bits(), acc.to_bits(), "out[{j}] trial {trial}");
+            }
         }
     }
 
