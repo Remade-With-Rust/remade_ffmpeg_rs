@@ -1768,6 +1768,41 @@ mod tests {
         }
     }
 
+    /// The mono twin of [`window2_starts_from_positive_zero`]: every product
+    /// is `-0.0`, so each sum is `+0.0` only because the accumulators start at
+    /// `+0.0`, as in `window_scalar`.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn window_starts_from_positive_zero() {
+        #[cfg(target_arch = "aarch64")]
+        use super::window_neon as window;
+        #[cfg(target_arch = "wasm32")]
+        use super::window_wasm as window;
+        let d = &SYNTH_D;
+        for head in (0..1024).step_by(64) {
+            let mut fifo = [f32::NAN; 1024];
+            for i in 0..8 {
+                let a = (head + i * 128) & 0x3C0;
+                let b = (head + i * 128 + 96) & 1023;
+                for j in 0..32 {
+                    fifo[a + j] = negative_zero_times(d[i * 64 + j]);
+                    fifo[b + j] = negative_zero_times(d[i * 64 + 32 + j]);
+                }
+            }
+            let mut want = [f32::NAN; 32];
+            window_scalar(&fifo, d, head, &mut want);
+            let mut got = [f32::NAN; 32];
+            // SAFETY: this arch's SIMD is a compile-time baseline; `head` steps by 64.
+            unsafe { window(&fifo, d, head, as_uninit(&mut got)) };
+            for j in 0..32 {
+                assert!(same(want[j], got[j]), "head {head} out[{j}]");
+            }
+        }
+    }
+
     /// The vector expand is a pure sign flip: every lane BIT-identical to
     /// `expand_g`, signed zeros, infinities and NaN payloads included.
     #[test]
