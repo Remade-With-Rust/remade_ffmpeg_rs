@@ -1036,6 +1036,10 @@ pub(crate) fn polyphase_stereo_into(
     }
 }
 
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 /// The NEON and wasm `simd128` body of [`polyphase_stereo`]: per channel the
 /// passes of [`polyphase_batched`], with both channels windowed together in
 /// [`window2_neon`], which loads each window row once for the two channels and
@@ -1043,10 +1047,6 @@ pub(crate) fn polyphase_stereo_into(
 ///
 /// # Safety
 /// The arch's SIMD must be available; `head` must be a multiple of 64.
-#[cfg(any(
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
 unsafe fn polyphase_stereo_batched(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
