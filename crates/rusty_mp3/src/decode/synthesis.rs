@@ -1608,7 +1608,7 @@ mod tests {
         target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
-    use super::super::test_inputs::{hostile, same};
+    use super::super::test_inputs::{hostile, negative_zero_times, same};
 
     /// The four-pass matrixing and the vector expand against `matrixing_fast`,
     /// bit for bit, at every pass group the batched synthesis uses and more.
@@ -1679,6 +1679,90 @@ mod tests {
                 let got = expand_g(&g);
                 for i in 0..64 {
                     assert!(same(want[i], got[i]), "seed {seed} pass {v} V[{i}]");
+                }
+            }
+        }
+    }
+
+    /// Both matrixing twins on signed-zero inputs where every product of `G[m]`
+    /// is `-0.0`, for each `m`: the sum is `+0.0` only because the accumulator
+    /// starts at `+0.0`, as in `matrixing_fast`.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn matrixing_starts_from_positive_zero() {
+        let ct = half_dct_t();
+        for m in 0..32 {
+            let mut time = [0f32; GRANULE_LINES];
+            for k in 0..16 {
+                let z = negative_zero_times(ct[k][m]);
+                let (a, b) = match (m % 2, z.is_sign_negative()) {
+                    (_, false) => (0.0, 0.0),
+                    (0, true) => (-0.0, -0.0),
+                    (_, true) => (-0.0, 0.0),
+                };
+                for v in 0..SUBBAND_LINES {
+                    time[k * SUBBAND_LINES + v] = a;
+                    time[(31 - k) * SUBBAND_LINES + v] = b;
+                }
+            }
+            for v in 0..SUBBAND_LINES {
+                let s: [f32; SUBBANDS] = std::array::from_fn(|k| time[k * SUBBAND_LINES + v]);
+                let want = matrixing_fast(&s);
+                let mut g = [f32::NAN; 32];
+                // SAFETY: this arch's SIMD is a compile-time baseline; `v < 18`.
+                unsafe { matrixing1(&time, v, &mut g) };
+                let got = expand_g(&g);
+                for i in 0..64 {
+                    assert!(same(want[i], got[i]), "matrixing1 G[{m}] pass {v} V[{i}]");
+                }
+                if v + 4 <= SUBBAND_LINES {
+                    let mut g4 = [[f32::NAN; 32]; 4];
+                    // SAFETY: as above; `v + 4 <= 18`.
+                    unsafe { matrixing4(&time, v, &mut g4) };
+                    let got = expand_g(&g4[0]);
+                    for i in 0..64 {
+                        assert!(same(want[i], got[i]), "matrixing4 G[{m}] pass {v} V[{i}]");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two-channel windowing on FIFOs where every product of every output
+    /// is `-0.0`, at every legal `head`: each sum is `+0.0` only because the
+    /// accumulators start at `+0.0`, as in `window_scalar`.
+    #[test]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn window2_starts_from_positive_zero() {
+        #[cfg(target_arch = "aarch64")]
+        use super::window2_neon as window2;
+        #[cfg(target_arch = "wasm32")]
+        use super::window2_wasm as window2;
+        let d = &SYNTH_D;
+        for head in (0..1024).step_by(64) {
+            let mut fifo = [f32::NAN; 1024];
+            for i in 0..8 {
+                let a = (head + i * 128) & 0x3C0;
+                let b = (head + i * 128 + 96) & 1023;
+                for j in 0..32 {
+                    fifo[a + j] = negative_zero_times(d[i * 64 + j]);
+                    fifo[b + j] = negative_zero_times(d[i * 64 + 32 + j]);
+                }
+            }
+            let mut want = [f32::NAN; 32];
+            window_scalar(&fifo, d, head, &mut want);
+            let mut got = [f32::NAN; 64];
+            // SAFETY: this arch's SIMD is a compile-time baseline; `head` steps by 64.
+            unsafe { window2(&fifo, &fifo, d, head, as_uninit(&mut got)) };
+            for j in 0..32 {
+                for c in 0..2 {
+                    assert!(same(want[j], got[2 * j + c]), "head {head} ch {c} out[{j}]");
                 }
             }
         }

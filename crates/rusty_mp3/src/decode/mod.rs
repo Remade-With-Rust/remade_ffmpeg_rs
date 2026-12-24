@@ -736,6 +736,15 @@ pub(crate) mod test_inputs {
     pub fn same(a: f32, b: f32) -> bool {
         a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
     }
+    /// The signed zero whose product with `c` is `-0.0`: a sum of such
+    /// products is `+0.0` from a `+0.0` start and `-0.0` from a `-0.0` start.
+    pub fn negative_zero_times(c: f32) -> f32 {
+        if c.is_sign_negative() {
+            0.0
+        } else {
+            -0.0
+        }
+    }
 }
 
 #[cfg(test)]

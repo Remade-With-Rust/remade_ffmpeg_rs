@@ -690,7 +690,7 @@ fn hybrid_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_inputs::{hostile, same};
+    use super::super::test_inputs::{hostile, negative_zero_times, same};
     use super::*;
 
     #[test]
@@ -947,6 +947,54 @@ mod tests {
                         assert!(
                             same(ov_a[i], ov_b[i]),
                             "overlap[{i}] simd={simd} {bt:?} granule {g}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The long-block arms on lines where every product of one output's dot
+    /// product is `-0.0`, for each output: denormal lines whose products
+    /// underflow, or signed zeros where they would not, so the subband is not
+    /// silent. Over a `-0.0` overlap the sum's sign reaches `out`, and the new
+    /// overlap carries it directly; both match the reference only because the
+    /// accumulators start at `+0.0`.
+    #[test]
+    fn long_subband_starts_from_positive_zero() {
+        let cos36 = &kernels().cos36;
+        for simd in [true, false] {
+            if simd && !have_simd() {
+                continue;
+            }
+            for &n in &IMDCT_N_AVX {
+                let sub: [f32; SUBBAND_LINES] = std::array::from_fn(|k| {
+                    let c = cos36[n][k];
+                    let tiny = f32::from_bits(1);
+                    if tiny * c == 0.0 {
+                        tiny.copysign(negative_zero_times(c))
+                    } else {
+                        negative_zero_times(c)
+                    }
+                });
+                assert!(!silent(&sub), "output {n}");
+                let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| sub[i % SUBBAND_LINES]);
+                for bt in [BlockType::Long, BlockType::Start, BlockType::Stop] {
+                    let gi = GranuleSideInfo {
+                        window_switching: bt != BlockType::Long,
+                        block_type: bt,
+                        ..Default::default()
+                    };
+                    let mut ov_a = [-0.0; GRANULE_LINES];
+                    let mut ov_b = ov_a;
+                    let mut a = [f32::NAN; GRANULE_LINES];
+                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    let b = hybrid_reference(&gi, &lines, &mut ov_b);
+                    for i in 0..GRANULE_LINES {
+                        assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} n={n}");
+                        assert!(
+                            same(ov_a[i], ov_b[i]),
+                            "overlap[{i}] simd={simd} {bt:?} n={n}"
                         );
                     }
                 }
