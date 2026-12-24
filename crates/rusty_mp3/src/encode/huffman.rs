@@ -257,7 +257,8 @@ use pair_cells_scalar as pair_cells;
 
 /// The cells of every pair below line `big_end`, formed once for the regions that
 /// split them between them. (Whole blocks of 16 lines, so up to seven more.)
-#[inline]
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE_LINES / 2] {
     let mut cells = [0u8; GRANULE_LINES / 2];
     let blocks = coeffs.chunks_exact(16).zip(cells.chunks_exact_mut(8));
@@ -281,6 +282,8 @@ fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE
 ///
 /// Pinned to costing all 32 tables one by one (`estimate_bits`) by
 /// `best_pair_table_matches_ref`.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 fn best_pair_table(
     coeffs: &[i32; GRANULE_LINES],
     cells: &[u8; GRANULE_LINES / 2],
@@ -394,6 +397,8 @@ struct BandSums {
 }
 
 impl BandSums {
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
     fn new(sfb: &[u16; 23], coeffs: &[i32; GRANULE_LINES], big_end: usize) -> Self {
         let cells = spectrum_cells(coeffs, big_end);
         let costs = pair_costs();
@@ -454,7 +459,8 @@ impl BandSums {
     }
 
     /// Bits of bands `a..b` under their cheapest table, as `book_for` finds them.
-    #[inline]
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
     fn price(&self, a: usize, b: usize) -> Option<usize> {
         let (ca, cb) = (&self.cost[a], &self.cost[b]);
         let (ma, mb) = (&self.miss[a], &self.miss[b]);
@@ -509,6 +515,8 @@ impl BandSums {
 /// that cannot beat the best so far on that bound is passed over. The answer,
 /// ties included, is that of pricing every split
 /// (`split_search_matches_pricing_every_split`).
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 fn best_regions(
     sfb: &[u16; 23],
     coeffs: &[i32; GRANULE_LINES],
@@ -565,6 +573,28 @@ fn best_regions(
 /// candidates with the cheaper fixed split of [`select`]; this runs once on the
 /// granule it settles on, and the bits it frees go to the granules after it.
 pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { resplit_avx2(header, quant) };
+    }
+    resplit_any(header, quant);
+}
+
+/// [`resplit_any`] compiled for AVX2, as [`select_avx2`] is.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn resplit_avx2(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    resplit_any(header, quant);
+}
+
+/// [`resplit`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn resplit_any(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
     let gi = &mut quant.side;
     if gi.window_switching || gi.big_values == 0 {
         return;
@@ -683,6 +713,37 @@ pub fn select(
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { select_avx2(header, coeffs, block_type) };
+    }
+    select_any(header, coeffs, block_type)
+}
+
+/// [`select_any`] compiled for AVX2: the same integer sums, a [`pair_costs`] row
+/// of 16 lanes in one register where the baseline takes two.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn select_avx2(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    select_any(header, coeffs, block_type)
+}
+
+/// [`select`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn select_any(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
     let (big_end, last_nz) = coded_ends(coeffs);
     let region_end = last_nz.max(big_end);
     let count1_quads = (region_end - big_end).div_ceil(4);
@@ -737,6 +798,8 @@ pub fn select(
 /// (used by short, start, and stop blocks), with the two regions' total bits.
 /// Region 2 is empty.
 #[must_use]
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
     let r1 = 36.min(bv2);
     let cells = spectrum_cells(coeffs, bv2);
@@ -984,6 +1047,54 @@ mod tests {
                 best_regions_full(sfb, &c, big_end),
                 "trial {trial}: rate {rate}, big_end {big_end}, from {fixed:?}"
             );
+        }
+    }
+
+    /// The copies compiled for AVX2 choose what the baseline ones do: every block
+    /// type, silence, small values, the escape edge and values out of reach.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(miri, ignore = "needs AVX2")]
+    fn wider_lanes_choose_the_same_tables() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut st = 0x6C07_8965u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let mut h = hdr();
+        for trial in 0..6000usize {
+            h.sample_rate = [44_100, 48_000, 32_000][trial % 3];
+            let span = [0i32, 1, 2, 14, 15, 16, 40, 600, 8191, 8206][rng() as usize % 10];
+            let fill = rng() as usize % (GRANULE_LINES + 1);
+            let mut c = [0i32; GRANULE_LINES];
+            for (i, v) in c.iter_mut().take(fill).enumerate() {
+                let m = (rng() as i32 % (span + 1)) >> (i * 6 / GRANULE_LINES);
+                *v = if rng() & 1 == 0 { m } else { -m };
+            }
+            for bt in [
+                BlockType::Long,
+                BlockType::Start,
+                BlockType::Short,
+                BlockType::Stop,
+            ] {
+                let base = select_any(&h, &c, bt);
+                // SAFETY: AVX2 was detected above.
+                let wide = unsafe { select_avx2(&h, &c, bt) };
+                assert_eq!(wide, base, "trial {trial}: {bt:?}, span {span}");
+                let granule = || QuantizedGranule {
+                    coeffs: c,
+                    side: base.0.clone(),
+                    scalefactors: [0; 39],
+                };
+                let (mut a, mut b) = (granule(), granule());
+                resplit_any(&h, &mut a);
+                // SAFETY: AVX2 was detected above.
+                unsafe { resplit_avx2(&h, &mut b) };
+                assert_eq!(a.side, b.side, "trial {trial}: {bt:?}, span {span}");
+            }
         }
     }
 

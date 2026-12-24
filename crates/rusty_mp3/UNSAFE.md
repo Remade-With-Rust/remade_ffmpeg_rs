@@ -44,6 +44,7 @@ The two obligations, and how each is discharged:
 | `src/encode/quantize.rs` | `quantize_lines_avx/_neon/_simd` | `freq: [f32; 576]`, `xrp: [f64; 576]`, `out: [i32; 576]`, `off: [u16; 23]`, `steps: [f64; 22]` | `quantize_lines_simd_matches_scalar` (rounding seams, saturation, `-0.0`) |
 | `src/encode/quantize.rs` | `error_sum_avx` | `freq`, `xrp` by `chunks_exact(4)`, `levels: [f64; 8207]` by checked index | `error_sum_avx_matches_scalar` |
 | `src/encode/masking.rs` | `judge_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_change_nothing` |
+| `src/encode/huffman.rs` | `select_avx2`, `resplit_avx2` (no intrinsics of their own: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_choose_the_same_tables` |
 | `src/encode/mdct.rs` | `transform_avx` (no intrinsics: the safe code compiled for AVX) | arrays, bounds-checked | `wider_lanes_change_nothing` |
 | `src/encode/quantize.rs` | `three_quarter_powers_avx` (no intrinsics: the safe loop compiled for AVX) | `freq: [f32; 576]`, `p: [f64; 576]`, iterated | `xrpow_path_matches_powf_reference` |
 

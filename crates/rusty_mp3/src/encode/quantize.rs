@@ -915,7 +915,7 @@ unsafe fn error_sum_avx(
         let c = _mm256_min_pd(_mm256_max_pd(m, zero), max);
         let level = _mm256_cvttpd_epi32(_mm256_add_pd(c, half));
         // Between 0 and MAX_LEVEL by the clamp; `min` is for the compiler.
-        let at = |i: i32| levels[(i as usize).min(MAX_LEVEL as usize)];
+        let at = |i: i32| levels[(i as u32).min(MAX_LEVEL as u32) as usize];
         let value = _mm256_set_pd(
             at(_mm_extract_epi32::<3>(level)),
             at(_mm_extract_epi32::<2>(level)),
@@ -1268,6 +1268,8 @@ fn shape(
         .find_map(|most| {
             let (mut near, mut far) = fixed.map_or((NEAREST, FARTHEST), |d| (d, d));
             let mut best = None;
+            // The plan `best` was coded with.
+            let mut kept: Option<Plan> = None;
             let mut settled = None;
             let mut mid = start;
             let mut last: Option<(i32, i32)> = None;
@@ -1333,6 +1335,7 @@ fn shape(
                 if over <= 0 {
                     if let Some((granule, _)) = granule {
                         best = Some(granule);
+                        kept = Some(plan);
                     }
                     settled = Some((want, allowed));
                     if let Some(off_by) = off_by.as_deref_mut() {
@@ -1362,6 +1365,9 @@ fn shape(
                 }
             });
             let plan = plan_steps(&want, &used, floor);
+            if kept == Some(plan) {
+                return best; // what coding it again would give
+            }
             match code(header, freq, xrp, &plan, block_type) {
                 Some((granule, bits)) if bits <= bit_budget => Some(granule),
                 _ => best,
@@ -1444,7 +1450,11 @@ fn code(
     let steps = sf.map(|v| v << u8::from(doubled));
     let mut coeffs = [0i32; GRANULE_LINES];
     quantize_into(header, freq, xrp, gain, &steps, &mut coeffs);
-    if coeffs.iter().any(|c| c.abs() > MAX_UNCLIPPED) {
+    // No early exit, so it vectorizes: a clip is rare.
+    if coeffs
+        .iter()
+        .fold(false, |clips, c| clips | (c.abs() > MAX_UNCLIPPED))
+    {
         return None;
     }
     let (mut side, bits) = huff_cost(header, &coeffs, block_type);
