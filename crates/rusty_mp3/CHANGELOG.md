@@ -9,6 +9,12 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+- **Long blocks have a NEON transform of their own** (#373, from ishubham21), as
+  they already had on AVX and WebAssembly `simd128`, and mono and stereo batched
+  synthesis share one pass driver. Byte-identical on every target.
+- The `huffman` fuzz target checks the fast Huffman path against
+  `decode_reference`, bit for bit.
+
 ## [1.8.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.8.0) - 2026-12-24
 
 Better sound at the same bitrate, and faster encoding and decoding. Most of it is

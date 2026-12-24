@@ -203,6 +203,13 @@ unsafe fn imdct36_wasm(lines: &[f32], out: &mut [f32; 24]) {
 /// This arch's SIMD twin (AVX on x86_64, NEON on aarch64, simd128 on
 /// wasm32, scalar elsewhere).
 ///
+/// No shipping path reaches these twins: on every arch that has one, a long
+/// subband runs end to end in a whole-subband kernel ([`long_subband_avx`],
+/// [`long_subband_neon`], [`long_subband_wasm`]), and the other arches have no
+/// SIMD path. They stay as the dot-product oracle (`imdct_simd_matches_scalar`)
+/// in the lane order the whole-subband kernels reorder, as `imdct36_avx` has
+/// since [`long_subband_avx`] replaced it.
+///
 /// # Safety
 /// The caller must have checked [`super::isa::simd_available`] (the shipping path
 /// asks `use_simd`, which implies it): on x86_64 this executes AVX instructions.
@@ -368,8 +375,8 @@ unsafe fn long_subband_avx(
 /// Five accumulators cover the 18 outputs (the AVX order packs `n = 8` and
 /// `n = 26` into the fifth), where [`imdct36_wasm`] runs six over the padded 24.
 /// The scalar mirror, window and overlap-add tail it replaces cost more on wasm
-/// than the dot products. Pinned by `hybrid_matches_reference_bitwise` and
-/// `hybrid_matches_reference_hostile`.
+/// than the dot products. Pinned by `hybrid_matches_reference_bitwise`,
+/// `hybrid_matches_reference_hostile` and `long_subband_starts_from_positive_zero`.
 ///
 /// # Safety
 /// `simd128` is a compile-time feature here; every access is inside a
@@ -442,6 +449,89 @@ unsafe fn long_subband_wasm(
         v128_store(ov.add(4).cast(), t1);
         v128_store(ov.add(10).cast(), t2);
         v128_store(ov.add(14).cast(), t3);
+        overlap[8] = t8;
+        overlap[9] = t9;
+    }
+}
+
+/// NEON twin of [`long_subband_wasm`]: the same lanes, the same operations in
+/// the same order. Pinned by `hybrid_matches_reference_bitwise`,
+/// `hybrid_matches_reference_hostile` and `long_subband_starts_from_positive_zero`.
+///
+/// # Safety
+/// NEON is baseline on AArch64; every access is inside a fixed-size array.
+#[cfg(target_arch = "aarch64")]
+unsafe fn long_subband_neon(
+    lines: &[f32; 18],
+    win: &[f32; 36],
+    overlap: &mut [f32; 18],
+    out: &mut [f32; 18],
+    odd: bool,
+) {
+    use std::arch::aarch64::*;
+    let ct = cos36_t_avx();
+    // SAFETY: as in `long_subband_wasm`: `ct` rows are 24 floats and the loads
+    // read lanes 0..20; `win` is 36 and the loads start at 0, 4, 10, 14, 18, 22,
+    // 28 and 32; `overlap` and `out` are 18 and the spans start at 0, 4, 10, 14.
+    unsafe {
+        let z = vdupq_n_f32(0.0);
+        let (mut a0, mut a1, mut b0, mut b1, mut c) = (z, z, z, z, z);
+        for (k, row) in ct.iter().enumerate() {
+            let x = vdupq_n_f32(lines[k]);
+            let r = row.as_ptr();
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(r), x));
+            a1 = vaddq_f32(a1, vmulq_f32(vld1q_f32(r.add(4)), x));
+            b0 = vaddq_f32(b0, vmulq_f32(vld1q_f32(r.add(8)), x));
+            b1 = vaddq_f32(b1, vmulq_f32(vld1q_f32(r.add(12)), x));
+            c = vaddq_f32(c, vmulq_f32(vld1q_f32(r.add(16)), x));
+        }
+        let acc8 = vgetq_lane_f32::<0>(c);
+        let acc26 = vgetq_lane_f32::<1>(c);
+        let rev = |x: float32x4_t| {
+            let r = vrev64q_f32(x);
+            vextq_f32::<2>(r, r)
+        };
+        let w = win.as_ptr();
+        let s0 = vmulq_f32(a0, vld1q_f32(w));
+        let s1 = vmulq_f32(a1, vld1q_f32(w.add(4)));
+        let s2 = vmulq_f32(vnegq_f32(rev(a1)), vld1q_f32(w.add(10)));
+        let s3 = vmulq_f32(vnegq_f32(rev(a0)), vld1q_f32(w.add(14)));
+        let s8 = acc8 * win[8];
+        let s9 = -acc8 * win[9];
+        let t0 = vmulq_f32(b0, vld1q_f32(w.add(18)));
+        let t1 = vmulq_f32(b1, vld1q_f32(w.add(22)));
+        let t2 = vmulq_f32(rev(b1), vld1q_f32(w.add(28)));
+        let t3 = vmulq_f32(rev(b0), vld1q_f32(w.add(32)));
+        let t8 = acc26 * win[26];
+        let t9 = acc26 * win[27];
+        let ov = overlap.as_mut_ptr();
+        let o = out.as_mut_ptr();
+        let mut q0 = vaddq_f32(s0, vld1q_f32(ov));
+        let mut q1 = vaddq_f32(s1, vld1q_f32(ov.add(4)));
+        let mut q2 = vaddq_f32(s2, vld1q_f32(ov.add(10)));
+        let mut q3 = vaddq_f32(s3, vld1q_f32(ov.add(14)));
+        let o8 = s8 + overlap[8];
+        let mut o9 = s9 + overlap[9];
+        if odd {
+            let m = vreinterpretq_u32_f32(vld1q_f32([0.0, -0.0, 0.0, -0.0].as_ptr()));
+            let flip =
+                |x: float32x4_t| vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x), m));
+            q0 = flip(q0);
+            q1 = flip(q1);
+            q2 = flip(q2);
+            q3 = flip(q3);
+            o9 = -o9;
+        }
+        vst1q_f32(o, q0);
+        vst1q_f32(o.add(4), q1);
+        vst1q_f32(o.add(10), q2);
+        vst1q_f32(o.add(14), q3);
+        out[8] = o8;
+        out[9] = o9;
+        vst1q_f32(ov, t0);
+        vst1q_f32(ov.add(4), t1);
+        vst1q_f32(ov.add(10), t2);
+        vst1q_f32(ov.add(14), t3);
         overlap[8] = t8;
         overlap[9] = t9;
     }
@@ -610,7 +700,7 @@ fn hybrid_impl(
             // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
             // silent subbands of both zero signs). Encoders low-pass, so the top
             // subbands are silent in nearly every long granule.
-            if silent(lines[base..].first_chunk().expect("18 lines")) {
+            if silent(lines[base..base + 18].try_into().expect("18 lines")) {
                 samp[9..18].fill(-0.0);
             } else {
                 // **D3** — half the dot products are free. The kernel has two exact
@@ -640,16 +730,24 @@ fn hybrid_impl(
                     unsafe { long_subband_avx(l, &t.win[wt], ov, o, sb & 1 == 1) };
                     continue;
                 }
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                ))]
                 if simd {
+                    #[cfg(target_arch = "aarch64")]
+                    use self::long_subband_neon as long_subband;
+                    #[cfg(target_arch = "wasm32")]
+                    use self::long_subband_wasm as long_subband;
                     let l: &[f32; 18] = lines[base..base + 18].try_into().expect("18 lines");
                     let ov: &mut [f32; 18] = (&mut overlap[base..base + 18])
                         .try_into()
                         .expect("18 lines");
                     let o: &mut [f32; 18] =
                         (&mut out[base..base + 18]).try_into().expect("18 lines");
-                    // SAFETY: `simd128` is a compile-time feature on this target.
-                    unsafe { long_subband_wasm(l, &t.win[wt], ov, o, sb & 1 == 1) };
+                    // SAFETY: NEON is baseline on AArch64 and `simd128` a compile-time
+                    // feature on wasm32.
+                    unsafe { long_subband(l, &t.win[wt], ov, o, sb & 1 == 1) };
                     continue;
                 }
                 let mut dp = [0f32; 24];
@@ -690,6 +788,7 @@ fn hybrid_impl(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_inputs::{hostile, negative_zero_times, same};
     use super::*;
 
     #[test]
@@ -917,25 +1016,6 @@ mod tests {
     /// NaNs match whatever their payloads.
     #[test]
     fn hybrid_matches_reference_hostile() {
-        let mut st = 0x2545_F491u32;
-        let mut hostile = move || {
-            st ^= st << 13;
-            st ^= st >> 17;
-            st ^= st << 5;
-            let sign = if st & 1 == 0 { 1.0 } else { -1.0 };
-            match st % 24 {
-                0 => -0.0,
-                1 => 0.0,
-                2 => sign * f32::from_bits(st >> 9),
-                3 => sign * f32::MIN_POSITIVE,
-                4 => sign * 3.0e38,
-                5 => sign * f32::MAX,
-                6 => sign * f32::INFINITY,
-                7 => f32::NAN,
-                _ => f32::from_bits((st & 0x807f_ffff) | (((st >> 23) % 130 + 27) << 23)),
-            }
-        };
-        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
         for simd in [true, false] {
             if simd && !have_simd() {
                 continue;
@@ -953,9 +1033,10 @@ mod tests {
                     ..Default::default()
                 };
                 for g in 0..64 {
-                    let mut ov_a: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let mut ov_a: [f32; GRANULE_LINES] =
+                        std::array::from_fn(|i| hostile(g + 67, i));
                     let mut ov_b = ov_a;
-                    let lines: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| hostile(g, i));
                     let mut a = [f32::NAN; GRANULE_LINES];
                     hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
@@ -964,6 +1045,54 @@ mod tests {
                         assert!(
                             same(ov_a[i], ov_b[i]),
                             "overlap[{i}] simd={simd} {bt:?} granule {g}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The long-block arms on lines where every product of one output's dot
+    /// product is `-0.0`, for each output: denormal lines whose products
+    /// underflow, or signed zeros where they would not, so the subband is not
+    /// silent. Over a `-0.0` overlap the sum's sign reaches `out`, and the new
+    /// overlap carries it directly; both match the reference only because the
+    /// accumulators start at `+0.0`.
+    #[test]
+    fn long_subband_starts_from_positive_zero() {
+        let cos36 = &kernels().cos36;
+        for simd in [true, false] {
+            if simd && !have_simd() {
+                continue;
+            }
+            for &n in &IMDCT_N_AVX {
+                let sub: [f32; SUBBAND_LINES] = std::array::from_fn(|k| {
+                    let c = cos36[n][k];
+                    let tiny = f32::from_bits(1);
+                    if tiny * c == 0.0 {
+                        tiny.copysign(negative_zero_times(c))
+                    } else {
+                        negative_zero_times(c)
+                    }
+                });
+                assert!(!silent(&sub), "output {n}");
+                let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| sub[i % SUBBAND_LINES]);
+                for bt in [BlockType::Long, BlockType::Start, BlockType::Stop] {
+                    let gi = GranuleSideInfo {
+                        window_switching: bt != BlockType::Long,
+                        block_type: bt,
+                        ..Default::default()
+                    };
+                    let mut ov_a = [-0.0; GRANULE_LINES];
+                    let mut ov_b = ov_a;
+                    let mut a = [f32::NAN; GRANULE_LINES];
+                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    let b = hybrid_reference(&gi, &lines, &mut ov_b);
+                    for i in 0..GRANULE_LINES {
+                        assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} n={n}");
+                        assert!(
+                            same(ov_a[i], ov_b[i]),
+                            "overlap[{i}] simd={simd} {bt:?} n={n}"
                         );
                     }
                 }
