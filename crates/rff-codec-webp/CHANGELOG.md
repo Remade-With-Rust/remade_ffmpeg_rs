@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.44](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-webp-v0.2.43...rff-codec-webp-v0.2.44) - 2026-12-24
+
+### Other
+
+- updated the following local packages: rusty_webp
+
 ## [0.2.43](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-webp-v0.2.42...rff-codec-webp-v0.2.43) - 2026-12-24
 
 ### Other

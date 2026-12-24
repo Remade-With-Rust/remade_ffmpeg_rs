@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.2...rusty_webp-v0.5.3) - 2026-12-24
+
+### Other
+
+- *(hardening)* trust windows-link in the aac and webp stores too
+
 ## [0.5.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.1...rusty_webp-v0.5.2) - 2026-12-17
 
 ### Other
