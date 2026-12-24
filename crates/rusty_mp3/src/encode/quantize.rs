@@ -1271,7 +1271,7 @@ fn shape(
             let mut settled = None;
             let mut mid = start;
             let mut last: Option<(i32, i32)> = None;
-            let mut repeat: Option<(Plan, Option<(usize, usize)>)> = None;
+            let mut repeat: Repeat = None;
             for tries in 0.. {
                 if near > far {
                     break;
@@ -1305,7 +1305,7 @@ fn shape(
                 // those code to the same granule: that one is in `best` if it fit.
                 let plan = plan_steps(&want, &used, floor);
                 let (granule, bits) = match repeat {
-                    Some((before, bits)) if before == plan => (None, bits),
+                    Some((_, bits)) if repeats(&repeat, &plan) => (None, bits),
                     _ => {
                         let granule = code(header, freq, xrp, &plan, block_type);
                         let bits = granule.as_ref().map(|(granule, bits)| {
@@ -1389,6 +1389,15 @@ struct Plan {
     gain: i32,
     sf: [u8; 22],
     doubled: bool,
+}
+
+/// The last try's plan in [`shape`], with the bits and non-zero lines it coded
+/// to, `None` for those if a line would clip.
+type Repeat = Option<(Plan, Option<(usize, usize)>)>;
+
+/// Whether `plan` is the last try's, so codes to what that one did.
+fn repeats(repeat: &Repeat, plan: &Plan) -> bool {
+    repeat.is_some_and(|(before, _)| before == *plan)
 }
 
 /// The global gain and scalefactors that give the bands gains as near to `want`
@@ -1581,6 +1590,54 @@ mod c2_tests {
             original: true,
             emphasis: 0,
         }
+    }
+
+    /// A try is coded again unless its plan is the last one's in every field
+    /// that changes the granule: the gain, each scalefactor and `doubled`.
+    #[test]
+    fn a_try_is_reused_only_when_every_field_of_its_plan_repeats() {
+        let header = hdr();
+        let freq: [f32; GRANULE_LINES] = std::array::from_fn(|i| {
+            if i < 400 {
+                0.3 * ((i as f32) * 0.37).sin()
+            } else {
+                0.0
+            }
+        });
+        let xrp = xrpow(&freq);
+        let mut sf = [0u8; 22];
+        sf[3] = 2;
+        sf[10] = 1;
+        let plan = Plan {
+            gain: 150,
+            sf,
+            doubled: false,
+        };
+        let coded = |p: &Plan| {
+            code(&header, &freq, &xrp, p, BlockType::Long).map(|(g, bits)| (g.coeffs, bits))
+        };
+        let memo = Some((plan, Some((1, 2))));
+        assert!(repeats(&memo, &plan));
+        let mut other_sf = sf;
+        other_sf[3] = 1;
+        for other in [
+            Plan { gain: 151, ..plan },
+            Plan {
+                sf: other_sf,
+                ..plan
+            },
+            Plan {
+                doubled: true,
+                ..plan
+            },
+        ] {
+            assert!(
+                coded(&other) != coded(&plan),
+                "a field that changes nothing"
+            );
+            assert!(!repeats(&memo, &other));
+        }
+        assert!(!repeats(&None, &plan));
     }
 
     /// A1 invariant: quantizing via the precomputed `|freq|^(3/4)` table must
