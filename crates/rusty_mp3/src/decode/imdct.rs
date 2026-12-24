@@ -240,14 +240,17 @@ fn imdct36_scalar(lines: &[f32], out: &mut [f32; 24]) {
     let Some(lines) = lines.first_chunk::<18>() else {
         return;
     };
-    let cos36 = &kernels().cos36;
-    for (j, &n) in IMDCT_N.iter().enumerate() {
-        let row = &cos36[n];
-        let mut acc = 0f32;
-        for k in 0..18 {
-            acc += lines[k] * row[k];
+    // `k` outer over the transposed kernel: each output still sums its 18 terms
+    // in `k` order (bit-identical, pinned by `imdct36_scalar_matches_serial`),
+    // but the 24 accumulators are independent instead of one chain of 18
+    // dependent adds per output. This is the kernel on wasm32 without simd128.
+    let ct = cos36_t();
+    out.fill(0.0);
+    for (k, row) in ct.iter().enumerate() {
+        let x = lines[k];
+        for (o, &c) in out.iter_mut().zip(row) {
+            *o += x * c;
         }
-        out[j] = acc;
     }
 }
 
@@ -904,6 +907,35 @@ mod tests {
                 b[..18],
                 "IMDCT SIMD/scalar mismatch on trial {trial}"
             );
+        }
+    }
+
+    /// The scalar 36-point kernel runs `k` outer for independent accumulators;
+    /// this is the one-dot-product-per-output form it replaced, and the two must
+    /// agree bit for bit, signed zeros included.
+    #[test]
+    fn imdct36_scalar_matches_serial() {
+        let cos36 = &kernels().cos36;
+        let mut st = 0xBB67_AE85u32;
+        for trial in 0..512 {
+            let lines: [f32; 18] = std::array::from_fn(|k| {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match (st >> 28, k + trial) {
+                    (0, _) => 0.0,
+                    (1, _) => -0.0,
+                    (_, x) if x % 5 == 0 => 0.0,
+                    _ => (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5,
+                }
+            });
+            let mut a = [f32::NAN; 24];
+            imdct36_scalar(&lines, &mut a);
+            for (j, &n) in IMDCT_N.iter().enumerate() {
+                let mut acc = 0f32;
+                for k in 0..18 {
+                    acc += lines[k] * cos36[n][k];
+                }
+                assert_eq!(a[j].to_bits(), acc.to_bits(), "out[{j}] trial {trial}");
+            }
         }
     }
 
