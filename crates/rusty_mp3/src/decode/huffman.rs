@@ -1000,6 +1000,10 @@ mod tests {
     /// all-ones windows (prefixes that head no codeword). Same symbol, same bits
     /// consumed, including the `max_len` bits a no-match consumes.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "exhaustive: too slow to interpret under Miri (> 55 min)"
+    )]
     fn long_lut_matches_linear_scan() {
         // The ISO books are complete codes, so no window misses them. This one is
         // not: `0`, then two 14-bit codewords under the `1` prefix and a 15-bit one
