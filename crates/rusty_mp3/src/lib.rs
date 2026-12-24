@@ -2135,6 +2135,46 @@ mod tests {
         best
     }
 
+    /// Steady tones keep their scalefactors from one granule to the next, so
+    /// granule 1 reuses granule 0's (`scfsi`), and the stream still decodes to
+    /// the tones.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "end-to-end / exhaustive: too slow to interpret under Miri (> 5 min)"
+    )]
+    fn steady_sound_reuses_scalefactors_and_decodes() {
+        let sr = 44_100u32;
+        let n = 24 * 1152;
+        let tone = |i: usize| {
+            let t = i as f32 / sr as f32;
+            0.3 * (std::f32::consts::TAU * 440.0 * t).sin()
+                + 0.05 * (std::f32::consts::TAU * 5_000.0 * t).sin()
+        };
+        let pcm: Vec<f32> = (0..n).map(tone).collect();
+        let mut enc = Mp3Encoder::default();
+        enc.push_pcm_f32(&pcm, 1, sr).unwrap();
+        enc.finish();
+        let mut mp3 = Vec::new();
+        while let Ok(p) = enc.next_packet() {
+            mp3.extend_from_slice(&p);
+        }
+        let mut reused = 0;
+        let mut pos = 0;
+        while pos + 4 <= mp3.len() {
+            let header = FrameHeader::parse([mp3[pos], mp3[pos + 1], mp3[pos + 2], mp3[pos + 3]])
+                .expect("our own frames");
+            let at = pos + 4;
+            let si = decode::sideinfo::parse(&header, &mp3[at..at + header.side_info_len()])
+                .expect("our own side info");
+            reused += si.scfsi[0].iter().filter(|&&s| s).count();
+            pos += header.frame_size();
+        }
+        assert!(reused > 0, "no scalefactor group was reused");
+        let snr = best_snr(&pcm, &decode_mono(&mp3));
+        assert!(snr > 20.0, "SNR {snr:.1} dB");
+    }
+
     /// **R1 — stereo.** Two different tones in L and R survive independently.
     #[test]
     #[cfg_attr(
