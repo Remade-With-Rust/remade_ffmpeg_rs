@@ -509,9 +509,7 @@ fn hybrid_impl(
             // that pattern is bit-identical to computing it, on every kernel twin
             // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
             // silent subbands of both zero signs). Encoders low-pass, so the top
-            // subbands are silent in nearly every long granule. Idea from
-            // Symphonia's `rzero` subband limit (MPL-2.0, read, not copied); this
-            // per-subband test is written from scratch.
+            // subbands are silent in nearly every long granule.
             if lines[base..base + SUBBAND_LINES].iter().all(|&x| x == 0.0) {
                 samp[9..18].fill(-0.0);
             } else {
