@@ -9,6 +9,38 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.7.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.7.2) - 2026-12-24
+
+### Other
+
+- Merge the last two commits of #370: a test for the silent-subband check
+- *(rusty_mp3)* silent subband test sees one nonzero line in every lane
+- *(rusty_mp3)* stereo synthesis Safety doc directly above its fn
+- *(rusty_mp3)* end the stereo store blocks with a semicolon
+- *(rusty_mp3)* test a subband for silence with simd128 compares on wasm
+- *(rusty_mp3)* fused stereo synthesis on NEON
+- *(rusty_mp3)* refill the pair bit cache only when a lookup needs it
+- *(rusty_mp3)* fused stereo synthesis on wasm simd128
+- *(rusty_mp3)* rustfmt the simd128 matrixing kernels
+- *(rusty_mp3)* matrix the last two synthesis passes one at a time
+- *(rusty_mp3)* whole long subband in simd128 registers on wasm
+- *(rusty_mp3)* keep the wasm matrixing accumulators in registers
+- *(rusty_mp3)* one pass fewer per granule, and escape tables looked up
+- *(rusty_mp3)* changelog and unsafe audit for the encoder speed work
+- *(rusty_mp3)* table selection and the split search compiled for AVX2
+- *(rusty_mp3)* satisfy clippy in the attack detector's oracle test
+- Merge remote-tracking branch 'origin/main' into integrate/mp3-360-365
+- *(rusty_mp3)* cheaper region split search and attack detector, same output
+- *(rusty_mp3)* expected hashes with #362, #363 and #364 together
+- *(rusty_mp3)* run the huffman fuzz target; changelog and hardening notes for #360-#365
+- Merge PR #364 into integrate/mp3-360-365
+- Merge PR #363 into integrate/mp3-360-365
+- Merge PR #362 into integrate/mp3-360-365
+- Merge PR #365 into integrate/mp3-360-365
+- Merge PR #361 into integrate/mp3-360-365
+- *(rusty_mp3)* pin that a shaping try is reused only on a full repeat
+- *(rusty_mp3)* code a shaping try once when it repeats the one before
+
 ### Quality
 
 Encoder output changes. All three are from ishubham21, as are the parallel VBR, the
