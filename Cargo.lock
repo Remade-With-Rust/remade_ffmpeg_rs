@@ -5490,7 +5490,7 @@ version = "0.9.15"
 
 [[package]]
 name = "rff-server"
-version = "0.3.65"
+version = "0.3.66"
 dependencies = [
  "axum",
  "remade-ffmpeg",
