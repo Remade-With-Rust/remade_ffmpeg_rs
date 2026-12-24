@@ -292,55 +292,89 @@ unsafe fn expand_g_neon(g: &[f32; 32], slot: &mut [f32; 64]) {
     target_arch = "aarch64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-/// [`polyphase_impl`]'s NEON and wasm `simd128` form: the matrixing runs four
-/// passes at a time ([`matrixing4_neon`]) for passes 0..16 and one at a time
-/// ([`matrixing1_neon`]) for the last two, the windowing pass by pass as before.
-/// A fifth four-pass group would compute four passes to keep two.
+/// [`polyphase_impl`]'s NEON and wasm `simd128` form for one channel: the passes
+/// of [`batched_passes`], each windowed by [`window_neon`].
 ///
 /// # Safety
 /// The arch's SIMD must be available; `head` must be a multiple of 64.
 unsafe fn polyphase_batched(
     time: &[f32; GRANULE_LINES],
     fifo: &mut [f32; 1024],
-    mut head: usize,
+    head: usize,
     pcm: &mut [MaybeUninit<f32>; GRANULE_LINES],
+) {
+    #[cfg(target_arch = "aarch64")]
+    use self::window_neon as window;
+    #[cfg(target_arch = "wasm32")]
+    use self::window_wasm as window;
+    let d = &SYNTH_D;
+    let each = |[f]: [&[f32; 1024]; 1], head: usize, v: usize| {
+        let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
+            .first_chunk_mut()
+            .expect("granule is 18 blocks of 32");
+        // SAFETY: this fn's contract; `head` is a multiple of 64.
+        unsafe { window(f, d, head, out) };
+    };
+    // SAFETY: this fn's contract.
+    unsafe { batched_passes([time], [fifo], head, each) };
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+/// The 18 passes of [`polyphase_impl`] for `C` channels side by side, on NEON or
+/// wasm `simd128`: the matrixing runs four passes at a time
+/// ([`matrixing4_neon`]) for passes 0..16 and one at a time
+/// ([`matrixing1_neon`]) for the last two, then each pass advances `head`,
+/// expands every channel's new slot and calls `window(fifo, head, pass)`.
+/// A fifth four-pass group would compute four passes to keep two.
+///
+/// # Safety
+/// The arch's SIMD must be available; `head` must be a multiple of 64.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+unsafe fn batched_passes<const C: usize>(
+    time: [&[f32; GRANULE_LINES]; C],
+    mut fifo: [&mut [f32; 1024]; C],
+    mut head: usize,
+    mut window: impl FnMut([&[f32; 1024]; C], usize, usize),
 ) {
     #[cfg(target_arch = "aarch64")]
     use self::{
         expand_g_neon as expand, matrixing1_neon as matrixing1, matrixing4_neon as matrixing4,
-        window_neon as window,
     };
     #[cfg(target_arch = "wasm32")]
     use self::{
         expand_g_wasm as expand, matrixing1_wasm as matrixing1, matrixing4_wasm as matrixing4,
-        window_wasm as window,
     };
-    let d = &SYNTH_D;
-    let mut step = |v: usize, gv: &[f32; 32]| {
+    let mut step = |v: usize, g: [&[f32; 32]; C]| {
         head = (head + 1024 - 64) & 0x3C0;
-        let slot: &mut [f32; 64] = (&mut fifo[head..head + 64])
-            .try_into()
-            .expect("head is a multiple of 64 below 1024");
-        // SAFETY: this fn's contract.
-        unsafe { expand(gv, slot) };
-        let out: &mut [MaybeUninit<f32>; 32] = pcm[v * 32..]
-            .first_chunk_mut()
-            .expect("granule is 18 blocks of 32");
-        // SAFETY: `head` is a multiple of 64.
-        unsafe { window(fifo, d, head, out) };
+        for (f, gc) in fifo.iter_mut().zip(g) {
+            let slot: &mut [f32; 64] = (&mut f[head..head + 64])
+                .try_into()
+                .expect("head is a multiple of 64 below 1024");
+            // SAFETY: this fn's contract.
+            unsafe { expand(gc, slot) };
+        }
+        window(fifo.each_ref().map(|f| &**f), head, v);
     };
-    let mut g = [[0f32; 32]; 4];
+    let mut g = [[[0f32; 32]; 4]; C];
     for from in (0..16).step_by(4) {
-        // SAFETY: this fn's contract; `from + 4 <= 16`.
-        unsafe { matrixing4(time, from, &mut g) };
-        for (j, gj) in g.iter().enumerate() {
-            step(from + j, gj);
+        for (t, gc) in time.iter().zip(&mut g) {
+            // SAFETY: this fn's contract; `from + 4 <= 16`.
+            unsafe { matrixing4(t, from, gc) };
+        }
+        for j in 0..4 {
+            step(from + j, g.each_ref().map(|gc| &gc[j]));
         }
     }
     for v in 16..SUBBAND_LINES {
-        // SAFETY: this fn's contract; `v < 18`.
-        unsafe { matrixing1(time, v, &mut g[0]) };
-        step(v, &g[0]);
+        for (t, gc) in time.iter().zip(&mut g) {
+            // SAFETY: this fn's contract; `v < 18`.
+            unsafe { matrixing1(t, v, &mut gc[0]) };
+        }
+        step(v, g.each_ref().map(|gc| &gc[0]));
     }
 }
 
@@ -1040,65 +1074,33 @@ pub(crate) fn polyphase_stereo_into(
     target_arch = "aarch64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-/// The NEON and wasm `simd128` body of [`polyphase_stereo`]: per channel the
-/// passes of [`polyphase_batched`], with both channels windowed together in
-/// [`window2_neon`], which loads each window row once for the two channels and
-/// writes the interleaved PCM itself.
+/// The NEON and wasm `simd128` body of [`polyphase_stereo`]: the passes of
+/// [`batched_passes`] for both channels, windowed together in [`window2_neon`],
+/// which loads each window row once for the two channels and writes the
+/// interleaved PCM itself.
 ///
 /// # Safety
 /// The arch's SIMD must be available; `head` must be a multiple of 64.
 unsafe fn polyphase_stereo_batched(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
-    mut head: usize,
+    head: usize,
     out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
 ) {
     #[cfg(target_arch = "aarch64")]
-    use self::{
-        expand_g_neon as expand, matrixing1_neon as matrixing1, matrixing4_neon as matrixing4,
-        window2_neon as window2,
-    };
+    use self::window2_neon as window2;
     #[cfg(target_arch = "wasm32")]
-    use self::{
-        expand_g_wasm as expand, matrixing1_wasm as matrixing1, matrixing4_wasm as matrixing4,
-        window2_wasm as window2,
-    };
+    use self::window2_wasm as window2;
     let d = &SYNTH_D;
-    let [f0, f1] = fifo;
-    let mut step = |v: usize, g0: &[f32; 32], g1: &[f32; 32]| {
-        head = (head + 1024 - 64) & 0x3C0;
-        for (f, g) in [(&mut *f0, g0), (&mut *f1, g1)] {
-            let slot: &mut [f32; 64] = (&mut f[head..head + 64])
-                .try_into()
-                .expect("head is a multiple of 64 below 1024");
-            // SAFETY: this fn's contract.
-            unsafe { expand(g, slot) };
-        }
+    let each = |[f0, f1]: [&[f32; 1024]; 2], head: usize, v: usize| {
         let o: &mut [MaybeUninit<f32>; 64] = out[v * 64..]
             .first_chunk_mut()
             .expect("granule is 18 blocks of 64");
-        // SAFETY: `head` is a multiple of 64.
-        unsafe { window2([&*f0, &*f1], d, head, o) };
+        // SAFETY: this fn's contract; `head` is a multiple of 64.
+        unsafe { window2(f0, f1, d, head, o) };
     };
-    let (mut g0, mut g1) = ([[0f32; 32]; 4], [[0f32; 32]; 4]);
-    for from in (0..16).step_by(4) {
-        // SAFETY: `from + 4 <= 16`.
-        unsafe {
-            matrixing4(time[0], from, &mut g0);
-            matrixing4(time[1], from, &mut g1);
-        }
-        for j in 0..4 {
-            step(from + j, &g0[j], &g1[j]);
-        }
-    }
-    for v in 16..SUBBAND_LINES {
-        // SAFETY: `v < 18`.
-        unsafe {
-            matrixing1(time[0], v, &mut g0[0]);
-            matrixing1(time[1], v, &mut g1[0]);
-        }
-        step(v, &g0[0], &g1[0]);
-    }
+    // SAFETY: this fn's contract.
+    unsafe { batched_passes(time, fifo, head, each) };
 }
 
 /// [`window_neon`] for two channels at once, into interleaved PCM
@@ -1111,14 +1113,14 @@ unsafe fn polyphase_stereo_batched(
 /// NEON is baseline on AArch64; `head` is masked inside.
 #[cfg(target_arch = "aarch64")]
 unsafe fn window2_neon(
-    fifo: [&[f32; 1024]; 2],
+    f0: &[f32; 1024],
+    f1: &[f32; 1024],
     d: &[f32; 512],
     head: usize,
     out: &mut [MaybeUninit<f32>; 64],
 ) {
     use std::arch::aarch64::*;
     let head = head & !63;
-    let [f0, f1] = fifo;
     for half in 0..2 {
         // SAFETY: a register constant.
         #[allow(unused_unsafe)]
@@ -1164,14 +1166,14 @@ unsafe fn window2_neon(
 /// `simd128` is a compile-time feature here; `head` is masked inside.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 unsafe fn window2_wasm(
-    fifo: [&[f32; 1024]; 2],
+    f0: &[f32; 1024],
+    f1: &[f32; 1024],
     d: &[f32; 512],
     head: usize,
     out: &mut [MaybeUninit<f32>; 64],
 ) {
     use std::arch::wasm32::*;
     let head = head & !63;
-    let [f0, f1] = fifo;
     for half in 0..2 {
         let z = f32x4_splat(0.0);
         let (mut l, mut r) = ([z; 4], [z; 4]);
