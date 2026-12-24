@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.7.0...rusty_nvenc-v0.7.1) - 2026-12-24
+
+### Other
+
+- rusty_h264 1.0.0 for H.264 decoding and encoding
+
 ## [0.7.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.6.1...rusty_nvenc-v0.7.0) - 2026-12-21
 
 
