@@ -20,15 +20,15 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 [dependencies]
 rff-core.workspace = true
 rff-codec.workspace = true
-# Our own pure-Rust H.264 codec. `default-features = false` keeps rff's own
-# `#[global_allocator]` in charge (the crate's default installs rusty_alloc
-# process-wide) and takes the portable scalar kernels; this crate's `asm`
-# feature re-enables rusty_h264's portable Rust SIMD (no assembler, no C).
+# Our own pure-Rust H.264 codec. `default-features = false` takes the portable
+# scalar kernels; this crate's `asm` feature re-enables rusty_h264's portable
+# Rust SIMD (no assembler, no C). Its allocator feature, `global-alloc`, is
+# opt-in since 1.0 and must stay off here: rff declares its own.
 #
 # `std` is asked for explicitly: since 0.13 the crate is `no_std` + `alloc`
 # without it, and a `default-features = false` consumer would otherwise build
 # the chip arm and hit its `compile_error!`.
-rusty_h264 = { version = "0.17.4", default-features = false, features = ["std"] }
+rusty_h264 = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 # Build the H.264 codec with rusty_h264's portable Rust SIMD kernels

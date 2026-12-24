@@ -242,10 +242,9 @@ jxl-oxide = "0.12"
 #    silently benchmarks the system heap while the shipped binary runs on
 #    rusty_alloc. Measured gap on AV2 decode: 1.38x.
 #
-# One external exception: `rusty_h264-common` declares the allocator in a
-# LIBRARY behind a default-on `global-alloc` feature. That would hard-error
-# against the declaration above, so `rff-codec-h264` pins it with
-# `default-features = false`. Do not remove that.
+# One external exception: `rusty_h264-common` can declare the allocator in a
+# LIBRARY, behind its `global-alloc` feature. That would hard-error against the
+# declaration above. The feature is opt-in since 1.0: never enable it here.
 rusty_alloc-api = "2.7.1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"
