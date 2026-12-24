@@ -1148,8 +1148,8 @@ unsafe fn window2_neon(
                 vst2q_f32(
                     out.as_mut_ptr().cast::<f32>().add(at),
                     float32x4x2_t(l[q], r[q]),
-                )
-            };
+                );
+            }
         }
     }
 }
@@ -1813,8 +1813,8 @@ mod tests {
                         [g0, g1],
                         head,
                         as_uninit(&mut got),
-                    )
-                };
+                    );
+                }
                 for c in 0..2 {
                     let mut want = [0f32; GRANULE_LINES];
                     polyphase_impl(&t[c], &mut fb[c], head, as_uninit(&mut want), false);
