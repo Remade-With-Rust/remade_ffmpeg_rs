@@ -90,6 +90,13 @@ start = "2019-03-01"
 end = "2027-12-04"
 notes = "Rust/wasmtime maintainer; trusted by mozilla and bytecode-alliance (imported). Target-gated (wasm32-wasi) dependency of getrandom, dev-only."
 
+[[trusted.windows-link]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2024-07-17"
+end = "2027-12-24"
+notes = "Microsoft's windows-rs maintainer; trusted by zcash, mozilla and bytecode-alliance (imported). windows-link is the windows-rs crate windows-sys 0.101 links through."
+
 [[trusted.windows-sys]]
 criteria = "safe-to-deploy"
 user-id = 64539 # Kenny Kerr (kennykerr)
