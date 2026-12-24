@@ -447,6 +447,22 @@ unsafe fn long_subband_wasm(
     }
 }
 
+/// Whether every line of a subband is `±0.0`.
+#[inline]
+fn silent(l: &[f32; SUBBAND_LINES]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        let z = f32x4_splat(0.0);
+        // SAFETY: four-float loads at 0, 4, 8 and 12 inside the 18.
+        let ne = |at: usize| f32x4_ne(unsafe { v128_load(l.as_ptr().add(at).cast()) }, z);
+        let any = v128_or(v128_or(ne(0), ne(4)), v128_or(ne(8), ne(12)));
+        !v128_any_true(any) && l[16] == 0.0 && l[17] == 0.0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    l.iter().all(|&x| x == 0.0)
+}
+
 /// Raw SIMD availability, for the oracle tests (they must run the kernel whatever
 /// `MP3_ISA` says). The shipping path asks [`super::isa::use_simd`].
 #[cfg(test)]
@@ -594,7 +610,7 @@ fn hybrid_impl(
             // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
             // silent subbands of both zero signs). Encoders low-pass, so the top
             // subbands are silent in nearly every long granule.
-            if lines[base..base + SUBBAND_LINES].iter().all(|&x| x == 0.0) {
+            if silent(lines[base..].first_chunk().expect("18 lines")) {
                 samp[9..18].fill(-0.0);
             } else {
                 // **D3** — half the dot products are free. The kernel has two exact
