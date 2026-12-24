@@ -212,7 +212,7 @@ pub mod prof {
 /// One reservoir frame before assembly: its header, side info and raw main data.
 pub(crate) type BankedFrame = (FrameHeader, SideInfo, Vec<u8>);
 
-/// What one reservoir frame hands the next ([`Mp3Encode::boundary`]): the rate
+/// What one frame hands the next ([`Mp3Encode::boundary`]): the rate
 /// control exactly, the filterbank and MDCT memories as a 64-bit digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Boundary {
@@ -524,7 +524,7 @@ impl Mp3Encode {
         self.resv_bank = RESV_MAX_BANK;
     }
 
-    /// Everything one reservoir frame hands the next. Two encoders with equal
+    /// Everything one frame hands the next. Two encoders with equal
     /// boundaries encode the same audio into the same raw frames from then on,
     /// which is what lets
     /// [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel)

@@ -1695,8 +1695,8 @@ impl Mp3Encoder {
     /// runs on past its own piece until they meet. Pieces that never meet are
     /// encoded in order from the previous encoder, so the result never
     /// depends on how the work was split. A VBR frame, or a CBR frame above
-    /// 256 kbps or below 32 kHz, is coded from the analysis alone, so there it
-    /// is only the filterbank and MDCT overlap that settle. The bit reservoir,
+    /// 256 kbps or below 32 kHz, is coded from the analysis alone, so there the
+    /// bank plays no part and only the analysis state settles. The bit reservoir,
     /// VBR frame sizes and the tag are then assembled once, in order, as
     /// `finish` does.
     ///

@@ -1,4 +1,4 @@
-//! Reservoir frames analysed on several threads, joined where the encoder
+//! Raw frames analysed on several threads, joined where the encoder
 //! state of one piece meets the encoder before it, so the frames are exactly
 //! those one encoder would bank. See
 //! [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel).
@@ -9,7 +9,7 @@ use crate::encode::{BankedFrame, Boundary, Mp3Encode, StereoMode};
 use crate::header::FrameHeader;
 
 /// Frames a piece encodes before its own first frame, so its filterbank, MDCT
-/// overlap and bank are those of the encoder before it.
+/// overlap and, for reservoir frames, bank are those of the encoder before it.
 const WARM_FRAMES: usize = 8;
 
 /// Frames before those whose perceptual entropy alone is taken, which costs a
