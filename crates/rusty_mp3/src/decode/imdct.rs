@@ -610,7 +610,7 @@ fn hybrid_impl(
             // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
             // silent subbands of both zero signs). Encoders low-pass, so the top
             // subbands are silent in nearly every long granule.
-            if silent(lines[base..].first_chunk().expect("18 lines")) {
+            if silent(lines[base..base + 18].try_into().expect("18 lines")) {
                 samp[9..18].fill(-0.0);
             } else {
                 // **D3** — half the dot products are free. The kernel has two exact
