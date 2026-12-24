@@ -55,6 +55,11 @@ required-features = ["lab"]
 # global allocator for bench/example roots (see project convention)
 rusty_alloc-api.workspace = true
 
+[lints.rust]
+# cargo-fuzz builds with `--cfg fuzzing`; the `huffman` target uses the oracle
+# decode that only the tests and that build compile.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 # Lint policy (use-protection-please H-15): clippy pedantic + nursery, with an
 # allow list where EVERY entry states why the lint conflicts with what this crate
 # is. Anything not listed here is a finding to fix, not to silence.
