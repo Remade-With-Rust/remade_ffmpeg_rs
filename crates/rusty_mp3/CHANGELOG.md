@@ -11,22 +11,25 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [1.8.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.0...rusty_mp3-v1.8.1) - 2026-12-24
 
-### Other
+Faster MP3 decoding on aarch64, and stronger tests. All of it is from ishubham21 (#373).
 
-- Merge remote-tracking branch 'origin/main' into perf/decoder-wasm-simd-followup
-- *(rusty_mp3)* pin the +0 start of the mono NEON and simd128 windows
-- *(rusty_mp3)* whole long subband in NEON registers on aarch64
-- *(rusty_mp3)* fuzz the table Huffman decode against the pre-D9 oracle
-- *(rusty_mp3)* pin the +0 start of every NEON and simd128 accumulator
-- *(rusty_mp3)* take the silent-subband span like its neighbours
-- *(rusty_mp3)* one hostile-input generator for the imdct and synthesis oracles
-- *(rusty_mp3)* one pass driver for the mono and stereo batched synthesis
+### Performance
 
-- **Long blocks have a NEON transform of their own** (#373, from ishubham21), as
-  they already had on AVX and WebAssembly `simd128`, and mono and stereo batched
-  synthesis share one pass driver. Byte-identical on every target.
-- The `huffman` fuzz target checks the fast Huffman path against
-  `decode_reference`, bit for bit.
+- **Long blocks have a NEON transform of their own**, as they already had on AVX and
+  WebAssembly `simd128`. On an aarch64 Linux runner, decoding 48 generated files takes
+  218 ms where 1.8.0 took 238 ms (1.09x). Other targets are unchanged, and decoder
+  output is byte-identical to 1.8.0 on every target.
+
+### Changed
+
+- Mono and stereo batched synthesis share one pass driver.
+
+### Testing
+
+- The `huffman` fuzz target checks the fast Huffman path against `decode_reference`,
+  bit for bit.
+- New tests pin the sign of zero that every NEON and `simd128` sum in the decoder
+  starts from.
 
 ## [1.8.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.8.0) - 2026-12-24
 
