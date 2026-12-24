@@ -9,6 +9,13 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Performance
+
+- **Shaping codes a try once when it repeats the one before.** About a fifth of
+  the distance search's tries at 128 kbps stereo come to the same global gain
+  and scalefactors as the try before; they reuse its bits instead of
+  quantizing and costing the granule again. Byte-identical.
+
 ## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
 
 ### Performance

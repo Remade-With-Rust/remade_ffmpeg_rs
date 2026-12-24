@@ -1271,6 +1271,7 @@ fn shape(
             let mut settled = None;
             let mut mid = start;
             let mut last: Option<(i32, i32)> = None;
+            let mut repeat: Option<(Plan, Option<(usize, usize)>)> = None;
             for tries in 0.. {
                 if near > far {
                     break;
@@ -1299,12 +1300,25 @@ fn shape(
                         255
                     }
                 });
-                let granule = with_steps(header, freq, xrp, &want, &used, floor, block_type);
+                // Steps that differ often come to the global gain and scalefactors
+                // of the try before, a fifth of the time at 128 kbps in stereo, and
+                // those code to the same granule: that one is in `best` if it fit.
+                let plan = plan_steps(&want, &used, floor);
+                let (granule, bits) = match repeat {
+                    Some((before, bits)) if before == plan => (None, bits),
+                    _ => {
+                        let granule = code(header, freq, xrp, &plan, block_type);
+                        let bits = granule.as_ref().map(|(granule, bits)| {
+                            (*bits, granule.coeffs.iter().filter(|&&c| c != 0).count())
+                        });
+                        (granule, bits)
+                    }
+                };
+                repeat = Some((plan, bits));
                 // A line that is coded at all costs a bit more for every 6 dB, so this
                 // many bits a quarter of a decibel -- or what the last two tries say.
-                let (over, coded) = granule.as_ref().map_or((576, 96), |(granule, bits)| {
-                    let coded = granule.coeffs.iter().filter(|&&c| c != 0).count();
-                    (*bits as i32 - bit_budget as i32, coded.max(24) as i32)
+                let (over, coded) = bits.map_or((576, 96), |(bits, coded)| {
+                    (bits as i32 - bit_budget as i32, coded.max(24) as i32)
                 });
                 let expected = coded as f32 / 24.0;
                 let slope = match last {
@@ -1317,7 +1331,9 @@ fn shape(
                 last = Some((mid, over));
                 let step = (over as f32 / slope).ceil() as i32;
                 if over <= 0 {
-                    best = granule.map(|(granule, _)| granule);
+                    if let Some((granule, _)) = granule {
+                        best = Some(granule);
+                    }
                     settled = Some((want, allowed));
                     if let Some(off_by) = off_by.as_deref_mut() {
                         *off_by = mid - guess;
@@ -1345,7 +1361,8 @@ fn shape(
                     about[b]
                 }
             });
-            match with_steps(header, freq, xrp, &want, &used, floor, block_type) {
+            let plan = plan_steps(&want, &used, floor);
+            match code(header, freq, xrp, &plan, block_type) {
                 Some((granule, bits)) if bits <= bit_budget => Some(granule),
                 _ => best,
             }
@@ -1366,18 +1383,18 @@ const QUARTER_DB: f32 = 0.025 * std::f32::consts::LOG2_10;
 const NEAREST: i32 = -120;
 const FARTHEST: i32 = 240;
 
-/// The granule whose bands take gains as near to `want` as one global gain and
-/// the scalefactors allow, never coarser than `want` unless out of reach, and its
-/// bits. `None` if a line would clip.
-fn with_steps(
-    header: &FrameHeader,
-    freq: &[f32; GRANULE_LINES],
-    xrp: &[f64; GRANULE_LINES],
-    want: &[i32; 21],
-    used: &[bool; 21],
-    floor: i32,
-    block_type: BlockType,
-) -> Option<(QuantizedGranule, usize)> {
+/// The global gain and the scalefactors a granule is coded with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    gain: i32,
+    sf: [u8; 22],
+    doubled: bool,
+}
+
+/// The global gain and scalefactors that give the bands gains as near to `want`
+/// as one global gain and the scalefactors allow, never coarser than `want`
+/// unless out of reach.
+fn plan_steps(want: &[i32; 21], used: &[bool; 21], floor: i32) -> Plan {
     let top = (0..21).filter(|&b| used[b]).map(|b| want[b]).max();
     let top = top.unwrap_or(255);
     // A scalefactor is worth two gain steps, or four with `scalefac_scale`.
@@ -1402,6 +1419,18 @@ fn with_steps(
             doubled = true;
         }
     }
+    Plan { gain, sf, doubled }
+}
+
+/// The granule `plan` codes, and its bits. `None` if a line would clip.
+fn code(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    plan: &Plan,
+    block_type: BlockType,
+) -> Option<(QuantizedGranule, usize)> {
+    let Plan { gain, sf, doubled } = *plan;
     let (compress, sf_bits) = choose_compress(&sf);
     let steps = sf.map(|v| v << u8::from(doubled));
     let mut coeffs = [0i32; GRANULE_LINES];
