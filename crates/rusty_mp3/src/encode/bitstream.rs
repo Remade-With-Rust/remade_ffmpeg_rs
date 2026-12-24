@@ -13,7 +13,7 @@ use crate::header::{FrameHeader, MpegVersion};
 use crate::tables;
 
 /// scfsi band groups (long blocks) — the encode twin of decode's `SCFSI_GROUPS`.
-const SCFSI_GROUPS: [(usize, usize); 4] = [(0, 6), (6, 11), (11, 16), (16, 21)];
+pub(crate) const SCFSI_GROUPS: [(usize, usize); 4] = [(0, 6), (6, 11), (11, 16), (16, 21)];
 
 // ── B5: side-information serializer ───────────────────────────────────────────
 

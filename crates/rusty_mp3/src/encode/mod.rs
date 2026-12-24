@@ -777,6 +777,8 @@ impl Mp3Encode {
         // The main-data region is capacity-bounded by the header, so the writer
         // never needs to grow.
         let mut main = BitWriter::with_capacity(bitstream::region_capacity(&fheader));
+        let granules = fheader.version.granules();
+        let mut first_long: [Option<[u8; 22]>; 2] = [None; 2];
         for (idx, (freq, psy, bt)) in fa.analyzed.iter().enumerate() {
             let (gr, ch) = (idx / nch, idx % nch);
             let bt = *bt;
@@ -846,6 +848,18 @@ impl Mp3Encode {
                 }
             } else {
                 sfac.long.copy_from_slice(&quant.scalefactors[..22]);
+            }
+            // Granule 1 of an MPEG-1 frame may take granule 0's scalefactors for
+            // any of four groups of bands instead of sending them again
+            // (`scfsi`, ISO/IEC 11172-3 2.4.2.7), when both are long-window.
+            if granules == 2 && bt != BlockType::Short {
+                if gr == 0 {
+                    first_long[ch] = Some(sfac.long);
+                } else if let Some(first) = first_long[ch] {
+                    for (g, &(lo, hi)) in bitstream::SCFSI_GROUPS.iter().enumerate() {
+                        side.scfsi[ch][g] = first[lo..hi] == sfac.long[lo..hi];
+                    }
+                }
             }
             let part2_3_start = main.bit_len();
             prof::time(&prof::HUFF, || {
