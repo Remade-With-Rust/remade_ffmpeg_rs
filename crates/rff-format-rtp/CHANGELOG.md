@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.15](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-rtp-v0.9.14...rff-format-rtp-v0.9.15) - 2026-12-24
+
+### Other
+
+- rusty_h264 1.0.0 for H.264 decoding and encoding
+
 ## [0.9.7](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-format-rtp-v0.9.6...rff-format-rtp-v0.9.7) - 2026-11-28
 
 ### Other

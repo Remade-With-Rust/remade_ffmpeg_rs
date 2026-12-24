@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.39](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-h264-v0.3.38...rff-codec-h264-v0.3.39) - 2026-12-24
+
+### Other
+
+- Merge main into chore/rusty-h264-1.0
+
 ## [0.3.38](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-codec-h264-v0.3.37...rff-codec-h264-v0.3.38) - 2026-12-23
 
 ### Other
