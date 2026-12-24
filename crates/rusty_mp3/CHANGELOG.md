@@ -40,8 +40,8 @@ reused tries and the faster decoding below.
   without `simd128`, also keep their sums independent of each other.
   Byte-identical on every target.
 - **Stereo decoding on ARM and WebAssembly `simd128` synthesises both channels
-  together** (#370, from ishubham21), and long blocks have a `simd128` transform of
-  their own. On every target the Huffman reader refills its bits only when it runs
+  together** (#370, from ishubham21), and long blocks have a NEON and a `simd128`
+  transform of their own. On every target the Huffman reader refills its bits only when it runs
   low. Byte-identical.
 - **Choosing Huffman tables uses AVX2 where the CPU has it**, for every try of the
   rate search and for the split search above. The search also keeps the granule
