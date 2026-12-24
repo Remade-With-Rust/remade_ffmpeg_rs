@@ -480,10 +480,11 @@ mod tests {
         };
         let mut found = [0usize; 2];
         for trial in 0..if cfg!(miri) { 20 } else { 6000usize } {
-            let mut n = ATTACK_HISTORY + crate::frame::GRANULE_LINES;
-            if trial % 5 == 0 {
-                n = (rng() * 1000.0) as usize;
-            }
+            let n = if trial % 5 == 0 {
+                (rng() * 1000.0) as usize
+            } else {
+                ATTACK_HISTORY + crate::frame::GRANULE_LINES
+            };
             let low = 10f32.powf(-4.5 + 3.0 * rng());
             let step = 1.0 + 6.0 * rng();
             let at = (rng() * 900.0) as usize;
