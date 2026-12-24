@@ -683,17 +683,16 @@ impl Mp3Encode {
         // At most two granules a frame: fixed arrays, not two `Vec`s a frame.
         // One granule a frame (MPEG-2 and 2.5) plans no short blocks: nothing to detect.
         let mut attacks = [false; 3];
-        for (gr, attack) in attacks
-            .iter_mut()
-            .enumerate()
-            .take(if granules == 2 { 3 } else { 0 })
-        {
-            let from = masking::LAG + gr * GRANULE_LINES
-                - psychoacoustic::ATTACK_LEAD
-                - psychoacoustic::ATTACK_HISTORY;
-            *attack = self.heard[..nch]
-                .iter()
-                .any(|heard| psychoacoustic::attack_in(&heard[from..]));
+        if granules == 2 {
+            // One sample more, to difference the first.
+            let from =
+                masking::LAG - psychoacoustic::ATTACK_LEAD - psychoacoustic::ATTACK_HISTORY - 1;
+            for heard in &self.heard[..nch] {
+                let found = psychoacoustic::attacks_in(&heard[from..]);
+                for (attack, found) in attacks.iter_mut().zip(found) {
+                    *attack |= found;
+                }
+            }
         }
         let (block_types, new_prev) = if granules == 2 {
             shortblock::plan_block_types(self.prev_block_type, attacks)
@@ -864,8 +863,6 @@ impl Mp3Encode {
                 }
             });
 
-            let mut quant = quant;
-            huffman::resplit(&fheader, &mut quant);
             side.granules[gr][ch] = quant.side.clone();
             let mut sfac = ScaleFactors::default();
             if bt == BlockType::Short {

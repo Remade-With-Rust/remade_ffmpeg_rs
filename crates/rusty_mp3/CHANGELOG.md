@@ -43,6 +43,14 @@ reused tries and the faster decoding below.
   rate search and for the split search above. The search also keeps the granule
   it has when its last plan is the one that granule was coded with. Output is
   the same with and without AVX2.
+- **One pass less over every granule.** The split search prices the last coding of
+  a granule as well, and at VBR, where the distance is given, there is no trial
+  coding before it. Tables with escapes are looked up by the size of the peak,
+  codewords are written with their escapes and signs as one field, and the attack
+  detector sums each block once for the granules that share it.
+  Two rare cases come out differently from pricing the long way: a VBR granule
+  whose trial would have passed 4,095 bits keeps its quality target, and an attack
+  within rounding of the detector's threshold may be judged the other way.
 
 ### Testing
 

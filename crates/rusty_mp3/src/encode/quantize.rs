@@ -755,7 +755,8 @@ pub fn loops(
     loops_from(header, freq, psy, bit_budget, block_type, &mut 0, None)
 }
 
-/// [`loops`], told how far off the first guess was for the granule before of the
+/// [`loops`], its big values split where [`super::huffman::resplit`] would, told
+/// how far off the first guess was for the granule before of the
 /// same channel, and telling the next.
 pub(crate) fn loops_from(
     header: &FrameHeader,
@@ -767,8 +768,13 @@ pub(crate) fn loops_from(
     distance: Option<i32>,
 ) -> QuantizedGranule {
     let xrp = xrpow(freq);
+    let flat = || {
+        let mut granule = flat(header, freq, &xrp, bit_budget, block_type);
+        super::huffman::resplit(header, &mut granule);
+        granule
+    };
     if !shaping_allowed(header) {
-        return flat(header, freq, &xrp, bit_budget, block_type);
+        return flat();
     }
     // The thresholds in the domain of the spectrum: `psy` gives them on the scale
     // of its own `signal_energy`.
@@ -795,7 +801,7 @@ pub(crate) fn loops_from(
             let reach = Reach::Search(off_by);
             shape(header, freq, &xrp, &hidden, bit_budget, block_type, reach)
         })
-        .unwrap_or_else(|| flat(header, freq, &xrp, bit_budget, block_type))
+        .unwrap_or_else(flat)
 }
 
 /// Whether this stream's scalefactors can carry per-band shaping at all.
@@ -1203,6 +1209,9 @@ const MOST_NOISE: f32 = 0.4;
 /// target. The global gain then has to be within the scalefactors' reach of every
 /// band's step, and the scalefactors make up the difference. `None` when nothing
 /// fits, which only a budget of a few bits brings about.
+///
+/// The granule comes back with its big values split at the cheapest boundaries.
+/// Tries are priced with the cheaper fixed split of [`super::huffman::select`].
 fn shape(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
@@ -1239,15 +1248,22 @@ fn shape(
     // Bits for a distance before anything is quantized: half a bit a line for every
     // power of two its band has over its noise, and something for the sign and the
     // table. It only has to start the search near its end.
+    let width: [f32; 21] = std::array::from_fn(|b| {
+        if used[b] {
+            f32::from(off[b + 1] - off[b])
+        } else {
+            0.0
+        }
+    });
+    let room: [f32; 21] = std::array::from_fn(|b| whole[b] - target[b]);
     let bits_for = |far: i32| -> f32 {
-        (0..21)
-            .filter(|&b| used[b])
-            .map(|b| {
-                let width = f32::from(off[b + 1] - off[b]);
-                let over = whole[b] - target[b] - far as f32 * QUARTER_DB;
-                width * (0.5 * over + 0.85).max(0.0)
-            })
-            .sum()
+        // Worked out side by side, then added in order.
+        let mut bits = [0f32; 21];
+        for ((bits, &width), &room) in bits.iter_mut().zip(&width).zip(&room) {
+            let over = room - far as f32 * QUARTER_DB;
+            *bits = width * (0.5 * over + 0.85).max(0.0);
+        }
+        bits.iter().sum()
     };
     let (mut near, mut far) = (NEAREST, FARTHEST);
     while near < far {
@@ -1274,6 +1290,10 @@ fn shape(
             let mut mid = start;
             let mut last: Option<(i32, i32)> = None;
             let mut repeat: Repeat = None;
+            // At a given distance (VBR) there is nothing to search for: the last
+            // coding is the first, and what a try would code is only for when that
+            // does not fit the granule's 4,095 bits.
+            let mut untried = None;
             for tries in 0.. {
                 if near > far {
                     break;
@@ -1306,12 +1326,20 @@ fn shape(
                 // of the try before, a fifth of the time at 128 kbps in stereo, and
                 // those code to the same granule: that one is in `best` if it fit.
                 let plan = plan_steps(&want, &used, floor);
+                if fixed.is_some() {
+                    settled = Some((want, allowed));
+                    untried = Some(plan);
+                    break;
+                }
                 let (granule, bits) = match repeat {
                     Some((_, bits)) if repeats(&repeat, &plan) => (None, bits),
                     _ => {
-                        let granule = code(header, freq, xrp, &plan, block_type);
+                        let granule = code(header, freq, xrp, &plan, block_type, Split::Fixed);
                         let bits = granule.as_ref().map(|(granule, bits)| {
-                            (*bits, granule.coeffs.iter().filter(|&&c| c != 0).count())
+                            // In 32 bits, for as many lanes as the lines have.
+                            let coded = granule.coeffs.iter();
+                            let coded = coded.fold(0u32, |n, &c| n + u32::from(c != 0));
+                            (*bits, coded as usize)
                         });
                         (granule, bits)
                     }
@@ -1365,13 +1393,22 @@ fn shape(
                 }
             });
             let plan = plan_steps(&want, &used, floor);
-            if kept == Some(plan) {
-                return best; // what coding it again would give
+            // Coding the plan of `best` again would give `best`.
+            if kept != Some(plan) {
+                match code(header, freq, xrp, &plan, block_type, Split::Cheapest) {
+                    Some((granule, bits)) if bits <= bit_budget => return Some(granule),
+                    _ => {}
+                }
             }
-            match code(header, freq, xrp, &plan, block_type) {
-                Some((granule, bits)) if bits <= bit_budget => Some(granule),
-                _ => best,
+            if let Some(plan) = untried {
+                return code(header, freq, xrp, &plan, block_type, Split::Cheapest)
+                    .filter(|&(_, bits)| bits <= bit_budget)
+                    .map(|(granule, _)| granule);
             }
+            best.map(|mut granule| {
+                super::huffman::resplit(header, &mut granule);
+                granule
+            })
         })
 }
 
@@ -1437,13 +1474,24 @@ fn plan_steps(want: &[i32; 21], used: &[bool; 21], floor: i32) -> Plan {
     Plan { gain, sf, doubled }
 }
 
-/// The granule `plan` codes, and its bits. `None` if a line would clip.
+/// How [`code`] splits the big values into regions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    /// Where [`super::huffman::select`] puts the boundaries.
+    Fixed,
+    /// Where they cost the least.
+    Cheapest,
+}
+
+/// The granule `plan` codes, and its bits, those of the fixed split either way.
+/// `None` if a line would clip.
 fn code(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
     plan: &Plan,
     block_type: BlockType,
+    split: Split,
 ) -> Option<(QuantizedGranule, usize)> {
     let Plan { gain, sf, doubled } = *plan;
     let (compress, sf_bits) = choose_compress(&sf);
@@ -1457,7 +1505,10 @@ fn code(
     {
         return None;
     }
-    let (mut side, bits) = huff_cost(header, &coeffs, block_type);
+    let (mut side, bits) = match split {
+        Split::Fixed => huff_cost(header, &coeffs, block_type),
+        Split::Cheapest => super::huffman::select_split(header, &coeffs, block_type),
+    };
     side.global_gain = gain as u8;
     side.scalefac_compress = compress;
     side.scalefac_scale = doubled;
@@ -1624,7 +1675,8 @@ mod c2_tests {
             doubled: false,
         };
         let coded = |p: &Plan| {
-            code(&header, &freq, &xrp, p, BlockType::Long).map(|(g, bits)| (g.coeffs, bits))
+            code(&header, &freq, &xrp, p, BlockType::Long, Split::Fixed)
+                .map(|(g, bits)| (g.coeffs, bits))
         };
         let memo = Some((plan, Some((1, 2))));
         assert!(repeats(&memo, &plan));

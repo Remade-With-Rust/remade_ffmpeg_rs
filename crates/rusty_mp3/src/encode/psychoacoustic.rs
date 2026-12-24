@@ -273,13 +273,15 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
 /// is also spread over that window's long rise. From 416 before the granule to
 /// 160 after it, an attack is in short windows only.
 pub const ATTACK_LEAD: usize = 416;
-/// Length of the stretch [`attack_in`] reads before the samples it judges.
+/// Length of the stretch [`attacks_in`] reads before the samples it judges.
 pub const ATTACK_HISTORY: usize = 320;
+/// The block an attack is found in.
+const ATTACK_BLOCK: usize = 64;
 
-/// Whether the samples of `pcm` after the first [`ATTACK_HISTORY`], up to a
-/// granule of them, hold an attack: a 64-sample block whose high-passed energy
-/// is ten times the mean of the five blocks before it, and loud enough to
-/// matter.
+/// Whether each of the three granules' worth of samples of `pcm` after the first
+/// one and [`ATTACK_HISTORY`] more holds an attack: a 64-sample block whose
+/// high-passed energy is ten times the mean of the five blocks before it, and
+/// loud enough to matter. Blocks past the end of `pcm` are not judged.
 ///
 /// After the block-switching detector of 3GPP TS 26.403 (5.4.1): attacks are
 /// judged on a high-passed signal, so that low-frequency energy, which a long
@@ -289,45 +291,46 @@ pub const ATTACK_HISTORY: usize = 320;
 /// heard. The history reaches into the granule before, so an attack on a
 /// granule's first samples is judged against what preceded it.
 #[must_use]
-pub fn attack_in(pcm: &[f32]) -> bool {
-    const BLOCK: usize = 64;
-    const LANES: usize = 8;
+pub fn attacks_in(pcm: &[f32]) -> [bool; 3] {
     const RATIO: f32 = 10.0;
     /// Mean square of the differenced signal below which nothing is judged an
     /// attack, about -70 dB of full scale.
     const QUIET: f32 = 1e-7;
-    const MOST: usize = (ATTACK_HISTORY + crate::frame::GRANULE_LINES) / BLOCK;
-    const ROOM: usize = MOST.div_ceil(LANES) * LANES;
-    let blocks = (pcm.len() / BLOCK).min(MOST);
-    if blocks == 0 {
-        return false;
+    const BEFORE: usize = ATTACK_HISTORY / ATTACK_BLOCK;
+    const EACH: usize = crate::frame::GRANULE_LINES / ATTACK_BLOCK;
+    let mut energy = [0f32; BEFORE + 3 * EACH];
+    let mut blocks = 0;
+    for (e, start) in energy.iter_mut().zip((0..).step_by(ATTACK_BLOCK)) {
+        // The block, and the sample before it.
+        let Some(block) = pcm.get(start..).and_then(|p| p.first_chunk()) else {
+            break;
+        };
+        *e = differenced_energy(block);
+        blocks += 1;
     }
-    // squares[0] stays zero: the first sample has none before it.
-    let mut squares = [0f32; ROOM * BLOCK];
-    for (s, d) in squares[1..blocks * BLOCK].iter_mut().zip(pcm.windows(2)) {
-        *s = (d[1] - d[0]) * (d[1] - d[0]);
-    }
-    // Each block's sum in its own order, eight blocks side by side.
-    let mut energy = [0f32; ROOM];
-    for (sums, group) in energy
-        .chunks_exact_mut(LANES)
-        .zip(squares.chunks_exact(LANES * BLOCK))
-    {
-        let mut acc = [0f32; LANES];
-        for i in 0..BLOCK {
-            for (k, a) in acc.iter_mut().enumerate() {
-                *a += group[k * BLOCK + i];
-            }
-        }
-        for (e, a) in sums.iter_mut().zip(acc) {
-            *e = a / BLOCK as f32;
-        }
-    }
-    let before = ATTACK_HISTORY / BLOCK;
-    (before..blocks).any(|k| {
-        let mean = energy[k - before..k].iter().sum::<f32>() / before as f32;
-        energy[k] > QUIET && energy[k] > RATIO * mean
+    std::array::from_fn(|granule| {
+        let first = BEFORE + granule * EACH;
+        (first..(first + EACH).min(blocks)).any(|k| {
+            let mean = energy[k - BEFORE..k].iter().sum::<f32>() / BEFORE as f32;
+            energy[k] > QUIET && energy[k] > RATIO * mean
+        })
     })
+}
+
+/// Mean square of the first difference of a block, which `samples` holds after
+/// one sample more. Every eighth square goes to one sum, so that the compiler
+/// adds them side by side, in the same order on every platform.
+#[inline]
+fn differenced_energy(samples: &[f32; ATTACK_BLOCK + 1]) -> f32 {
+    let mut sums = [0f32; 8];
+    let (now, before) = (&samples[1..], &samples[..ATTACK_BLOCK]);
+    for (now, before) in now.chunks_exact(8).zip(before.chunks_exact(8)) {
+        for ((sum, n), b) in sums.iter_mut().zip(now).zip(before) {
+            *sum += (n - b) * (n - b);
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = sums;
+    (((a + b) + (c + d)) + ((e + f) + (g + h))) / ATTACK_BLOCK as f32
 }
 
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
@@ -444,62 +447,84 @@ mod tests {
         (x as f32 / (1u32 << 24) as f32 - 0.5) * 2e-3
     }
 
-    /// One block summed after another: the oracle for `attack_in`.
-    fn attack_in_serial(pcm: &[f32]) -> bool {
-        const BLOCK: usize = 64;
-        const RATIO: f32 = 10.0;
-        /// Mean square of the differenced signal below which nothing is judged an
-        /// attack, about -70 dB of full scale.
-        const QUIET: f32 = 1e-7;
-        const MOST: usize = (ATTACK_HISTORY + crate::frame::GRANULE_LINES) / BLOCK;
-        let blocks = (pcm.len() / BLOCK).min(MOST);
-        let mut energy = [0f32; MOST];
-        for (k, e) in energy.iter_mut().enumerate().take(blocks) {
-            let from = (k * BLOCK).max(1);
-            *e = pcm[from - 1..(k + 1) * BLOCK]
-                .windows(2)
-                .map(|d| (d[1] - d[0]) * (d[1] - d[0]))
-                .sum::<f32>()
-                / BLOCK as f32;
-        }
-        let before = ATTACK_HISTORY / BLOCK;
-        (before..blocks).any(|k| {
-            let mean = energy[k - before..k].iter().sum::<f32>() / before as f32;
-            energy[k] > QUIET && energy[k] > RATIO * mean
-        })
+    /// The verdict on one stretch alone.
+    fn attack_in(pcm: &[f32]) -> bool {
+        // Starting from its own first sample, so its first difference is 0.
+        let mut from = pcm.first().map_or(vec![], |&first| vec![first]);
+        from.extend_from_slice(pcm);
+        attacks_in(&from)[0]
     }
 
-    /// Eight blocks summed side by side decide as one after another do, on levels
-    /// around both thresholds, short stretches and samples that are not numbers.
+    /// Block by block in double precision, `None` too near a threshold for single
+    /// precision to tell.
+    fn attack_in_reference(pcm: &[f32]) -> Option<bool> {
+        let energy: Vec<f64> = (0..(pcm.len() / 64).min(14))
+            .map(|k| {
+                pcm[(k * 64).max(1) - 1..(k + 1) * 64]
+                    .windows(2)
+                    .map(|d| (f64::from(d[1]) - f64::from(d[0])).powi(2))
+                    .sum::<f64>()
+                    / 64.0
+            })
+            .collect();
+        let mut hit = false;
+        for k in 5..energy.len() {
+            let over = 10.0 * energy[k - 5..k].iter().sum::<f64>() / 5.0;
+            for threshold in [over, 1e-7] {
+                if (energy[k] - threshold).abs() <= 1e-4 * threshold {
+                    return None;
+                }
+            }
+            hit |= energy[k] > over && energy[k] > 1e-7;
+        }
+        Some(hit)
+    }
+
+    /// The verdicts are those of the definition, on levels around both thresholds
+    /// and short stretches, and each granule's is that of its stretch alone.
     #[test]
-    fn attack_in_matches_the_serial_sums() {
+    fn attacks_are_found_where_the_definition_has_them() {
         let mut st = 0x1357_9BDFu32;
         let mut rng = || {
             st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (st >> 8) as f32 / (1u32 << 24) as f32
         };
-        let mut found = [0usize; 2];
+        let mut found = [[0usize; 2]; 3];
         for trial in 0..if cfg!(miri) { 20 } else { 6000usize } {
-            let n = if trial % 5 == 0 {
-                (rng() * 1000.0) as usize
+            let most = ATTACK_HISTORY + 3 * crate::frame::GRANULE_LINES;
+            let n = 1 + if trial % 5 == 0 {
+                (rng() * most as f32) as usize
             } else {
-                ATTACK_HISTORY + crate::frame::GRANULE_LINES
+                most
             };
             let low = 10f32.powf(-4.5 + 3.0 * rng());
             let step = 1.0 + 6.0 * rng();
-            let at = (rng() * 900.0) as usize;
+            let at = (rng() * most as f32) as usize;
             let mut pcm: Vec<f32> = (0..n)
                 .map(|i| (rng() - 0.5) * if i < at { low } else { low * step })
                 .collect();
-            if trial % 97 == 0 && n > 0 {
-                pcm[(rng() * n as f32) as usize % n] = [f32::NAN, f32::INFINITY, 1e30][trial % 3];
+            // The sample before each stretch, so that its first difference is 0.
+            for start in [0, 576, 1152] {
+                if start + 1 < n {
+                    pcm[start + 1] = pcm[start];
+                }
             }
-            let hit = attack_in(&pcm);
-            assert_eq!(hit, attack_in_serial(&pcm), "trial {trial}");
-            found[usize::from(hit)] += 1;
+            let hits = attacks_in(&pcm);
+            for (granule, hit) in hits.into_iter().enumerate() {
+                let alone = pcm.get(1 + granule * 576..).unwrap_or(&[]);
+                let alone = &alone[..alone.len().min(896)];
+                assert_eq!(hit, attack_in(alone), "trial {trial}, granule {granule}");
+                if let Some(want) = attack_in_reference(alone) {
+                    assert_eq!(hit, want, "trial {trial}, granule {granule}");
+                    found[granule][usize::from(hit)] += 1;
+                }
+            }
+            // Samples that are not numbers are judged, not trusted.
+            pcm[(rng() * n as f32) as usize % n] = [f32::NAN, f32::INFINITY, 1e30][trial % 3];
+            let _ = attacks_in(&pcm);
         }
         assert!(
-            found[0] > 0 && found[1] > 0,
+            cfg!(miri) || found.iter().flatten().all(|&n| n > 100),
             "one-sided material: {found:?}"
         );
     }
