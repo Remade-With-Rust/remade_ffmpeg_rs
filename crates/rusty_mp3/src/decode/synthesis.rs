@@ -1015,14 +1015,17 @@ pub(crate) fn polyphase_stereo_into(
         unsafe { polyphase_stereo_avx(time, fifo, head, out) };
         return;
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     if simd {
         super::prof::kernel_tally(&super::prof::K_SYNTH_SIMD, 2 * SUBBAND_LINES as u64);
-        // SAFETY: `simd128` is a compile-time feature here; `head` is a multiple of 64.
-        unsafe { polyphase_stereo_wasm(time, fifo, head, out) };
+        // SAFETY: `use_simd()` means NEON or simd128 here; `head` is a multiple of 64.
+        unsafe { polyphase_stereo_batched(time, fifo, head, out) };
         return;
     }
-    // Elsewhere: two mono passes and an interleave (NEON keeps its kernels).
+    // Elsewhere: two mono passes and an interleave.
     let [f0, f1] = fifo;
     let (mut a, mut b) = ([0f32; GRANULE_LINES], [0f32; GRANULE_LINES]);
     polyphase_into(time[0], f0, head, as_uninit(&mut a));
@@ -1033,20 +1036,33 @@ pub(crate) fn polyphase_stereo_into(
     }
 }
 
-/// The wasm `simd128` body of [`polyphase_stereo`]: per channel the passes of
-/// [`polyphase_batched`], with both channels windowed together in
-/// [`window2_wasm`], which loads each window row once for the two channels and
+/// The NEON and wasm `simd128` body of [`polyphase_stereo`]: per channel the
+/// passes of [`polyphase_batched`], with both channels windowed together in
+/// [`window2_neon`], which loads each window row once for the two channels and
 /// writes the interleaved PCM itself.
 ///
 /// # Safety
-/// `simd128` is a compile-time feature here; `head` must be a multiple of 64.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn polyphase_stereo_wasm(
+/// The arch's SIMD must be available; `head` must be a multiple of 64.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+unsafe fn polyphase_stereo_batched(
     time: [&[f32; GRANULE_LINES]; 2],
     fifo: [&mut [f32; 1024]; 2],
     mut head: usize,
     out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    use self::{
+        expand_g_neon as expand, matrixing1_neon as matrixing1, matrixing4_neon as matrixing4,
+        window2_neon as window2,
+    };
+    #[cfg(target_arch = "wasm32")]
+    use self::{
+        expand_g_wasm as expand, matrixing1_wasm as matrixing1, matrixing4_wasm as matrixing4,
+        window2_wasm as window2,
+    };
     let d = &SYNTH_D;
     let [f0, f1] = fifo;
     let mut step = |v: usize, g0: &[f32; 32], g1: &[f32; 32]| {
@@ -1055,21 +1071,21 @@ unsafe fn polyphase_stereo_wasm(
             let slot: &mut [f32; 64] = (&mut f[head..head + 64])
                 .try_into()
                 .expect("head is a multiple of 64 below 1024");
-            // SAFETY: `simd128` is a compile-time feature here.
-            unsafe { expand_g_wasm(g, slot) };
+            // SAFETY: this fn's contract.
+            unsafe { expand(g, slot) };
         }
         let o: &mut [MaybeUninit<f32>; 64] = out[v * 64..]
             .first_chunk_mut()
             .expect("granule is 18 blocks of 64");
         // SAFETY: `head` is a multiple of 64.
-        unsafe { window2_wasm([&*f0, &*f1], d, head, o) };
+        unsafe { window2([&*f0, &*f1], d, head, o) };
     };
     let (mut g0, mut g1) = ([[0f32; 32]; 4], [[0f32; 32]; 4]);
     for from in (0..16).step_by(4) {
         // SAFETY: `from + 4 <= 16`.
         unsafe {
-            matrixing4_wasm(time[0], from, &mut g0);
-            matrixing4_wasm(time[1], from, &mut g1);
+            matrixing4(time[0], from, &mut g0);
+            matrixing4(time[1], from, &mut g1);
         }
         for j in 0..4 {
             step(from + j, &g0[j], &g1[j]);
@@ -1078,10 +1094,63 @@ unsafe fn polyphase_stereo_wasm(
     for v in 16..SUBBAND_LINES {
         // SAFETY: `v < 18`.
         unsafe {
-            matrixing1_wasm(time[0], v, &mut g0[0]);
-            matrixing1_wasm(time[1], v, &mut g1[0]);
+            matrixing1(time[0], v, &mut g0[0]);
+            matrixing1(time[1], v, &mut g1[0]);
         }
         step(v, &g0[0], &g1[0]);
+    }
+}
+
+/// [`window_neon`] for two channels at once, into interleaved PCM
+/// (`out[2 * j + ch]`). Each output sums the same products in the same order as
+/// [`window_neon`]; the window rows are loaded once for both channels, the 32
+/// outputs run as two halves of four vectors per channel, and `vst2q_f32`
+/// stores each pair of vectors interleaved.
+///
+/// # Safety
+/// NEON is baseline on AArch64; `head` is masked inside.
+#[cfg(target_arch = "aarch64")]
+unsafe fn window2_neon(
+    fifo: [&[f32; 1024]; 2],
+    d: &[f32; 512],
+    head: usize,
+    out: &mut [MaybeUninit<f32>; 64],
+) {
+    use std::arch::aarch64::*;
+    let head = head & !63;
+    let [f0, f1] = fifo;
+    for half in 0..2 {
+        // SAFETY: a register constant.
+        #[allow(unused_unsafe)]
+        let z = unsafe { vdupq_n_f32(0.0) };
+        let (mut l, mut r) = ([z; 4], [z; 4]);
+        for i in 0..8 {
+            let a = (head + i * 128) & 0x3C0;
+            let b = (head + i * 128 + 96) & 1023;
+            for q in 0..4 {
+                let v = half * 16 + q * 4;
+                // SAFETY: as in `window_neon`: `a <= 960` and `b <= 992` with
+                // `v + 4 <= 32`, and the `d` offsets end by 512.
+                unsafe {
+                    let da = vld1q_f32(d.as_ptr().add(i * 64 + v));
+                    let db = vld1q_f32(d.as_ptr().add(i * 64 + 32 + v));
+                    l[q] = vaddq_f32(l[q], vmulq_f32(vld1q_f32(f0.as_ptr().add(a + v)), da));
+                    r[q] = vaddq_f32(r[q], vmulq_f32(vld1q_f32(f1.as_ptr().add(a + v)), da));
+                    l[q] = vaddq_f32(l[q], vmulq_f32(vld1q_f32(f0.as_ptr().add(b + v)), db));
+                    r[q] = vaddq_f32(r[q], vmulq_f32(vld1q_f32(f1.as_ptr().add(b + v)), db));
+                }
+            }
+        }
+        for q in 0..4 {
+            let at = 2 * (half * 16 + q * 4);
+            // SAFETY: `at + 8 <= 64`.
+            unsafe {
+                vst2q_f32(
+                    out.as_mut_ptr().cast::<f32>().add(at),
+                    float32x4x2_t(l[q], r[q]),
+                )
+            };
+        }
     }
 }
 
@@ -1718,12 +1787,15 @@ mod tests {
         }
     }
 
-    /// The `simd128` stereo synthesis against two scalar mono passes on hostile
+    /// The NEON / `simd128` stereo synthesis against two scalar mono passes on hostile
     /// inputs, carried over consecutive granules from every starting `head`: the
     /// interleaved PCM and both FIFOs, bit for bit.
     #[test]
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    fn polyphase_stereo_wasm_matches_scalar() {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    fn polyphase_stereo_batched_matches_scalar() {
         for seed in 0..64u32 {
             let mut fa = [[0f32; 1024]; 2];
             let mut fb = [[0f32; 1024]; 2];
@@ -1734,9 +1806,9 @@ mod tests {
                 });
                 let mut got = [0f32; 2 * GRANULE_LINES];
                 let [g0, g1] = &mut fa;
-                // SAFETY: `simd128` is a compile-time feature here; `head` is a multiple of 64.
+                // SAFETY: this arch's SIMD is a compile-time baseline; `head` is a multiple of 64.
                 unsafe {
-                    super::polyphase_stereo_wasm(
+                    super::polyphase_stereo_batched(
                         [&t[0], &t[1]],
                         [g0, g1],
                         head,
