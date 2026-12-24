@@ -333,6 +333,41 @@ pub(crate) fn decide_block_types_pair(
     (types, new_prev)
 }
 
+/// The window type of each granule of an MPEG-1 frame, from the type of the
+/// granule before and whether an attack lies in the stretch of each of this
+/// frame's granules and of the next frame's first (`attacks[2]`, as much of
+/// that stretch as this frame holds).
+///
+/// Seeing a granule ahead is what lets the granule before an attack be a start
+/// window, so that the attack falls in short windows and not in the long rise
+/// of a start window. A start window is always followed by short ones and short
+/// ones by a stop window or more short ones, the sequences ISO/IEC 11172-3
+/// (2.4.2.7, `block_type`) allows. An attack with no start window before it,
+/// one in the part of the next frame's stretch this frame does not hold, makes
+/// its granule a start window and the next a short one.
+pub(crate) fn plan_block_types(prev: BlockType, attacks: [bool; 3]) -> ([BlockType; 2], BlockType) {
+    let mut types = [BlockType::Long; 2];
+    let mut last = prev;
+    for g in 0..2 {
+        let short_run = matches!(last, BlockType::Short);
+        types[g] = if matches!(last, BlockType::Start) || (attacks[g] && short_run) {
+            BlockType::Short
+        } else if attacks[g + 1] || attacks[g] {
+            if short_run {
+                BlockType::Short
+            } else {
+                BlockType::Start
+            }
+        } else if short_run {
+            BlockType::Stop
+        } else {
+            BlockType::Long
+        };
+        last = types[g];
+    }
+    (types, last)
+}
+
 /// Map the LONG-block masking thresholds onto the short-block band grid.
 ///
 /// The psychoacoustic model only produces long-band thresholds (its
@@ -476,6 +511,47 @@ mod tests {
     use crate::decode::scalefactors::ScaleFactors;
     use crate::frame::ChannelMode;
     use crate::header::MpegVersion;
+
+    /// Every planned sequence is one the windows allow, and an attack in the
+    /// next frame's first granule makes this frame's second a start window.
+    #[test]
+    fn planned_block_types_are_legal_and_start_ahead_of_the_attack() {
+        use BlockType::{Long, Short, Start, Stop};
+        let legal = |a: BlockType, b: BlockType| match a {
+            Long | Stop => matches!(b, Long | Start),
+            Start => b == Short,
+            Short => matches!(b, Short | Stop),
+        };
+        let mut st = 7u32;
+        let mut prev = Long;
+        for _ in 0..20_000 {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let attacks = [
+                st >> 29 & 1 == 1 && st % 4 == 0,
+                st >> 30 & 1 == 1,
+                st >> 31 == 1,
+            ];
+            let (types, last) = plan_block_types(prev, attacks);
+            assert!(
+                legal(prev, types[0]) && legal(types[0], types[1]),
+                "{prev:?} {types:?}"
+            );
+            assert_eq!(last, types[1]);
+            prev = last;
+        }
+        assert_eq!(
+            plan_block_types(Long, [false, false, true]).0,
+            [Long, Start]
+        );
+        assert_eq!(
+            plan_block_types(Start, [true, false, false]).0,
+            [Short, Stop]
+        );
+        assert_eq!(
+            plan_block_types(Long, [false, true, false]).0,
+            [Start, Short]
+        );
+    }
 
     fn hdr() -> FrameHeader {
         FrameHeader {
