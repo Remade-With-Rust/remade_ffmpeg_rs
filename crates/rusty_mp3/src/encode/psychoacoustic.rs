@@ -262,6 +262,57 @@ pub fn detect_attack(pcm: &[f32]) -> bool {
     false
 }
 
+/// How far before a granule's first sample the stretch starts whose attacks
+/// call for that granule's short blocks; the stretch is a granule long.
+///
+/// The lapped transform of a granule is centred some 240 samples before its
+/// first sample, the delay of the analysis filterbank, and its three short
+/// windows reach from 608 samples before the granule to 160 after it
+/// (ISO/IEC 11172-3, 2.4.3.4.10 gives the windows). The start window before
+/// them falls to zero over the first 192 of those samples, and anything there
+/// is also spread over that window's long rise. From 416 before the granule to
+/// 160 after it, an attack is in short windows only.
+pub const ATTACK_LEAD: usize = 416;
+/// Length of the stretch [`attack_in`] reads before the samples it judges.
+pub const ATTACK_HISTORY: usize = 320;
+
+/// Whether the samples of `pcm` after the first [`ATTACK_HISTORY`], up to a
+/// granule of them, hold an attack: a 64-sample block whose high-passed energy
+/// is ten times the mean of the five blocks before it, and loud enough to
+/// matter.
+///
+/// After the block-switching detector of 3GPP TS 26.403 (5.4.1): attacks are
+/// judged on a high-passed signal, so that low-frequency energy, which a long
+/// window codes well, neither hides a click nor raises a false one, and against
+/// the energy that came before, not a fixed level. The high-pass here is the
+/// first difference, `x[n] - x[n-1]`, which leaves the bands where pre-echo is
+/// heard. The history reaches into the granule before, so an attack on a
+/// granule's first samples is judged against what preceded it.
+#[must_use]
+pub fn attack_in(pcm: &[f32]) -> bool {
+    const BLOCK: usize = 64;
+    const RATIO: f32 = 10.0;
+    /// Mean square of the differenced signal below which nothing is judged an
+    /// attack, about -70 dB of full scale.
+    const QUIET: f32 = 1e-7;
+    const MOST: usize = (ATTACK_HISTORY + crate::frame::GRANULE_LINES) / BLOCK;
+    let blocks = (pcm.len() / BLOCK).min(MOST);
+    let mut energy = [0f32; MOST];
+    for (k, e) in energy.iter_mut().enumerate().take(blocks) {
+        let from = (k * BLOCK).max(1);
+        *e = pcm[from - 1..(k + 1) * BLOCK]
+            .windows(2)
+            .map(|d| (d[1] - d[0]) * (d[1] - d[0]))
+            .sum::<f32>()
+            / BLOCK as f32;
+    }
+    let before = ATTACK_HISTORY / BLOCK;
+    (before..blocks).any(|k| {
+        let mean = energy[k - before..k].iter().sum::<f32>() / before as f32;
+        energy[k] > QUIET && energy[k] > RATIO * mean
+    })
+}
+
 /// Run the psychoacoustic model over one granule of PCM at `sample_rate`.
 pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
     let sfb = tables::sfb_long_offsets(sample_rate);
@@ -364,6 +415,54 @@ pub fn analyze(pcm: &[f32], sample_rate: u32) -> PsyResult {
 
 #[cfg(test)]
 mod tests {
+
+    fn stretch(f: impl Fn(usize) -> f32) -> Vec<f32> {
+        (0..ATTACK_HISTORY + crate::frame::GRANULE_LINES)
+            .map(f)
+            .collect()
+    }
+
+    fn hiss(i: usize) -> f32 {
+        let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+        (x as f32 / (1u32 << 24) as f32 - 0.5) * 2e-3
+    }
+
+    /// A click on the first sample judged is an attack: the history before it
+    /// comes from the granule before, where the old detector had none.
+    #[test]
+    fn an_attack_on_the_first_sample_judged_is_found() {
+        let click = stretch(|i| {
+            hiss(i)
+                + if (ATTACK_HISTORY..ATTACK_HISTORY + 40).contains(&i) {
+                    0.5
+                } else {
+                    0.0
+                }
+        });
+        assert!(attack_in(&click));
+        assert!(!detect_attack(&click[ATTACK_HISTORY..]));
+        assert!(!attack_in(&stretch(hiss)));
+    }
+
+    /// Steady tones, loud or low, are not attacks; a step up in a tone is.
+    #[test]
+    fn steady_tones_are_not_attacks_and_steps_are() {
+        let tone = |hz: f32, i: usize| (std::f32::consts::TAU * hz * i as f32 / 44_100.0).sin();
+        assert!(!attack_in(&stretch(|i| 0.8 * tone(1000.0, i))));
+        assert!(!attack_in(&stretch(|i| 0.9 * tone(50.0, i) + hiss(i))));
+        let step = |hz: f32| {
+            stretch(
+                move |i| if i < ATTACK_HISTORY + 200 { 0.02 } else { 0.6 } * tone(hz, i) + hiss(i),
+            )
+        };
+        assert!(attack_in(&step(6000.0)));
+        // Below the floor nothing counts, however sharp.
+        assert!(!attack_in(&stretch(|i| if i == ATTACK_HISTORY + 300 {
+            1e-4
+        } else {
+            0.0
+        })));
+    }
 
     /// The band-model cache must not grow with rate changes: one model per MPEG
     /// rate, the SAME allocation however often the rate alternates and from any
