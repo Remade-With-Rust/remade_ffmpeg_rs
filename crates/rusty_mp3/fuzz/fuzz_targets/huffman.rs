@@ -13,10 +13,10 @@ fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {
         return;
     }
-    let Ok(h) = FrameHeader::parse([0xFF, data[0] | 0xE0, data[1], data[2]]) else {
+    let Ok(h) = FrameHeader::parse([0xFF, data[1] | 0xE0, data[2], data[3]]) else {
         return;
     };
-    let rest = &data[3..];
+    let rest = &data[4..];
     let si_len = h.side_info_len().min(rest.len());
     let (si_bytes, main) = rest.split_at(si_len);
     let Ok(si) = sideinfo::parse(&h, si_bytes) else {
