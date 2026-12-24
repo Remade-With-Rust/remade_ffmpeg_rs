@@ -38,6 +38,9 @@ The two obligations, and how each is discharged:
 | `src/decode/imdct.rs` | `imdct36_avx`, `imdct36_neon`, `imdct36_simd`, `hybrid_avx` | `cos36_t: [[f32; 24]; 18]`, `lines` via `first_chunk::<18>`, `out: [f32; 24]` | `imdct_simd_matches_scalar` |
 | `src/decode/synthesis.rs` | `matrixing_avx/_neon/_simd`, `window_avx/_neon/_simd`, `polyphase_avx` | `half_dct_t: [[f32; 32]; 16]`, `s: [f32; 32]`, `fifo: [f32; 1024]`, `d: [f32; 512]`, `out: [f32; 32]` | `matrixing_simd_matches_scalar`, `window_simd_matches_scalar` (every legal `head`) |
 | `src/decode/synthesis.rs` | `polyphase_stereo_avx`, `matrixing2_avx`, `window2_avx` | as above per channel, `out: [MaybeUninit<f32>; 64]` per pass | `polyphase_stereo_matches_two_mono_passes` |
+| `src/decode/synthesis.rs` | `matrixing4_neon/_wasm`, `matrixing1_neon/_wasm`, `expand_g_neon/_wasm`, `window_wasm`, `polyphase_batched` | `time: [f32; 576]`, `g: [f32; 32]` or four of them, `slot: [f32; 64]`, `fifo: [f32; 1024]`, `d: [f32; 512]` | `matrixing4_matches_scalar`, `matrixing1_matches_scalar`, `expand_g_batched_matches_scalar`, `window_simd_matches_scalar_hostile`, `polyphase_batched_matches_scalar` |
+| `src/decode/synthesis.rs` | `polyphase_stereo_batched`, `window2_neon/_wasm` | as above per channel, `out: [MaybeUninit<f32>; 64]` per pass | `polyphase_stereo_batched_matches_scalar` |
+| `src/decode/imdct.rs` | `imdct36_wasm`, `long_subband_wasm`, `silent` (`simd128`) | `lines, overlap, out: [f32; 18]`, `win: [f32; 36]`, `cos36_t_avx: [[f32; 24]; 18]` | `imdct_simd_matches_scalar`, `hybrid_matches_reference_hostile` |
 | `src/encode/huffman.rs` | `pair_cells` (SSE2, baseline on x86_64, so no detection) | `lines: [i32; 16]`, `cells: [u8; 8]` | `pair_cells_matches_scalar` (`i32::MIN`/`MAX` included) |
 | `src/lib.rs` | `within_output_bound_avx` (no intrinsics: the safe loop compiled for AVX) | a slice, iterated | the same source as the scalar path |
 | `src/encode/filterbank.rs` | `fold_avx/_neon/_simd`, `matrix_avx/_neon/_simd` | `c, fifo: [f32; 512]`, `matrix_t: [[f32; 32]; 32]`, `y: [f32; 64]` folded to `[f32; 32]` | `fold_simd_matches_scalar` (every legal `head`), `matrix_simd_matches_scalar` |
@@ -45,6 +48,8 @@ The two obligations, and how each is discharged:
 | `src/encode/quantize.rs` | `error_sum_avx` | `freq`, `xrp` by `chunks_exact(4)`, `levels: [f64; 8207]` by checked index | `error_sum_avx_matches_scalar` |
 | `src/encode/masking.rs` | `judge_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_change_nothing` |
 | `src/encode/huffman.rs` | `select_avx2`, `resplit_avx2`, `select_split_avx2` (no intrinsics of their own: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_choose_the_same_tables` |
+| `src/encode/huffman.rs` | `rows_avx2`, `next_band_avx2`, `cheapest_avx2`, `least_avx2` (integer lanes; reached through `Sums<true>`, which only the three functions above use) | whole `[u16; 16]` rows by reference; cell index is a `u8` into 256 rows | `wide_sums_match_the_plain_ones` |
+| `src/encode/psychoacoustic.rs` | `attacks_in_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `attacks_are_found_where_the_definition_has_them` |
 | `src/encode/mdct.rs` | `transform_avx` (no intrinsics: the safe code compiled for AVX) | arrays, bounds-checked | `wider_lanes_change_nothing` |
 | `src/encode/quantize.rs` | `three_quarter_powers_avx` (no intrinsics: the safe loop compiled for AVX) | `freq: [f32; 576]`, `p: [f64; 576]`, iterated | `xrpow_path_matches_powf_reference` |
 

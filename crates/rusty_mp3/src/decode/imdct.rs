@@ -363,6 +363,106 @@ unsafe fn long_subband_avx(
     }
 }
 
+/// wasm `simd128` twin of [`long_subband_avx`]: the same lane order
+/// ([`IMDCT_N_AVX`]), the same operations in the same order, four lanes wide.
+/// Five accumulators cover the 18 outputs (the AVX order packs `n = 8` and
+/// `n = 26` into the fifth), where [`imdct36_wasm`] runs six over the padded 24.
+/// The scalar mirror, window and overlap-add tail it replaces cost more on wasm
+/// than the dot products. Pinned by `hybrid_matches_reference_bitwise` and
+/// `hybrid_matches_reference_hostile`.
+///
+/// # Safety
+/// `simd128` is a compile-time feature here; every access is inside a
+/// fixed-size array.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn long_subband_wasm(
+    lines: &[f32; 18],
+    win: &[f32; 36],
+    overlap: &mut [f32; 18],
+    out: &mut [f32; 18],
+    odd: bool,
+) {
+    use std::arch::wasm32::*;
+    let ct = cos36_t_avx();
+    // SAFETY: `ct` rows are 24 floats and the loads read lanes 0..20; `win` is
+    // 36 and the loads start at 0, 4, 10, 14, 18, 22, 28 and 32; `overlap` and
+    // `out` are 18 and the four-float spans start at 0, 4, 10 and 14.
+    unsafe {
+        let z = f32x4_splat(0.0);
+        let (mut a0, mut a1, mut b0, mut b1, mut c) = (z, z, z, z, z);
+        for (k, row) in ct.iter().enumerate() {
+            let x = f32x4_splat(lines[k]);
+            let r = row.as_ptr();
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(r.cast()), x));
+            a1 = f32x4_add(a1, f32x4_mul(v128_load(r.add(4).cast()), x));
+            b0 = f32x4_add(b0, f32x4_mul(v128_load(r.add(8).cast()), x));
+            b1 = f32x4_add(b1, f32x4_mul(v128_load(r.add(12).cast()), x));
+            c = f32x4_add(c, f32x4_mul(v128_load(r.add(16).cast()), x));
+        }
+        let acc8 = f32x4_extract_lane::<0>(c);
+        let acc26 = f32x4_extract_lane::<1>(c);
+        let rev = |x: v128| i32x4_shuffle::<3, 2, 1, 0>(x, x);
+        let w = win.as_ptr();
+        let ld = |p: *const f32| v128_load(p.cast());
+        let s0 = f32x4_mul(a0, ld(w));
+        let s1 = f32x4_mul(a1, ld(w.add(4)));
+        let s2 = f32x4_mul(f32x4_neg(rev(a1)), ld(w.add(10)));
+        let s3 = f32x4_mul(f32x4_neg(rev(a0)), ld(w.add(14)));
+        let s8 = acc8 * win[8];
+        let s9 = -acc8 * win[9];
+        let t0 = f32x4_mul(b0, ld(w.add(18)));
+        let t1 = f32x4_mul(b1, ld(w.add(22)));
+        let t2 = f32x4_mul(rev(b1), ld(w.add(28)));
+        let t3 = f32x4_mul(rev(b0), ld(w.add(32)));
+        let t8 = acc26 * win[26];
+        let t9 = acc26 * win[27];
+        let ov = overlap.as_mut_ptr();
+        let o = out.as_mut_ptr();
+        let mut q0 = f32x4_add(s0, ld(ov));
+        let mut q1 = f32x4_add(s1, ld(ov.add(4)));
+        let mut q2 = f32x4_add(s2, ld(ov.add(10)));
+        let mut q3 = f32x4_add(s3, ld(ov.add(14)));
+        let o8 = s8 + overlap[8];
+        let mut o9 = s9 + overlap[9];
+        if odd {
+            let m = f32x4(0.0, -0.0, 0.0, -0.0);
+            q0 = v128_xor(q0, m);
+            q1 = v128_xor(q1, m);
+            q2 = v128_xor(q2, m);
+            q3 = v128_xor(q3, m);
+            o9 = -o9;
+        }
+        v128_store(o.cast(), q0);
+        v128_store(o.add(4).cast(), q1);
+        v128_store(o.add(10).cast(), q2);
+        v128_store(o.add(14).cast(), q3);
+        out[8] = o8;
+        out[9] = o9;
+        v128_store(ov.cast(), t0);
+        v128_store(ov.add(4).cast(), t1);
+        v128_store(ov.add(10).cast(), t2);
+        v128_store(ov.add(14).cast(), t3);
+        overlap[8] = t8;
+        overlap[9] = t9;
+    }
+}
+
+/// Whether every line of a subband is `±0.0`.
+#[inline]
+fn silent(l: &[f32; SUBBAND_LINES]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        let z = f32x4_splat(0.0);
+        // SAFETY: four-float loads at 0, 4, 8 and 12 inside the 18.
+        let ne = |at: usize| f32x4_ne(unsafe { v128_load(l.as_ptr().add(at).cast()) }, z);
+        let any = v128_or(v128_or(ne(0), ne(4)), v128_or(ne(8), ne(12)));
+        !v128_any_true(any) && l[16] == 0.0 && l[17] == 0.0
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    l.iter().all(|&x| x == 0.0)
+}
+
 /// Raw SIMD availability, for the oracle tests (they must run the kernel whatever
 /// `MP3_ISA` says). The shipping path asks [`super::isa::use_simd`].
 #[cfg(test)]
@@ -510,7 +610,7 @@ fn hybrid_impl(
             // (pinned by `hybrid_matches_reference_bitwise`, whose granules carry
             // silent subbands of both zero signs). Encoders low-pass, so the top
             // subbands are silent in nearly every long granule.
-            if lines[base..base + SUBBAND_LINES].iter().all(|&x| x == 0.0) {
+            if silent(lines[base..].first_chunk().expect("18 lines")) {
                 samp[9..18].fill(-0.0);
             } else {
                 // **D3** — half the dot products are free. The kernel has two exact
@@ -538,6 +638,18 @@ fn hybrid_impl(
                         (&mut out[base..base + 18]).try_into().expect("18 lines");
                     // SAFETY: `simd` came from `use_simd()`, which on x86_64 means AVX.
                     unsafe { long_subband_avx(l, &t.win[wt], ov, o, sb & 1 == 1) };
+                    continue;
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if simd {
+                    let l: &[f32; 18] = lines[base..base + 18].try_into().expect("18 lines");
+                    let ov: &mut [f32; 18] = (&mut overlap[base..base + 18])
+                        .try_into()
+                        .expect("18 lines");
+                    let o: &mut [f32; 18] =
+                        (&mut out[base..base + 18]).try_into().expect("18 lines");
+                    // SAFETY: `simd128` is a compile-time feature on this target.
+                    unsafe { long_subband_wasm(l, &t.win[wt], ov, o, sb & 1 == 1) };
                     continue;
                 }
                 let mut dp = [0f32; 24];
@@ -579,6 +691,32 @@ fn hybrid_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_sees_one_nonzero_line_in_every_lane() {
+        assert!(silent(&[0.0; SUBBAND_LINES]));
+        assert!(silent(&[-0.0; SUBBAND_LINES]));
+        let loud = [
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            -1e-30,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for at in 0..SUBBAND_LINES {
+            for &v in &loud {
+                let mut l = [0.0; SUBBAND_LINES];
+                l[at] = v;
+                assert!(!silent(&l), "line {at} = {v:e} read as silent");
+            }
+            let mut l = [0.0; SUBBAND_LINES];
+            l[at] = -0.0;
+            assert!(silent(&l), "line {at} = -0 read as loud");
+        }
+    }
 
     /// The pre-D15 hybrid IMDCT body, verbatim, on the scalar kernel (scalar
     /// mirror, window and overlap-add). The oracle `hybrid` is gated against
@@ -766,6 +904,66 @@ mod tests {
                             ov_a[i].to_bits(),
                             ov_b[i].to_bits(),
                             "overlap[{i}] simd={simd} {bt:?} mixed={mixed} granule {g}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The long-block arms against the verbatim pre-D15 body on lines and
+    /// overlaps a hostile stream can produce: signed zeros, denormals, the edges
+    /// of the finite range, infinities and NaN. Bit for bit, except that two
+    /// NaNs match whatever their payloads.
+    #[test]
+    fn hybrid_matches_reference_hostile() {
+        let mut st = 0x2545_F491u32;
+        let mut hostile = move || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let sign = if st & 1 == 0 { 1.0 } else { -1.0 };
+            match st % 24 {
+                0 => -0.0,
+                1 => 0.0,
+                2 => sign * f32::from_bits(st >> 9),
+                3 => sign * f32::MIN_POSITIVE,
+                4 => sign * 3.0e38,
+                5 => sign * f32::MAX,
+                6 => sign * f32::INFINITY,
+                7 => f32::NAN,
+                _ => f32::from_bits((st & 0x807f_ffff) | (((st >> 23) % 130 + 27) << 23)),
+            }
+        };
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        for simd in [true, false] {
+            if simd && !have_simd() {
+                continue;
+            }
+            for (bt, mixed) in [
+                (BlockType::Long, false),
+                (BlockType::Start, false),
+                (BlockType::Stop, false),
+                (BlockType::Start, true),
+            ] {
+                let gi = GranuleSideInfo {
+                    window_switching: bt != BlockType::Long,
+                    block_type: bt,
+                    mixed_block: mixed,
+                    ..Default::default()
+                };
+                for g in 0..64 {
+                    let mut ov_a: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let mut ov_b = ov_a;
+                    let lines: [f32; GRANULE_LINES] = std::array::from_fn(|_| hostile());
+                    let mut a = [f32::NAN; GRANULE_LINES];
+                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    let b = hybrid_reference(&gi, &lines, &mut ov_b);
+                    for i in 0..GRANULE_LINES {
+                        assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} granule {g}");
+                        assert!(
+                            same(ov_a[i], ov_b[i]),
+                            "overlap[{i}] simd={simd} {bt:?} granule {g}"
                         );
                     }
                 }

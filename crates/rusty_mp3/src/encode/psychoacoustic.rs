@@ -292,6 +292,28 @@ const ATTACK_BLOCK: usize = 64;
 /// granule's first samples is judged against what preceded it.
 #[must_use]
 pub fn attacks_in(pcm: &[f32]) -> [bool; 3] {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { attacks_in_avx2(pcm) };
+    }
+    attacks_in_any(pcm)
+}
+
+/// [`attacks_in_any`] compiled for AVX2: eight sums in one register, not two.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn attacks_in_avx2(pcm: &[f32]) -> [bool; 3] {
+    attacks_in_any(pcm)
+}
+
+/// [`attacks_in`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // compiled a second time in `attacks_in_avx2`
+#[inline(always)]
+fn attacks_in_any(pcm: &[f32]) -> [bool; 3] {
     const RATIO: f32 = 10.0;
     /// Mean square of the differenced signal below which nothing is judged an
     /// attack, about -70 dB of full scale.
@@ -320,7 +342,8 @@ pub fn attacks_in(pcm: &[f32]) -> [bool; 3] {
 /// Mean square of the first difference of a block, which `samples` holds after
 /// one sample more. Every eighth square goes to one sum, so that the compiler
 /// adds them side by side, in the same order on every platform.
-#[inline]
+#[allow(clippy::inline_always)] // part of `attacks_in_any`
+#[inline(always)]
 fn differenced_energy(samples: &[f32; ATTACK_BLOCK + 1]) -> f32 {
     let mut sums = [0f32; 8];
     let (now, before) = (&samples[1..], &samples[..ATTACK_BLOCK]);
@@ -510,6 +533,7 @@ mod tests {
                 }
             }
             let hits = attacks_in(&pcm);
+            assert_eq!(hits, attacks_in_any(&pcm), "trial {trial}");
             for (granule, hit) in hits.into_iter().enumerate() {
                 let alone = pcm.get(1 + granule * 576..).unwrap_or(&[]);
                 let alone = &alone[..alone.len().min(896)];
@@ -521,7 +545,7 @@ mod tests {
             }
             // Samples that are not numbers are judged, not trusted.
             pcm[(rng() * n as f32) as usize % n] = [f32::NAN, f32::INFINITY, 1e30][trial % 3];
-            let _ = attacks_in(&pcm);
+            assert_eq!(attacks_in(&pcm), attacks_in_any(&pcm), "trial {trial}");
         }
         assert!(
             cfg!(miri) || found.iter().flatten().all(|&n| n > 100),

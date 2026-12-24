@@ -274,13 +274,23 @@ const MAX_SF: u8 = 15;
 /// the whole `-q:a` ladder on the music corpus. The moment the slack refinement
 /// started shaping, it corrupted a granule on the first clip.
 #[inline]
-fn max_sf(b: usize) -> u8 {
+const fn max_sf(b: usize) -> u8 {
     if b < 11 {
         MAX_SF
     } else {
         7
     }
 }
+/// [`max_sf`] of each band that has a scalefactor.
+const MOST_SF: [i32; 21] = {
+    let mut most = [0; 21];
+    let mut b = 0;
+    while b < 21 {
+        most[b] = max_sf(b) as i32;
+        b += 1;
+    }
+    most
+};
 /// Outer distortion-loop iteration cap.
 const MAX_OUTER: usize = 24;
 
@@ -1449,23 +1459,26 @@ fn repeats(repeat: &Repeat, plan: &Plan) -> bool {
 fn plan_steps(want: &[i32; 21], used: &[bool; 21], floor: i32) -> Plan {
     let top = (0..21).filter(|&b| used[b]).map(|b| want[b]).max();
     let top = top.unwrap_or(255);
-    // A scalefactor is worth two gain steps, or four with `scalefac_scale`.
-    let plan = |unit: i32| {
-        let reach = (0..21).map(|b| want[b] + unit * i32::from(max_sf(b))).min();
-        let gain = top.min(reach.unwrap_or(top)).max(floor);
-        let sf: [u8; 22] = std::array::from_fn(|b| {
-            if b == 21 {
-                return 0;
-            }
-            let steps = ((gain - want[b]).max(0) + unit - 1) / unit;
-            steps.min(i32::from(max_sf(b))) as u8
-        });
+    // A scalefactor is worth two gain steps, or four with `scalefac_scale`: a shift
+    // of 1 or 2.
+    let plan = |shift: u32| {
+        let mut reach = i32::MAX;
+        for (&want, &most) in want.iter().zip(&MOST_SF) {
+            reach = reach.min(want + (most << shift));
+        }
+        let gain = top.min(reach).max(floor);
+        let mut sf = [0u8; 22];
+        for ((sf, &want), &most) in sf.iter_mut().zip(want).zip(&MOST_SF) {
+            // Rounded up, so that no band is coarser than it wants.
+            let steps = ((gain - want).max(0) + (1 << shift) - 1) >> shift;
+            *sf = steps.min(most) as u8;
+        }
         (gain, sf)
     };
-    let (mut gain, mut sf) = plan(2);
+    let (mut gain, mut sf) = plan(1);
     let mut doubled = false;
     if gain < top {
-        let wide = plan(4);
+        let wide = plan(2);
         if wide.0 > gain {
             (gain, sf) = wide;
             doubled = true;
