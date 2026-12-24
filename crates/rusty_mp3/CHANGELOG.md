@@ -9,6 +9,19 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Quality
+
+Encoder output changes. From ishubham21, as is everything else in this release.
+
+- **Cheapest split of the big-values region** (#362). Long granules priced one
+  fixed split into thirds; the encoder now prices all 128 the side info can
+  signal and takes the cheapest.
+- **Block switching that looks ahead** (#363). Attacks are judged on the samples a
+  granule's short windows really hold, against the energy before them, and the
+  granule before an attack becomes a start window in time. Less pre-echo.
+- **Granule 1 reuses granule 0's scalefactors** (#364) wherever a group of bands
+  repeats them (`scfsi`).
+
 ### Performance
 
 - **`encode_f32_parallel` runs VBR, CBR above 256 kbps and the MPEG-2/2.5
@@ -20,6 +33,15 @@ are in [`docs/history.md`](docs/history.md).
   the distance search's tries at 128 kbps stereo come to the same global gain
   and scalefactors as the try before; they reuse its bits instead of
   quantizing and costing the granule again. Byte-identical.
+- **Decoding skips the transform on silent subbands** (#365). A long block's
+  36-point IMDCT has a known answer when all its input lines are zero, so it is
+  written instead of computed. The scalar transforms, used on WebAssembly
+  without `simd128`, also keep their sums independent of each other.
+  Byte-identical on every target.
+
+### Testing
+
+- A `huffman` fuzz target for the entropy stage (#365), run by CI with the others.
 
 ## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
 

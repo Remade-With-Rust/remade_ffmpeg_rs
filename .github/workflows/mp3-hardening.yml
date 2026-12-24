@@ -143,7 +143,7 @@ jobs:
       - name: Fuzz every target (codec + adapter)
         run: |
           secs=${{ github.event_name == 'schedule' && 240 || 0 }}
-          for spec in "crates/rusty_mp3/fuzz:decode decode_frame encode encode_parallel pipelined"                       "crates/rff-codec-mp3/fuzz:decode_packets encode_frames"; do
+          for spec in "crates/rusty_mp3/fuzz:decode decode_frame encode encode_parallel huffman pipelined"                       "crates/rff-codec-mp3/fuzz:decode_packets encode_frames"; do
             dir=${spec%%:*}
             for t in ${spec#*:}; do
               mkdir -p "$dir/work/$t"
