@@ -852,6 +852,8 @@ impl Mp3Encode {
                 }
             });
 
+            let mut quant = quant;
+            huffman::resplit(&fheader, &mut quant);
             side.granules[gr][ch] = quant.side.clone();
             let mut sfac = ScaleFactors::default();
             if bt == BlockType::Short {
