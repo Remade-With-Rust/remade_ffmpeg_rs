@@ -380,77 +380,173 @@ fn book_for(sums: &[u32; 16], pairs: usize, peak: impl FnOnce() -> i32) -> Optio
     Some((best.1, best.0))
 }
 
+/// Per-band running sums for the split search.
+struct BandSums {
+    /// Cost per book (lanes as in `pair_costs`); a band a book cannot code adds 0.
+    cost: [[i16; 16]; 23],
+    /// How many bands so far each book cannot code.
+    miss: [[i16; 16]; 23],
+    /// Running sum of each band's cheapest book: a lower bound.
+    least: [usize; 23],
+    peaks: [i32; 22],
+    edge: [usize; 23],
+    bands: usize,
+}
+
+impl BandSums {
+    fn new(sfb: &[u16; 23], coeffs: &[i32; GRANULE_LINES], big_end: usize) -> Self {
+        let cells = spectrum_cells(coeffs, big_end);
+        let costs = pair_costs();
+        let edge: [usize; 23] = std::array::from_fn(|i| usize::from(sfb[i]).min(big_end));
+        let bands = (1..=22).find(|&i| edge[i] == big_end).unwrap_or(22);
+        let mut s = Self {
+            cost: [[0; 16]; 23],
+            miss: [[0; 16]; 23],
+            least: [0; 23],
+            peaks: [0; 22],
+            edge,
+            bands,
+        };
+        for i in 0..bands {
+            let (lo, hi) = (edge[i], edge[i + 1]);
+            let mut band = [0u16; 16];
+            for &cell in &cells[lo / 2..hi / 2] {
+                for (sum, &c) in band.iter_mut().zip(&costs[usize::from(cell)]) {
+                    *sum = sum.saturating_add(c);
+                }
+            }
+            let mut lost: [i16; 16] = std::array::from_fn(|k| i16::from(band[k] == UNCOVERED));
+            // Before books 13 and 15 are ruled out below; only lowers the bound.
+            let cheapest = band[..15].iter().fold(UNCOVERED, |m, &c| m.min(c));
+            let zero = usize::from(band[0]) == (hi - lo) / 2;
+            let least = if zero || cheapest == UNCOVERED {
+                0
+            } else {
+                usize::from(cheapest)
+            };
+            s.least[i + 1] = s.least[i] + least;
+            if band[15] > 0 {
+                let peak = coeffs[lo..hi]
+                    .iter()
+                    .fold(0, |m, c| m.max(c.unsigned_abs()));
+                s.peaks[i] = peak as i32;
+                if peak > 15 {
+                    // Books 13 and 15 have no escape.
+                    lost[11] = 1;
+                    lost[12] = 1;
+                }
+            }
+            // A covered band is at most 6,048 bits, so the cast is exact.
+            s.cost[i + 1] = std::array::from_fn(|k| {
+                s.cost[i][k] + if lost[k] != 0 { 0 } else { band[k] as i16 }
+            });
+            s.miss[i + 1] = std::array::from_fn(|k| s.miss[i][k] + lost[k]);
+        }
+        s
+    }
+
+    fn pairs(&self, a: usize, b: usize) -> usize {
+        (self.edge[b] - self.edge[a]) / 2
+    }
+
+    fn peak(&self, a: usize, b: usize) -> i32 {
+        self.peaks[a..b].iter().copied().max().unwrap_or(0)
+    }
+
+    /// Bits of bands `a..b` under their cheapest table, as `book_for` finds them.
+    #[inline]
+    fn price(&self, a: usize, b: usize) -> Option<usize> {
+        let (ca, cb) = (&self.cost[a], &self.cost[b]);
+        let (ma, mb) = (&self.miss[a], &self.miss[b]);
+        let mut v: [i16; 16] = std::array::from_fn(|k| {
+            if ma[k] == mb[k] {
+                cb[k] - ca[k]
+            } else {
+                i16::MAX
+            }
+        });
+        if v[0] as usize == self.pairs(a, b) {
+            return Some(0); // empty or all zero
+        }
+        let escapes = v[15];
+        if escapes > 0 {
+            let peak = self.peak(a, b);
+            for (lane, first) in [(13usize, 16usize), (14, 24)] {
+                let t = PAIR_TABLES[first..first + 8]
+                    .iter()
+                    .find(|t| pair_table_max(t) >= peak)?;
+                v[lane] += i16::from(t.linbits) * escapes;
+            }
+        }
+        v[15] = i16::MAX;
+        Some(v.iter().fold(i16::MAX, |m, &c| m.min(c)) as usize)
+    }
+
+    fn table(&self, a: usize, b: usize) -> Option<u8> {
+        let sums: [u32; 16] = std::array::from_fn(|k| {
+            if self.miss[a][k] == self.miss[b][k] {
+                (self.cost[b][k] - self.cost[a][k]) as u32
+            } else {
+                1 << 20
+            }
+        });
+        book_for(&sums, self.pairs(a, b), || self.peak(a, b)).map(|t| t.0)
+    }
+}
+
 /// The long-block region split, of every one `region0_count` and
 /// `region1_count` can signal, whose three regions code `coeffs` below
-/// `big_end` in the fewest bits, with their tables and that cost.
+/// `big_end` in the fewest bits, with their tables and that cost. `fixed` is a
+/// split already in hand, to search from.
 ///
 /// ISO/IEC 11172-3 2.4.2.7 leaves the split to the encoder: the decoder only
 /// reads where each region ends, at a scalefactor band boundary. Each band's
 /// cost under every book is summed once; a region's cost under a book is then a
-/// difference of running sums, so the 128 splits cost a few hundred lookups,
-/// not 128 walks of the spectrum.
+/// difference of running sums.
+///
+/// Few of the 128 splits are priced. A region codes all its bands under one
+/// book, so it costs at least the sum of each band's own cheapest, and a split
+/// that cannot beat the best so far on that bound is passed over. The answer,
+/// ties included, is that of pricing every split
+/// (`split_search_matches_pricing_every_split`).
 fn best_regions(
     sfb: &[u16; 23],
     coeffs: &[i32; GRANULE_LINES],
     big_end: usize,
+    fixed: (u8, u8),
 ) -> Option<(u8, u8, [u8; 3], usize)> {
-    let cells = spectrum_cells(coeffs, big_end);
-    let costs = pair_costs();
-    let edge = |i: usize| (sfb[i] as usize).min(big_end);
-    // Bands from here on lie past `big_end`: empty, as is any region of them.
-    let bands = (1..=22).find(|&i| edge(i) == big_end).unwrap_or(22);
-    let mut run = [[0u32; 16]; 23];
-    let mut peaks = [0i32; 22];
-    for i in 0..bands {
-        // A band's sums fit 16 bits unless a book cannot code it, which then
-        // saturates, as in `best_pair_table`.
-        let mut band = [0u16; 16];
-        for &cell in &cells[edge(i) / 2..edge(i + 1) / 2] {
-            for (sum, &cost) in band.iter_mut().zip(&costs[usize::from(cell)]) {
-                *sum = sum.saturating_add(cost);
-            }
-        }
-        run[i + 1] = std::array::from_fn(|k| {
-            run[i][k]
-                + if band[k] == UNCOVERED {
-                    1 << 20
-                } else {
-                    u32::from(band[k])
-                }
-        });
-        // Only a region with an escape asks for its peak, and then a band with
-        // none, all under 15, cannot be the one that sets it.
-        if band[15] > 0 {
-            peaks[i] = coeffs[edge(i)..edge(i + 1)]
-                .iter()
-                .map(|c| c.unsigned_abs() as i32)
-                .max()
-                .unwrap_or(0);
-        }
-    }
-    let region = |a: usize, b: usize| {
-        let (a, b) = (a.min(bands), b.min(bands));
-        let sums: [u32; 16] = std::array::from_fn(|k| run[b][k] - run[a][k]);
-        let peak = || peaks[a..b].iter().copied().max().unwrap_or(0);
-        book_for(&sums, (edge(b) - edge(a)) / 2, peak)
+    let s = BandSums::new(sfb, coeffs, big_end);
+    let bands = s.bands;
+    // The split in hand is one of those searched, so nothing dearer can win.
+    let f1 = (usize::from(fixed.0) + 1).min(bands);
+    let f2 = (usize::from(fixed.0) + usize::from(fixed.1) + 2).min(bands);
+    let mut limit = match (s.price(0, f1), s.price(f1, f2), s.price(f2, bands)) {
+        (Some(a), Some(b), Some(c)) => a + b + c + 1,
+        _ => usize::MAX,
     };
     let mut tails = [None; 23];
-    let mut best: Option<(u8, u8, [u8; 3], usize)> = None;
+    let mut best = None;
     for r0c in 0..16u8 {
-        let i1 = (usize::from(r0c) + 1).min(22);
-        let Some((t0, c0)) = region(0, i1) else {
-            continue;
-        };
+        let i1 = (usize::from(r0c) + 1).min(bands);
+        let Some(c0) = s.price(0, i1) else { continue };
+        // What region 0 costs over its bound never falls as it grows, so no
+        // later start of region 1 can win either.
+        if c0 + s.least[bands] - s.least[i1] >= limit {
+            break;
+        }
         for r1c in 0..8u8 {
-            let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(22);
-            let tail = *tails[i2].get_or_insert_with(|| region(i2, 22));
-            if let (Some((t1, c1)), Some((t2, c2))) = (region(i1, i2), tail) {
-                let bits = c0 + c1 + c2;
-                if best.is_none_or(|b| bits < b.3) {
-                    best = Some((r0c, r1c, [t0, t1, t2], bits));
+            let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(bands);
+            if let Some(c2) = *tails[i2].get_or_insert_with(|| s.price(i2, bands)) {
+                if c0 + s.least[i2] - s.least[i1] + c2 < limit {
+                    if let Some(c1) = s.price(i1, i2) {
+                        let bits = c0 + c1 + c2;
+                        if bits < limit {
+                            limit = bits;
+                            best = Some((r0c, r1c, i1, i2));
+                        }
+                    }
                 }
             }
-            // Splits past the last band cost what this one did.
             if i2 >= bands {
                 break;
             }
@@ -459,7 +555,9 @@ fn best_regions(
             break;
         }
     }
-    best
+    let (r0c, r1c, i1, i2) = best?;
+    let tables = [s.table(0, i1)?, s.table(i1, i2)?, s.table(i2, bands)?];
+    Some((r0c, r1c, tables, limit))
 }
 
 /// Re-split a long granule's big-values region at the cheapest boundaries
@@ -473,7 +571,8 @@ pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranu
     }
     let sfb = tables::sfb_long_offsets(header.sample_rate);
     let big_end = (gi.big_values as usize * 2).min(GRANULE_LINES);
-    if let Some((r0c, r1c, tables, _)) = best_regions(sfb, &quant.coeffs, big_end) {
+    let fixed = (gi.region0_count, gi.region1_count);
+    if let Some((r0c, r1c, tables, _)) = best_regions(sfb, &quant.coeffs, big_end, fixed) {
         (gi.region0_count, gi.region1_count, gi.table_select) = (r0c, r1c, tables);
     }
 }
@@ -771,6 +870,120 @@ mod tests {
             copyright: false,
             original: true,
             emphasis: 0,
+        }
+    }
+
+    /// Every split priced in turn: the oracle for `best_regions`.
+    fn best_regions_full(
+        sfb: &[u16; 23],
+        coeffs: &[i32; GRANULE_LINES],
+        big_end: usize,
+    ) -> Option<(u8, u8, [u8; 3], usize)> {
+        let cells = spectrum_cells(coeffs, big_end);
+        let costs = pair_costs();
+        let edge = |i: usize| (sfb[i] as usize).min(big_end);
+        // Bands from here on lie past `big_end`: empty, as is any region of them.
+        let bands = (1..=22).find(|&i| edge(i) == big_end).unwrap_or(22);
+        let mut run = [[0u32; 16]; 23];
+        let mut peaks = [0i32; 22];
+        for i in 0..bands {
+            // A band's sums fit 16 bits unless a book cannot code it, which then
+            // saturates, as in `best_pair_table`.
+            let mut band = [0u16; 16];
+            for &cell in &cells[edge(i) / 2..edge(i + 1) / 2] {
+                for (sum, &cost) in band.iter_mut().zip(&costs[usize::from(cell)]) {
+                    *sum = sum.saturating_add(cost);
+                }
+            }
+            run[i + 1] = std::array::from_fn(|k| {
+                run[i][k]
+                    + if band[k] == UNCOVERED {
+                        1 << 20
+                    } else {
+                        u32::from(band[k])
+                    }
+            });
+            // Only a region with an escape asks for its peak, and then a band with
+            // none, all under 15, cannot be the one that sets it.
+            if band[15] > 0 {
+                peaks[i] = coeffs[edge(i)..edge(i + 1)]
+                    .iter()
+                    .map(|c| c.unsigned_abs() as i32)
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        let region = |a: usize, b: usize| {
+            let (a, b) = (a.min(bands), b.min(bands));
+            let sums: [u32; 16] = std::array::from_fn(|k| run[b][k] - run[a][k]);
+            let peak = || peaks[a..b].iter().copied().max().unwrap_or(0);
+            book_for(&sums, (edge(b) - edge(a)) / 2, peak)
+        };
+        let mut tails = [None; 23];
+        let mut best: Option<(u8, u8, [u8; 3], usize)> = None;
+        for r0c in 0..16u8 {
+            let i1 = (usize::from(r0c) + 1).min(22);
+            let Some((t0, c0)) = region(0, i1) else {
+                continue;
+            };
+            for r1c in 0..8u8 {
+                let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(22);
+                let tail = *tails[i2].get_or_insert_with(|| region(i2, 22));
+                if let (Some((t1, c1)), Some((t2, c2))) = (region(i1, i2), tail) {
+                    let bits = c0 + c1 + c2;
+                    if best.is_none_or(|b| bits < b.3) {
+                        best = Some((r0c, r1c, [t0, t1, t2], bits));
+                    }
+                }
+                // Splits past the last band cost what this one did.
+                if i2 >= bands {
+                    break;
+                }
+            }
+            if i1 >= bands {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Skipping hopeless splits changes nothing: every band table, silent bands,
+    /// flat bands (ties), peaks around the escape, any even `big_end`, and a value
+    /// no table reaches.
+    #[test]
+    fn split_search_matches_pricing_every_split() {
+        let mut st = 0x9E37_79B9u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let rates = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000];
+        for trial in 0..if cfg!(miri) { 36 } else { 9000usize } {
+            let rate = rates[trial % rates.len()];
+            let sfb = tables::sfb_long_offsets(rate);
+            let mut c = [0i32; GRANULE_LINES];
+            let flat = rng() & 1 == 0;
+            for b in 0..22 {
+                let top = [0i32, 0, 0, 1, 1, 2, 5, 14, 15, 16, 40, 8206][rng() as usize % 12];
+                for v in &mut c[usize::from(sfb[b])..usize::from(sfb[b + 1])] {
+                    let m = if flat { top } else { rng() as i32 % (top + 1) };
+                    *v = if rng() & 1 == 0 { m } else { -m };
+                }
+            }
+            if trial % 50 == 0 {
+                c[rng() as usize % GRANULE_LINES] = 8207;
+            }
+            let big_end = 2 * (rng() as usize % (GRANULE_LINES / 2 + 1));
+            let fixed = if trial % 3 == 0 {
+                ((rng() % 16) as u8, (rng() % 8) as u8)
+            } else {
+                choose_regions(sfb, big_end)
+            };
+            assert_eq!(
+                best_regions(sfb, &c, big_end, fixed),
+                best_regions_full(sfb, &c, big_end),
+                "trial {trial}: rate {rate}, big_end {big_end}, from {fixed:?}"
+            );
         }
     }
 

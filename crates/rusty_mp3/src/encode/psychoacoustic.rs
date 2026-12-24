@@ -291,20 +291,37 @@ pub const ATTACK_HISTORY: usize = 320;
 #[must_use]
 pub fn attack_in(pcm: &[f32]) -> bool {
     const BLOCK: usize = 64;
+    const LANES: usize = 8;
     const RATIO: f32 = 10.0;
     /// Mean square of the differenced signal below which nothing is judged an
     /// attack, about -70 dB of full scale.
     const QUIET: f32 = 1e-7;
     const MOST: usize = (ATTACK_HISTORY + crate::frame::GRANULE_LINES) / BLOCK;
+    const ROOM: usize = MOST.div_ceil(LANES) * LANES;
     let blocks = (pcm.len() / BLOCK).min(MOST);
-    let mut energy = [0f32; MOST];
-    for (k, e) in energy.iter_mut().enumerate().take(blocks) {
-        let from = (k * BLOCK).max(1);
-        *e = pcm[from - 1..(k + 1) * BLOCK]
-            .windows(2)
-            .map(|d| (d[1] - d[0]) * (d[1] - d[0]))
-            .sum::<f32>()
-            / BLOCK as f32;
+    if blocks == 0 {
+        return false;
+    }
+    // squares[0] stays zero: the first sample has none before it.
+    let mut squares = [0f32; ROOM * BLOCK];
+    for (s, d) in squares[1..blocks * BLOCK].iter_mut().zip(pcm.windows(2)) {
+        *s = (d[1] - d[0]) * (d[1] - d[0]);
+    }
+    // Each block's sum in its own order, eight blocks side by side.
+    let mut energy = [0f32; ROOM];
+    for (sums, group) in energy
+        .chunks_exact_mut(LANES)
+        .zip(squares.chunks_exact(LANES * BLOCK))
+    {
+        let mut acc = [0f32; LANES];
+        for i in 0..BLOCK {
+            for (k, a) in acc.iter_mut().enumerate() {
+                *a += group[k * BLOCK + i];
+            }
+        }
+        for (e, a) in sums.iter_mut().zip(acc) {
+            *e = a / BLOCK as f32;
+        }
     }
     let before = ATTACK_HISTORY / BLOCK;
     (before..blocks).any(|k| {
@@ -425,6 +442,65 @@ mod tests {
     fn hiss(i: usize) -> f32 {
         let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
         (x as f32 / (1u32 << 24) as f32 - 0.5) * 2e-3
+    }
+
+    /// One block summed after another: the oracle for `attack_in`.
+    fn attack_in_serial(pcm: &[f32]) -> bool {
+        const BLOCK: usize = 64;
+        const RATIO: f32 = 10.0;
+        /// Mean square of the differenced signal below which nothing is judged an
+        /// attack, about -70 dB of full scale.
+        const QUIET: f32 = 1e-7;
+        const MOST: usize = (ATTACK_HISTORY + crate::frame::GRANULE_LINES) / BLOCK;
+        let blocks = (pcm.len() / BLOCK).min(MOST);
+        let mut energy = [0f32; MOST];
+        for (k, e) in energy.iter_mut().enumerate().take(blocks) {
+            let from = (k * BLOCK).max(1);
+            *e = pcm[from - 1..(k + 1) * BLOCK]
+                .windows(2)
+                .map(|d| (d[1] - d[0]) * (d[1] - d[0]))
+                .sum::<f32>()
+                / BLOCK as f32;
+        }
+        let before = ATTACK_HISTORY / BLOCK;
+        (before..blocks).any(|k| {
+            let mean = energy[k - before..k].iter().sum::<f32>() / before as f32;
+            energy[k] > QUIET && energy[k] > RATIO * mean
+        })
+    }
+
+    /// Eight blocks summed side by side decide as one after another do, on levels
+    /// around both thresholds, short stretches and samples that are not numbers.
+    #[test]
+    fn attack_in_matches_the_serial_sums() {
+        let mut st = 0x1357_9BDFu32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (st >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut found = [0usize; 2];
+        for trial in 0..if cfg!(miri) { 20 } else { 6000usize } {
+            let mut n = ATTACK_HISTORY + crate::frame::GRANULE_LINES;
+            if trial % 5 == 0 {
+                n = (rng() * 1000.0) as usize;
+            }
+            let low = 10f32.powf(-4.5 + 3.0 * rng());
+            let step = 1.0 + 6.0 * rng();
+            let at = (rng() * 900.0) as usize;
+            let mut pcm: Vec<f32> = (0..n)
+                .map(|i| (rng() - 0.5) * if i < at { low } else { low * step })
+                .collect();
+            if trial % 97 == 0 && n > 0 {
+                pcm[(rng() * n as f32) as usize % n] = [f32::NAN, f32::INFINITY, 1e30][trial % 3];
+            }
+            let hit = attack_in(&pcm);
+            assert_eq!(hit, attack_in_serial(&pcm), "trial {trial}");
+            found[usize::from(hit)] += 1;
+        }
+        assert!(
+            found[0] > 0 && found[1] > 0,
+            "one-sided material: {found:?}"
+        );
     }
 
     /// A click on the first sample judged is an attack: the history before it

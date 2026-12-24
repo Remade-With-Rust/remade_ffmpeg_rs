@@ -681,11 +681,12 @@ impl Mp3Encode {
         // M/S flip would make the block-type window oscillate too, and rapid block-type
         // churn breaks MDCT time-domain aliasing cancellation across frames.
         // At most two granules a frame: fixed arrays, not two `Vec`s a frame.
+        // One granule a frame (MPEG-2 and 2.5) plans no short blocks: nothing to detect.
         let mut attacks = [false; 3];
         for (gr, attack) in attacks
             .iter_mut()
             .enumerate()
-            .take(granules + usize::from(granules == 2))
+            .take(if granules == 2 { 3 } else { 0 })
         {
             let from = masking::LAG + gr * GRANULE_LINES
                 - psychoacoustic::ATTACK_LEAD
