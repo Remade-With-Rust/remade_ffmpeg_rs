@@ -360,7 +360,10 @@ unsafe fn matrixing1_neon(time: &[f32; GRANULE_LINES], v: usize, g: &mut [f32; 3
     #[allow(unused_unsafe)]
     let mut acc = [unsafe { vdupq_n_f32(0.0) }; 8];
     for k in 0..16 {
-        let (a, b) = (time[k * SUBBAND_LINES + v], time[(31 - k) * SUBBAND_LINES + v]);
+        let (a, b) = (
+            time[k * SUBBAND_LINES + v],
+            time[(31 - k) * SUBBAND_LINES + v],
+        );
         let pm = [a + b, a - b, a + b, a - b];
         // SAFETY: `pm` is four floats; `ct[k]` is 32 and `q * 4 + 4 <= 32`.
         unsafe {
@@ -387,7 +390,10 @@ unsafe fn matrixing1_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [f32; 3
     let ct = half_dct_t();
     let mut acc = [f32x4_splat(0.0); 8];
     for k in 0..16 {
-        let (a, b) = (time[k * SUBBAND_LINES + v], time[(31 - k) * SUBBAND_LINES + v]);
+        let (a, b) = (
+            time[k * SUBBAND_LINES + v],
+            time[(31 - k) * SUBBAND_LINES + v],
+        );
         let src = f32x4(a + b, a - b, a + b, a - b);
         for (q, accq) in acc.iter_mut().enumerate() {
             // SAFETY: `ct[k]` is 32 floats and `q * 4 + 4 <= 32`.
@@ -416,8 +422,10 @@ unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 
     let ct = half_dct_t();
     for half in 0..2 {
         let z = f32x4_splat(0.0);
-        let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) = (z, z, z, z, z, z, z, z);
-        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7) = (z, z, z, z, z, z, z, z);
+        let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) =
+            (z, z, z, z, z, z, z, z);
+        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7) =
+            (z, z, z, z, z, z, z, z);
         for k in 0..16 {
             // SAFETY: `k * 18 + v + 4 <= 31 * 18 + 18 = 576` by the assert above.
             let (a, b) = unsafe {
@@ -445,7 +453,9 @@ unsafe fn matrixing4_wasm(time: &[f32; GRANULE_LINES], v: usize, g: &mut [[f32; 
             e7 = f32x4_add(e7, f32x4_mul(plus, f32x4_splat(r[14])));
             o7 = f32x4_add(o7, f32x4_mul(minus, f32x4_splat(r[15])));
         }
-        let acc = [e0, o0, e1, o1, e2, o2, e3, o3, e4, o4, e5, o5, e6, o6, e7, o7];
+        let acc = [
+            e0, o0, e1, o1, e2, o2, e3, o3, e4, o4, e5, o5, e6, o6, e7, o7,
+        ];
         for q in 0..4 {
             let [a, b, c, d] = [acc[q * 4], acc[q * 4 + 1], acc[q * 4 + 2], acc[q * 4 + 3]];
             let (t0, t1) = (
