@@ -1,4 +1,4 @@
-//! Reservoir frames analysed on several threads, joined where the encoder
+//! Raw frames analysed on several threads, joined where the encoder
 //! state of one piece meets the encoder before it, so the frames are exactly
 //! those one encoder would bank. See
 //! [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel).
@@ -9,7 +9,7 @@ use crate::encode::{BankedFrame, Boundary, Mp3Encode, StereoMode};
 use crate::header::FrameHeader;
 
 /// Frames a piece encodes before its own first frame, so its filterbank, MDCT
-/// overlap and bank are those of the encoder before it.
+/// overlap and, for reservoir frames, bank are those of the encoder before it.
 const WARM_FRAMES: usize = 8;
 
 /// Frames before those whose perceptual entropy alone is taken, which costs a
@@ -20,6 +20,16 @@ const AVERAGE_FRAMES: usize = 160;
 /// The shortest piece worth a thread of its own.
 const MIN_PIECE: usize = 4 * WARM_FRAMES;
 
+/// How the stream's frames are coded.
+#[derive(Clone, Copy)]
+pub enum Rate {
+    /// CBR with the bit reservoir, at this gain.
+    Reservoir(f32),
+    /// Every frame on its own, for the caller to size or format: VBR at this
+    /// quality, or CBR without the reservoir.
+    Alone(Option<f32>),
+}
+
 /// The stream every piece encodes a part of: its settings and its PCM.
 pub struct Work<'a> {
     pub mode: StereoMode,
@@ -28,7 +38,7 @@ pub struct Work<'a> {
     pub pcm: &'a [f32],
     pub in_ch: usize,
     pub samples: usize,
-    pub gain: f32,
+    pub rate: Rate,
     /// Frames in the stream; those past the input's end are silence.
     pub total: usize,
 }
@@ -89,18 +99,24 @@ impl Work<'_> {
 
     fn encode(&self, runner: &mut Runner, k: usize) {
         let (state, block) = self.read(runner, k);
-        state.encode_frame_reservoir(self.header, block, self.gain);
+        match self.rate {
+            Rate::Reservoir(gain) => state.encode_frame_reservoir(self.header, block, gain),
+            Rate::Alone(quality) => state.bank_frame_alone(self.header, block, quality),
+        }
     }
 
     fn run(&self, from: usize, to: usize) -> (Piece, Runner) {
         let mut runner = self.runner();
         if from > 0 {
             let warm = from.saturating_sub(WARM_FRAMES);
-            for k in warm.saturating_sub(AVERAGE_FRAMES)..warm {
-                let (state, block) = self.read(&mut runner, k);
-                state.skip_frame(self.header, block);
+            // Frames coded alone leave the bank and its average as they began.
+            if let Rate::Reservoir(_) = self.rate {
+                for k in warm.saturating_sub(AVERAGE_FRAMES)..warm {
+                    let (state, block) = self.read(&mut runner, k);
+                    state.skip_frame(self.header, block);
+                }
+                runner.state.fill_bank();
             }
-            runner.state.fill_bank();
             for k in warm..from {
                 self.encode(&mut runner, k);
             }
@@ -142,7 +158,7 @@ impl Work<'_> {
         }
     }
 
-    /// The raw reservoir frames one encoder would bank for the stream,
+    /// The raw frames one encoder would bank for the stream, or code alone,
     /// analysed on up to `threads` threads.
     pub fn banked(&self, threads: usize) -> Vec<BankedFrame> {
         let pieces = threads.min(self.total / MIN_PIECE).max(1);
@@ -258,7 +274,7 @@ mod tests {
             pcm,
             in_ch: 2,
             samples: pcm.len() / 2,
-            gain: 0.2,
+            rate: Rate::Reservoir(0.2),
             total: pcm.len() / 2 / 1152,
         }
     }

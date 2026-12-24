@@ -60,41 +60,33 @@ fn pair_bits(t: &PairTable, x: i32, y: i32) -> Option<usize> {
 }
 
 /// Emit pair `(x, y)` with table `t`. Read order in the decoder is codeword, then
-/// x-escape, x-sign, y-escape, y-sign — mirrored here.
+/// x-escape, x-sign, y-escape, y-sign -- mirrored here, as one field.
+#[inline]
 fn pair_emit(t: &PairTable, x: i32, y: i32, w: &mut BitWriter) {
     if t.dim == 0 {
         return;
     }
-    let maxc = i32::from(t.dim) - 1;
-    let cx = x.abs().min(maxc) as usize;
-    let cy = y.abs().min(maxc) as usize;
-    let idx = cx * t.dim as usize + cy;
+    let maxc = u32::from(t.dim) - 1;
+    let (ax, ay) = (x.unsigned_abs(), y.unsigned_abs());
+    let idx = ax.min(maxc) as usize * t.dim as usize + ay.min(maxc) as usize;
     let (code, len) = t.book.code_len(idx).expect("pair index in book");
-    if t.linbits == 0 {
-        // The codeword and the signs behind it, as one field.
-        let mut field = u32::from(code);
-        let mut bits = u32::from(len);
-        for c in [x, y] {
-            let coded = u32::from(c != 0);
-            field = (field << coded) | u32::from(c < 0);
-            bits += coded;
+    // At most a 19-bit codeword and twice 13 linbits and a sign: 47 bits.
+    let mut field = u64::from(code);
+    let mut bits = u32::from(len);
+    for (c, a) in [(x, ax), (y, ay)] {
+        if t.linbits != 0 && a >= maxc {
+            field = (field << t.linbits) | u64::from(a - maxc);
+            bits += u32::from(t.linbits);
         }
-        w.write(field, bits);
-        return;
+        field = (field << u32::from(c != 0)) | u64::from(c < 0);
+        bits += u32::from(c != 0);
     }
-    w.write(u32::from(code), u32::from(len));
-    if x.abs() >= maxc {
-        w.write((x.abs() - maxc) as u32, u32::from(t.linbits));
+    // `write` takes 32 bits, and ignores those above the ones it is asked for.
+    if bits > 32 {
+        w.write((field >> 32) as u32, bits - 32);
+        bits = 32;
     }
-    if x != 0 {
-        w.write(u32::from(x < 0), 1);
-    }
-    if y.abs() >= maxc {
-        w.write((y.abs() - maxc) as u32, u32::from(t.linbits));
-    }
-    if y != 0 {
-        w.write(u32::from(y < 0), 1);
-    }
+    w.write(field as u32, bits);
 }
 
 fn quad_index(v: i32, w: i32, x: i32, y: i32) -> usize {
@@ -114,12 +106,14 @@ fn quad_emit(q: &QuadTable, v: i32, w: i32, x: i32, y: i32, wr: &mut BitWriter) 
         .book
         .code_len(quad_index(v, w, x, y))
         .expect("quad index 0..15");
-    wr.write(u32::from(code), u32::from(len));
-    for &c in &[v, w, x, y] {
-        if c != 0 {
-            wr.write(u32::from(c < 0), 1);
-        }
+    // The codeword and the signs behind it, as one field.
+    let mut field = u32::from(code);
+    let mut bits = u32::from(len);
+    for c in [v, w, x, y] {
+        field = (field << u32::from(c != 0)) | u32::from(c < 0);
+        bits += u32::from(c != 0);
     }
+    wr.write(field, bits);
 }
 
 /// **B2** — estimate the bit cost of coding `coeffs` (an even-length pair region)
@@ -172,6 +166,42 @@ fn pair_table_max(t: &PairTable) -> i32 {
     } else {
         maxc + (1i32 << t.linbits) - 1
     }
+}
+
+/// The first table of each escape family, and the `linbits` of its eight.
+const ESCAPES: [(u8, [u8; 8]); 2] = [
+    (16, [1, 2, 3, 4, 6, 8, 10, 13]),
+    (24, [4, 5, 6, 7, 8, 9, 11, 13]),
+];
+/// The widest `linbits` there is.
+const MOST_LINBITS: usize = 13;
+
+/// For each family and each number of bits a peak needs beyond 15
+/// ([`escape_width`]), the first table that has them, and its `linbits`.
+const COVERING: [[(u8, u8); MOST_LINBITS + 1]; 2] = {
+    let mut covering = [[(0, 0); MOST_LINBITS + 1]; 2];
+    let mut family = 0;
+    while family < 2 {
+        let (first, linbits) = ESCAPES[family];
+        let mut width = 0;
+        while width <= MOST_LINBITS {
+            let mut t = 0;
+            while (linbits[t] as usize) < width {
+                t += 1;
+            }
+            covering[family][width] = (first + t as u8, linbits[t]);
+            width += 1;
+        }
+        family += 1;
+    }
+    covering
+};
+
+/// Bits the escape of a magnitude of up to `peak` takes: its part over 15. No
+/// table has more than [`MOST_LINBITS`].
+#[inline]
+fn escape_width(peak: i32) -> usize {
+    (i32::BITS - (peak - 15).max(0).leading_zeros()) as usize
 }
 
 /// The 15 distinct pair codebooks, by the first table that uses each, in table
@@ -257,7 +287,8 @@ use pair_cells_scalar as pair_cells;
 
 /// The cells of every pair below line `big_end`, formed once for the regions that
 /// split them between them. (Whole blocks of 16 lines, so up to seven more.)
-#[inline]
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE_LINES / 2] {
     let mut cells = [0u8; GRANULE_LINES / 2];
     let blocks = coeffs.chunks_exact(16).zip(cells.chunks_exact_mut(8));
@@ -281,6 +312,8 @@ fn spectrum_cells(coeffs: &[i32; GRANULE_LINES], big_end: usize) -> [u8; GRANULE
 ///
 /// Pinned to costing all 32 tables one by one (`estimate_bits`) by
 /// `best_pair_table_matches_ref`.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 fn best_pair_table(
     coeffs: &[i32; GRANULE_LINES],
     cells: &[u8; GRANULE_LINES / 2],
@@ -327,20 +360,365 @@ fn best_pair_table(
             best = (usize::from(cost), table);
         }
     }
-    for (first, &cost) in [(16u8, &sums[13]), (24, &sums[14])] {
-        let covering =
-            (first..first + 8).find(|&t| pair_table_max(PAIR_TABLES[usize::from(t)]) >= peak);
-        let Some(table) = covering else {
-            // Beyond every escape, which `MAX_UNCLIPPED` keeps out of the search.
-            return (0, usize::MAX);
-        };
-        let linbits = usize::from(PAIR_TABLES[usize::from(table)].linbits);
-        let cost = usize::from(cost) + linbits * escapes;
+    let width = escape_width(peak);
+    if width > MOST_LINBITS {
+        // Beyond every escape, which `MAX_UNCLIPPED` keeps out of the search.
+        return (0, usize::MAX);
+    }
+    for (family, &cost) in COVERING.iter().zip(&sums[13..15]) {
+        let (table, linbits) = family[width];
+        let cost = usize::from(cost) + usize::from(linbits) * escapes;
         if cost < best.0 {
             best = (cost, table);
         }
     }
     (best.1, best.0)
+}
+
+/// The cheapest book for a region from its per-book sums (lanes as in
+/// [`pair_costs`], unsaturated) and its peak magnitude, as [`best_pair_table`]
+/// chooses: `None` if the region holds a value beyond every escape. The peak
+/// only counts where a coordinate escapes.
+fn book_for(sums: &[u32; 16], pairs: usize, peak: i32) -> Option<(u8, usize)> {
+    if pairs == 0 || sums[0] as usize == pairs {
+        return Some((0, 0));
+    }
+    let escapes = sums[15] as usize;
+    let peak = if escapes == 0 { 0 } else { peak };
+    let plain = if peak > 15 { 11 } else { 13 };
+    let mut best = (usize::from(UNCOVERED), 0u8);
+    for (&table, &cost) in BOOKS[..plain].iter().zip(sums) {
+        if (cost as usize) < best.0 {
+            best = (cost as usize, table);
+        }
+    }
+    let width = escape_width(peak);
+    for (family, &cost) in COVERING.iter().zip(&sums[13..15]) {
+        let &(table, linbits) = family.get(width)?;
+        let cost = cost as usize + usize::from(linbits) * escapes;
+        if cost < best.0 {
+            best = (cost, table);
+        }
+    }
+    Some((best.1, best.0))
+}
+
+/// Per-band running sums for the split search.
+struct BandSums {
+    /// Cost per book (lanes as in `pair_costs`); a band a book cannot code adds 0.
+    cost: [[i16; 16]; 23],
+    /// How many bands so far each book cannot code.
+    miss: [[i16; 16]; 23],
+    /// Running sum of each band's cheapest book: a lower bound.
+    least: [usize; 23],
+    /// The peak of each band with a coordinate of 15 or more; 0 for the others.
+    peaks: [i32; 22],
+    edge: [usize; 23],
+    bands: usize,
+}
+
+impl BandSums {
+    /// `None` if a value is beyond every escape.
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
+    fn new(sfb: &[u16; 23], coeffs: &[i32; GRANULE_LINES], big_end: usize) -> Option<Self> {
+        let cells = spectrum_cells(coeffs, big_end);
+        let costs = pair_costs();
+        let mut s = Self {
+            cost: [[0; 16]; 23],
+            miss: [[0; 16]; 23],
+            least: [0; 23],
+            peaks: [0; 22],
+            edge: sfb.map(|e| usize::from(e).min(big_end)),
+            bands: 22,
+        };
+        // Loops over the lanes, here and in `price`, and not `array::from_fn`,
+        // which is not compiled for AVX2 with its caller.
+        for i in 0..22 {
+            let (lo, hi) = (s.edge[i], s.edge[i + 1]);
+            let mut band = [0u16; 16];
+            for &cell in &cells[lo / 2..hi / 2] {
+                for (sum, &c) in band.iter_mut().zip(&costs[usize::from(cell)]) {
+                    *sum = sum.saturating_add(c);
+                }
+            }
+            let mut lost = [0i16; 16];
+            for k in 0..16 {
+                lost[k] = i16::from(band[k] == UNCOVERED);
+            }
+            // What each book costs at the least: the band's own linbits, which a
+            // region of it and others has too, or more.
+            let mut floor = band;
+            floor[15] = UNCOVERED;
+            if band[15] > 0 {
+                let peak = coeffs[lo..hi]
+                    .iter()
+                    .fold(0, |m, c| m.max(c.unsigned_abs()));
+                s.peaks[i] = peak as i32;
+                if peak > 15 {
+                    // Books 13 and 15 have no escape.
+                    for k in [11, 12] {
+                        lost[k] = 1;
+                        floor[k] = UNCOVERED;
+                    }
+                }
+                let width = escape_width(peak as i32);
+                for (family, cost) in COVERING.iter().zip(&mut floor[13..15]) {
+                    *cost += u16::from(family.get(width)?.1) * band[15];
+                }
+            }
+            let mut least = UNCOVERED;
+            for &f in &floor {
+                least = least.min(f);
+            }
+            let zero = usize::from(band[0]) == (hi - lo) / 2;
+            s.least[i + 1] = s.least[i] + if zero { 0 } else { usize::from(least) };
+            for k in 0..16 {
+                // A covered band is at most 6,048 bits, so the cast is exact.
+                let covered = if lost[k] == 0 { band[k] as i16 } else { 0 };
+                s.cost[i + 1][k] = s.cost[i][k] + covered;
+                s.miss[i + 1][k] = s.miss[i][k] + lost[k];
+            }
+            if hi == big_end {
+                s.bands = i + 1;
+                break;
+            }
+        }
+        Some(s)
+    }
+
+    fn pairs(&self, a: usize, b: usize) -> usize {
+        (self.edge[b] - self.edge[a]) / 2
+    }
+
+    fn peak(&self, a: usize, b: usize) -> i32 {
+        self.peaks[a..b].iter().fold(0, |m, &p| m.max(p))
+    }
+
+    /// Bits of bands `a..b`, whose peak is `peak`, under their cheapest table, as
+    /// `book_for` finds them.
+    #[allow(clippy::inline_always)] // see `select_avx2`
+    #[inline(always)]
+    fn price(&self, a: usize, b: usize, peak: i32) -> usize {
+        let (ca, cb) = (&self.cost[a], &self.cost[b]);
+        let (ma, mb) = (&self.miss[a], &self.miss[b]);
+        if (cb[0] - ca[0]) as usize == self.pairs(a, b) && ma[0] == mb[0] {
+            return 0; // empty or all zero
+        }
+        // `new` let no peak past the widest escape.
+        let width = escape_width(peak).min(MOST_LINBITS);
+        let escapes = cb[15] - ca[15];
+        let mut linbits = [0i16; 16];
+        linbits[13] = i16::from(COVERING[0][width].1) * escapes;
+        linbits[14] = i16::from(COVERING[1][width].1) * escapes;
+        linbits[15] = i16::MAX - escapes; // no book
+        let mut least = i16::MAX;
+        for k in 0..16 {
+            let cost = cb[k] - ca[k] + linbits[k];
+            let cost = if ma[k] == mb[k] { cost } else { i16::MAX };
+            least = least.min(cost);
+        }
+        least as usize
+    }
+
+    fn table(&self, a: usize, b: usize) -> Option<u8> {
+        let sums: [u32; 16] = std::array::from_fn(|k| {
+            if self.miss[a][k] == self.miss[b][k] {
+                (self.cost[b][k] - self.cost[a][k]) as u32
+            } else {
+                1 << 20
+            }
+        });
+        book_for(&sums, self.pairs(a, b), self.peak(a, b)).map(|t| t.0)
+    }
+}
+
+/// The long-block region split, of every one `region0_count` and
+/// `region1_count` can signal, whose three regions code `coeffs` below
+/// `big_end` in the fewest bits, with their tables and that cost. `fixed` is a
+/// split already in hand, to search from.
+///
+/// ISO/IEC 11172-3 2.4.2.7 leaves the split to the encoder: the decoder only
+/// reads where each region ends, at a scalefactor band boundary. Each band's
+/// cost under every book is summed once; a region's cost under a book is then a
+/// difference of running sums.
+///
+/// Few of the 128 splits are priced. A region codes all its bands under one
+/// book, so it costs at least the sum of each band's own cheapest, and a split
+/// that cannot beat the best so far on that bound is passed over. The answer,
+/// ties included, is that of pricing every split
+/// (`split_search_matches_pricing_every_split`).
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn best_regions(
+    sfb: &[u16; 23],
+    coeffs: &[i32; GRANULE_LINES],
+    big_end: usize,
+    fixed: (u8, u8),
+) -> Option<Regions> {
+    let s = BandSums::new(sfb, coeffs, big_end)?;
+    let bands = s.bands;
+    // The split in hand is one of those searched, so nothing dearer can win.
+    let f1 = (usize::from(fixed.0) + 1).min(bands);
+    let f2 = (usize::from(fixed.0) + usize::from(fixed.1) + 2).min(bands);
+    let price = |a: usize, b: usize| s.price(a, b, s.peak(a, b));
+    let in_hand = price(0, f1) + price(f1, f2) + price(f2, bands);
+    let mut limit = in_hand + 1;
+    let mut tails = [usize::MAX; 23];
+    let mut best = None;
+    let mut peak0 = 0;
+    for r0c in 0..16u8 {
+        let i1 = (usize::from(r0c) + 1).min(bands);
+        peak0 = peak0.max(s.peaks[i1 - 1]);
+        let c0 = s.price(0, i1, peak0);
+        // What region 0 costs over its bound never falls as it grows, so no
+        // later start of region 1 can win either.
+        if c0 + s.least[bands] - s.least[i1] >= limit {
+            break;
+        }
+        let mut peak1 = 0;
+        for r1c in 0..8u8 {
+            let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(bands);
+            peak1 = peak1.max(s.peaks[i2 - 1]);
+            if tails[i2] == usize::MAX {
+                tails[i2] = price(i2, bands);
+            }
+            let c2 = tails[i2];
+            if c0 + s.least[i2] - s.least[i1] + c2 < limit {
+                let bits = c0 + s.price(i1, i2, peak1) + c2;
+                if bits < limit {
+                    limit = bits;
+                    best = Some((r0c, r1c, i1, i2));
+                }
+            }
+            if i2 >= bands {
+                break;
+            }
+        }
+        if i1 >= bands {
+            break;
+        }
+    }
+    let (r0c, r1c, i1, i2) = best?;
+    Some(Regions {
+        counts: (r0c, r1c),
+        tables: [s.table(0, i1)?, s.table(i1, i2)?, s.table(i2, bands)?],
+        #[cfg(test)]
+        bits: limit,
+        in_hand,
+    })
+}
+
+/// A long-block region split, as [`best_regions`] finds it.
+struct Regions {
+    /// `region0_count` and `region1_count`.
+    counts: (u8, u8),
+    tables: [u8; 3],
+    /// What the three regions cost.
+    #[cfg(test)]
+    bits: usize,
+    /// What the split the search started from costs.
+    in_hand: usize,
+}
+
+/// Re-split a long granule's big-values region at the cheapest boundaries
+/// ([`best_regions`]), keeping its quantized lines. The rate loop prices
+/// candidates with the cheaper fixed split of [`select`]; this runs once on the
+/// granule it settles on, unless [`select_split`] coded that, and the bits it frees
+/// go to the granules after it.
+pub fn resplit(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { resplit_avx2(header, quant) };
+    }
+    resplit_any(header, quant);
+}
+
+/// [`resplit_any`] compiled for AVX2, as [`select_avx2`] is.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn resplit_avx2(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    resplit_any(header, quant);
+}
+
+/// [`resplit`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn resplit_any(header: &FrameHeader, quant: &mut super::quantize::QuantizedGranule) {
+    let gi = &mut quant.side;
+    if gi.window_switching || gi.big_values == 0 {
+        return;
+    }
+    let sfb = tables::sfb_long_offsets(header.sample_rate);
+    let big_end = (gi.big_values as usize * 2).min(GRANULE_LINES);
+    let fixed = (gi.region0_count, gi.region1_count);
+    if let Some(r) = best_regions(sfb, &quant.coeffs, big_end, fixed) {
+        (gi.region0_count, gi.region1_count) = r.counts;
+        gi.table_select = r.tables;
+    }
+}
+
+/// [`select`] and [`resplit`] in one pass over the spectrum: the side info of the
+/// cheapest split, with the bits of `select`'s fixed one, which are what the rate
+/// loop compares.
+#[must_use]
+pub fn select_split(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { select_split_avx2(header, coeffs, block_type) };
+    }
+    select_split_any(header, coeffs, block_type)
+}
+
+/// [`select_split_any`] compiled for AVX2, as [`select_avx2`] is.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn select_split_avx2(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    select_split_any(header, coeffs, block_type)
+}
+
+/// [`select_split`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn select_split_any(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    if block_type != BlockType::Long {
+        return select_any(header, coeffs, block_type);
+    }
+    let (common, big_end, count1_bits) = ends(coeffs);
+    if big_end == 0 {
+        return select_any(header, coeffs, block_type);
+    }
+    let sfb = tables::sfb_long_offsets(header.sample_rate);
+    let Some(r) = best_regions(sfb, coeffs, big_end, choose_regions(sfb, big_end)) else {
+        return select_any(header, coeffs, block_type);
+    };
+    let side = GranuleSideInfo {
+        region0_count: r.counts.0,
+        region1_count: r.counts.1,
+        table_select: r.tables,
+        ..common
+    };
+    (side, r.in_hand + count1_bits)
 }
 
 /// Codeword lengths of the 16 quad symbols under count1 tables A and B.
@@ -409,18 +787,7 @@ fn choose_regions(sfb: &[u16; 23], big_end: usize) -> (u8, u8) {
 /// at or below it. Two separate `rposition`s each walked the zero tail, on every
 /// call of the rate loop. `coded_ends_matches_rposition` pins it to them.
 fn coded_ends(coeffs: &[i32; GRANULE_LINES]) -> (usize, usize) {
-    let mut last_nz = GRANULE_LINES;
-    while last_nz >= 8
-        && coeffs[last_nz - 8..last_nz]
-            .iter()
-            .fold(0, |acc, &c| acc | c)
-            == 0
-    {
-        last_nz -= 8;
-    }
-    while last_nz > 0 && coeffs[last_nz - 1] == 0 {
-        last_nz -= 1;
-    }
+    let last_nz = last_nonzero(coeffs);
     let mut big = last_nz;
     while big >= 8
         && coeffs[big - 8..big]
@@ -439,6 +806,24 @@ fn coded_ends(coeffs: &[i32; GRANULE_LINES]) -> (usize, usize) {
     (big_end, last_nz)
 }
 
+/// One past the last line that is not zero, 0 if all are.
+#[inline]
+fn last_nonzero(coeffs: &[i32; GRANULE_LINES]) -> usize {
+    let mut last_nz = GRANULE_LINES;
+    while last_nz >= 8
+        && coeffs[last_nz - 8..last_nz]
+            .iter()
+            .fold(0, |acc, &c| acc | c)
+            == 0
+    {
+        last_nz -= 8;
+    }
+    while last_nz > 0 && coeffs[last_nz - 1] == 0 {
+        last_nz -= 1;
+    }
+    last_nz
+}
+
 /// **B4 / Q5** — partition a quantized spectrum and pick its codebooks, for any
 /// `block_type`. Long blocks split into three region-count-derived regions; window-
 /// switched blocks (short/start/stop) use the decoder's fixed `(36, bv2)` split.
@@ -449,6 +834,34 @@ pub fn select(
     coeffs: &[i32; GRANULE_LINES],
     block_type: BlockType,
 ) -> (GranuleSideInfo, usize) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: the CPU has AVX2. The function is safe code otherwise.
+        return unsafe { select_avx2(header, coeffs, block_type) };
+    }
+    select_any(header, coeffs, block_type)
+}
+
+/// [`select_any`] compiled for AVX2: the same integer sums, a [`pair_costs`] row
+/// of 16 lanes in one register where the baseline takes two.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn select_avx2(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    select_any(header, coeffs, block_type)
+}
+
+/// Where the big values of `coeffs` end, the side info that follows from the ends
+/// alone, and the bits of the count1 region.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn ends(coeffs: &[i32; GRANULE_LINES]) -> (GranuleSideInfo, usize, usize) {
     let (big_end, last_nz) = coded_ends(coeffs);
     let region_end = last_nz.max(big_end);
     let count1_quads = (region_end - big_end).div_ceil(4);
@@ -464,6 +877,18 @@ pub fn select(
         count1table_select: count1_select,
         ..Default::default()
     };
+    (common, big_end, count1_bits)
+}
+
+/// [`select`] on whatever the caller is compiled for.
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
+fn select_any(
+    header: &FrameHeader,
+    coeffs: &[i32; GRANULE_LINES],
+    block_type: BlockType,
+) -> (GranuleSideInfo, usize) {
+    let (common, big_end, count1_bits) = ends(coeffs);
 
     let (side, big_bits) = if block_type == BlockType::Long {
         let sfb = tables::sfb_long_offsets(header.sample_rate);
@@ -503,6 +928,8 @@ pub fn select(
 /// (used by short, start, and stop blocks), with the two regions' total bits.
 /// Region 2 is empty.
 #[must_use]
+#[allow(clippy::inline_always)] // see `select_avx2`
+#[inline(always)]
 pub fn windowed_table_select(coeffs: &[i32; GRANULE_LINES], bv2: usize) -> ([u8; 3], usize) {
     let r1 = 36.min(bv2);
     let cells = spectrum_cells(coeffs, bv2);
@@ -531,23 +958,17 @@ pub fn encode(quant: &QuantizedGranule, header: &FrameHeader, writer: &mut BitWr
     let (r1, r2) = region_bounds(gi, sfb, bv2);
 
     // big_values: pairs, table chosen per region.
-    let mut i = 0;
-    while i + 1 < bv2 {
-        let t = if i < r1 {
-            gi.table_select[0]
-        } else if i < r2 {
-            gi.table_select[1]
-        } else {
-            gi.table_select[2]
-        } as usize;
-        pair_emit(
-            PAIR_TABLES[t.min(PAIR_TABLES.len() - 1)],
-            coeffs[i],
-            coeffs[i + 1],
-            writer,
-        );
-        i += 2;
+    for (table, lo, hi) in [
+        (gi.table_select[0], 0, r1),
+        (gi.table_select[1], r1, r2),
+        (gi.table_select[2], r2, bv2),
+    ] {
+        let t = PAIR_TABLES[usize::from(table).min(PAIR_TABLES.len() - 1)];
+        for pair in coeffs[lo..hi].chunks_exact(2) {
+            pair_emit(t, pair[0], pair[1], writer);
+        }
     }
+    let mut i = bv2;
 
     // count1: quads up to rzero (the decoder stops at the part2_3 budget, which the
     // caller sets from the returned length, so it reads exactly these).
@@ -556,11 +977,7 @@ pub fn encode(quant: &QuantizedGranule, header: &FrameHeader, writer: &mut BitWr
     } else {
         &QUAD_A
     };
-    let rzero = coeffs
-        .iter()
-        .rposition(|&c| c != 0)
-        .map_or(0, |x| x + 1)
-        .max(bv2);
+    let rzero = last_nonzero(coeffs).max(bv2);
     while i + 4 <= GRANULE_LINES && i < rzero {
         quad_emit(
             quad,
@@ -639,11 +1056,230 @@ mod tests {
         }
     }
 
+    /// Every split priced in turn: the oracle for `best_regions`.
+    fn best_regions_full(
+        sfb: &[u16; 23],
+        coeffs: &[i32; GRANULE_LINES],
+        big_end: usize,
+    ) -> Option<(u8, u8, [u8; 3], usize)> {
+        let cells = spectrum_cells(coeffs, big_end);
+        let costs = pair_costs();
+        let edge = |i: usize| (sfb[i] as usize).min(big_end);
+        // Bands from here on lie past `big_end`: empty, as is any region of them.
+        let bands = (1..=22).find(|&i| edge(i) == big_end).unwrap_or(22);
+        let mut run = [[0u32; 16]; 23];
+        let mut peaks = [0i32; 22];
+        for i in 0..bands {
+            // A band's sums fit 16 bits unless a book cannot code it, which then
+            // saturates, as in `best_pair_table`.
+            let mut band = [0u16; 16];
+            for &cell in &cells[edge(i) / 2..edge(i + 1) / 2] {
+                for (sum, &cost) in band.iter_mut().zip(&costs[usize::from(cell)]) {
+                    *sum = sum.saturating_add(cost);
+                }
+            }
+            run[i + 1] = std::array::from_fn(|k| {
+                run[i][k]
+                    + if band[k] == UNCOVERED {
+                        1 << 20
+                    } else {
+                        u32::from(band[k])
+                    }
+            });
+            // Only a region with an escape asks for its peak, and then a band with
+            // none, all under 15, cannot be the one that sets it.
+            if band[15] > 0 {
+                peaks[i] = coeffs[edge(i)..edge(i + 1)]
+                    .iter()
+                    .map(|c| c.unsigned_abs() as i32)
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        let region = |a: usize, b: usize| {
+            let (a, b) = (a.min(bands), b.min(bands));
+            let sums: [u32; 16] = std::array::from_fn(|k| run[b][k] - run[a][k]);
+            let peak = peaks[a..b].iter().copied().max().unwrap_or(0);
+            book_for(&sums, (edge(b) - edge(a)) / 2, peak)
+        };
+        let mut tails = [None; 23];
+        let mut best: Option<(u8, u8, [u8; 3], usize)> = None;
+        for r0c in 0..16u8 {
+            let i1 = (usize::from(r0c) + 1).min(22);
+            let Some((t0, c0)) = region(0, i1) else {
+                continue;
+            };
+            for r1c in 0..8u8 {
+                let i2 = (usize::from(r0c) + usize::from(r1c) + 2).min(22);
+                let tail = *tails[i2].get_or_insert_with(|| region(i2, 22));
+                if let (Some((t1, c1)), Some((t2, c2))) = (region(i1, i2), tail) {
+                    let bits = c0 + c1 + c2;
+                    if best.is_none_or(|b| bits < b.3) {
+                        best = Some((r0c, r1c, [t0, t1, t2], bits));
+                    }
+                }
+                // Splits past the last band cost what this one did.
+                if i2 >= bands {
+                    break;
+                }
+            }
+            if i1 >= bands {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Skipping hopeless splits changes nothing: every band table, silent bands,
+    /// flat bands (ties), peaks around the escape, any even `big_end`, and a value
+    /// no table reaches.
+    #[test]
+    fn split_search_matches_pricing_every_split() {
+        let mut st = 0x9E37_79B9u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let rates = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000];
+        for trial in 0..if cfg!(miri) { 36 } else { 9000usize } {
+            let rate = rates[trial % rates.len()];
+            let sfb = tables::sfb_long_offsets(rate);
+            let mut c = [0i32; GRANULE_LINES];
+            let flat = rng() & 1 == 0;
+            for b in 0..22 {
+                let top = [0i32, 0, 0, 1, 1, 2, 5, 14, 15, 16, 40, 8206][rng() as usize % 12];
+                for v in &mut c[usize::from(sfb[b])..usize::from(sfb[b + 1])] {
+                    let m = if flat { top } else { rng() as i32 % (top + 1) };
+                    *v = if rng() & 1 == 0 { m } else { -m };
+                }
+            }
+            if trial % 50 == 0 {
+                c[rng() as usize % GRANULE_LINES] = 8207;
+            }
+            let big_end = 2 * (rng() as usize % (GRANULE_LINES / 2 + 1));
+            let fixed = if trial % 3 == 0 {
+                ((rng() % 16) as u8, (rng() % 8) as u8)
+            } else {
+                choose_regions(sfb, big_end)
+            };
+            assert_eq!(
+                best_regions(sfb, &c, big_end, fixed)
+                    .map(|r| (r.counts.0, r.counts.1, r.tables, r.bits)),
+                best_regions_full(sfb, &c, big_end),
+                "trial {trial}: rate {rate}, big_end {big_end}, from {fixed:?}"
+            );
+        }
+    }
+
+    /// The copies compiled for AVX2 choose what the baseline ones do: every block
+    /// type, silence, small values, the escape edge and the largest codable ones.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(miri, ignore = "needs AVX2")]
+    fn wider_lanes_choose_the_same_tables() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut st = 0x6C07_8965u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let mut h = hdr();
+        for trial in 0..6000usize {
+            h.sample_rate = [44_100, 48_000, 32_000][trial % 3];
+            let span = [0i32, 1, 2, 14, 15, 16, 40, 600, 8191, 8206][rng() as usize % 10];
+            let fill = rng() as usize % (GRANULE_LINES + 1);
+            let mut c = [0i32; GRANULE_LINES];
+            for (i, v) in c.iter_mut().take(fill).enumerate() {
+                let m = (rng() as i32 % (span + 1)) >> (i * 6 / GRANULE_LINES);
+                *v = if rng() & 1 == 0 { m } else { -m };
+            }
+            for bt in [
+                BlockType::Long,
+                BlockType::Start,
+                BlockType::Short,
+                BlockType::Stop,
+            ] {
+                let base = select_any(&h, &c, bt);
+                // SAFETY: AVX2 was detected above.
+                let wide = unsafe { select_avx2(&h, &c, bt) };
+                assert_eq!(wide, base, "trial {trial}: {bt:?}, span {span}");
+                let granule = || QuantizedGranule {
+                    coeffs: c,
+                    side: base.0.clone(),
+                    scalefactors: [0; 39],
+                };
+                let (mut a, mut b) = (granule(), granule());
+                resplit_any(&h, &mut a);
+                // SAFETY: AVX2 was detected above.
+                unsafe { resplit_avx2(&h, &mut b) };
+                assert_eq!(a.side, b.side, "trial {trial}: {bt:?}, span {span}");
+                // One pass gives what the two give, at the fixed split's cost.
+                let once = select_split_any(&h, &c, bt);
+                assert_eq!(once, (a.side, base.1), "trial {trial}: {bt:?}, span {span}");
+                // SAFETY: AVX2 was detected above.
+                let wide = unsafe { select_split_avx2(&h, &c, bt) };
+                assert_eq!(wide, once, "trial {trial}: {bt:?}, span {span}");
+            }
+        }
+    }
+
+    /// The searched split is never dearer than the fixed one, and `resplit`
+    /// leaves side info whose cost is what `encode` writes.
+    #[test]
+    fn resplit_costs_no_more_and_round_trips() {
+        let h = hdr();
+        let mut st = 0x2545_F491u32;
+        let mut rng = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let mut saved = 0usize;
+        for trial in 0..if cfg!(miri) { 20 } else { 1500 } {
+            let mut c = [0i32; GRANULE_LINES];
+            let fill = (rng() as usize % 560) + 1;
+            for (i, v) in c.iter_mut().take(fill).enumerate() {
+                // Larger values low, as in music; an escape now and then.
+                let span =
+                    [24i32, 9, 3, 1][(i * 4 / fill).min(3)] * if trial % 7 == 0 { 40 } else { 1 };
+                let m = (rng() as i32) % (span + 1);
+                *v = if rng() & 1 == 0 { m } else { -m };
+            }
+            let (side, fixed) = select(&h, &c, BlockType::Long);
+            let mut q = QuantizedGranule {
+                coeffs: c,
+                side,
+                scalefactors: [0; 39],
+            };
+            resplit(&h, &mut q);
+            let searched = cost(&q.side, &c, &h);
+            assert!(searched <= fixed, "trial {trial}: {searched} > {fixed}");
+            let mut w = BitWriter::with_capacity(4096);
+            assert_eq!(encode(&q, &h, &mut w), searched, "trial {trial}");
+            saved += fixed - searched;
+        }
+        assert!(saved > 0);
+    }
+
     /// What lets `best_pair_table` cost one table per escape family: within 16-23
     /// and within 24-31 every codeword length is the same, `linbits` never falls,
     /// and all of them escape at 15.
     #[test]
     fn escape_families_share_a_codebook() {
+        for (family, (first, linbits)) in COVERING.iter().zip(ESCAPES) {
+            for (table, &linbits) in (first..).zip(&linbits) {
+                assert_eq!(PAIR_TABLES[usize::from(table)].linbits, linbits);
+            }
+            for peak in 0..=8206 {
+                let covering = (first..first + 8)
+                    .find(|&t| pair_table_max(PAIR_TABLES[usize::from(t)]) >= peak)
+                    .unwrap();
+                let linbits = PAIR_TABLES[usize::from(covering)].linbits;
+                assert_eq!(family[escape_width(peak)], (covering, linbits), "{peak}");
+            }
+        }
+        assert_eq!(escape_width(8207), MOST_LINBITS + 1);
         for family in [16..24usize, 24..32] {
             let first = PAIR_TABLES[family.start];
             let mut linbits = 0;

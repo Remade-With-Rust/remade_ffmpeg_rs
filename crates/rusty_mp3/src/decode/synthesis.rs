@@ -55,7 +55,6 @@ fn half_dct() -> &'static [[f32; 16]; 32] {
 /// 512 mults vs 2048. Equal to [`matrix`] up to float reassociation (the symmetry
 /// is exact; only ULP rounding differs) — pinned by `fast_matrixing_matches_dense`.
 fn matrixing_fast(s: &[f32; SUBBANDS]) -> [f32; 64] {
-    let c = half_dct();
     // Fold k↔31−k: even-m terms use the sum, odd-m terms the difference.
     let mut plus = [0f32; 16];
     let mut minus = [0f32; 16];
@@ -63,15 +62,19 @@ fn matrixing_fast(s: &[f32; SUBBANDS]) -> [f32; 64] {
         plus[k] = s[k] + s[31 - k];
         minus[k] = s[k] - s[31 - k];
     }
-    // The 32 distinct DCT outputs G[0..31].
+    // The 32 distinct DCT outputs G[0..31], `k` outer: each `G[m]` still sums
+    // its 16 terms in `k` order, so this is bit-identical to one dot product per
+    // `m` (pinned by `matrixing_fast_matches_serial`), but the 32 accumulators
+    // are independent. One `m` at a time was a chain of 16 dependent adds, and
+    // this scalar twin is the whole matrixing on wasm32 without simd128.
+    let ct = half_dct_t();
     let mut g = [0f32; 32];
-    for (m, gm) in g.iter_mut().enumerate() {
-        let src = if m & 1 == 0 { &plus } else { &minus };
-        let mut acc = 0f32;
-        for k in 0..16 {
-            acc += c[m][k] * src[k];
+    for k in 0..16 {
+        let (p, q) = (plus[k], minus[k]);
+        for m in (0..32).step_by(2) {
+            g[m] += ct[k][m] * p;
+            g[m + 1] += ct[k][m + 1] * q;
         }
-        *gm = acc;
     }
     // Map G → the 64 V outputs by sign/index (V[16] = 0).
     expand_g(&g)
@@ -1204,6 +1207,43 @@ mod tests {
                 .iter()
                 .zip(&fb1)
                 .all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    /// The scalar matrixing runs `k` outer for independent accumulators; this is
+    /// the one-dot-product-per-`m` form it replaced, and the two must agree bit
+    /// for bit, signed zeros included.
+    #[test]
+    fn matrixing_fast_matches_serial() {
+        let serial = |s: &[f32; SUBBANDS]| {
+            let c = half_dct();
+            let plus: [f32; 16] = std::array::from_fn(|k| s[k] + s[31 - k]);
+            let minus: [f32; 16] = std::array::from_fn(|k| s[k] - s[31 - k]);
+            let g: [f32; 32] = std::array::from_fn(|m| {
+                let src = if m & 1 == 0 { &plus } else { &minus };
+                let mut acc = 0f32;
+                for k in 0..16 {
+                    acc += c[m][k] * src[k];
+                }
+                acc
+            });
+            expand_g(&g)
+        };
+        let mut st = 0x6A09_E667u32;
+        for trial in 0..512 {
+            let s: [f32; SUBBANDS] = std::array::from_fn(|k| {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match (st >> 28, k * 3 + trial) {
+                    (0, _) => 0.0,
+                    (1, _) => -0.0,
+                    (_, x) if x % 7 == 0 => 0.0,
+                    _ => (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5,
+                }
+            });
+            let (a, b) = (matrixing_fast(&s), serial(&s));
+            for i in 0..64 {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "V[{i}] trial {trial}");
+            }
         }
     }
 

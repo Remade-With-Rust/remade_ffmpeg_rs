@@ -5,6 +5,7 @@
 #
 #   cargo +nightly fuzz run decode            # stream decoder (Mp3Decoder)
 #   cargo +nightly fuzz run decode_frame      # frame-level decoder + header parse
+#   cargo +nightly fuzz run huffman           # scalefactors + Huffman + fused dequant
 #   cargo +nightly fuzz run encode            # encoder on hostile PCM + config
 #   cargo +nightly fuzz run pipelined         # two-thread decoder == serial
 #   cargo +nightly fuzz run encode_parallel   # parallel encoder == one encoder
@@ -65,3 +66,10 @@ name = "encode_parallel"
 path = "fuzz_targets/encode_parallel.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "huffman"
+path = "fuzz_targets/huffman.rs"
+test = false
+doc = false
+bench = false

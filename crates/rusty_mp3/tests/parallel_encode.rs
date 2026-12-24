@@ -118,6 +118,35 @@ fn every_rate_mode_and_channel_count_gives_the_same_bytes() {
     }
 }
 
+/// Frames coded on their own, VBR and CBR above 256 kbps, are split into
+/// pieces as well, with seams wherever the thread count puts them.
+#[test]
+fn frames_coded_alone_give_the_same_bytes_in_pieces() {
+    for (bitrate_kbps, vbr_quality) in [
+        (0, Some(245.0)),
+        (0, Some(130.0)),
+        (0, Some(65.0)),
+        (320, None),
+    ] {
+        for rate in [44_100, 48_000, 32_000, 22_050] {
+            for channels in [1, 2] {
+                let pcm = material(12.0, channels, 9);
+                let config = Mp3EncoderConfig {
+                    bitrate_kbps,
+                    vbr_quality,
+                };
+                for threads in [2, 5, 8] {
+                    let (one, many) = both(config, &pcm, channels as u16, rate, threads);
+                    assert!(
+                        one == many,
+                        "{bitrate_kbps} kbps, {vbr_quality:?}, {rate} Hz, {channels} channels, {threads} threads"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Lengths around the frame size and the smallest piece, samples that are not
 /// numbers or far too loud, and a last sample instant that is incomplete.
 #[test]

@@ -9,6 +9,53 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Quality
+
+Encoder output changes. All three are from ishubham21, as are the parallel VBR, the
+reused tries and the faster decoding below.
+
+- **Cheapest split of the big-values region** (#362). Long granules priced one
+  fixed split into thirds; the encoder now takes the cheapest of all 128 the
+  side info can signal, passing over those that cannot win.
+- **Block switching that looks ahead** (#363). Attacks are judged on the samples a
+  granule's short windows really hold, against the energy before them, and the
+  granule before an attack becomes a start window in time. Less pre-echo.
+- **Granule 1 reuses granule 0's scalefactors** (#364) wherever a group of bands
+  repeats them (`scfsi`).
+
+### Performance
+
+- **`encode_f32_parallel` runs VBR, CBR above 256 kbps and the MPEG-2/2.5
+  rates on several threads.** Their frames are coded from the analysis state
+  alone, so pieces meet as CBR pieces do; the VBR frame sizes are assembled
+  afterwards, in order. Five minutes of stereo at VBR `-q:a 4`, 8 threads on an
+  M4 Pro: 0.67 s to 0.12 s wall time. Output is byte-identical to one thread.
+- **Shaping codes a try once when it repeats the one before.** About a fifth of
+  the distance search's tries at 128 kbps stereo come to the same global gain
+  and scalefactors as the try before; they reuse its bits instead of
+  quantizing and costing the granule again. Byte-identical.
+- **Decoding skips the transform on silent subbands** (#365). A long block's
+  36-point IMDCT has a known answer when all its input lines are zero, so it is
+  written instead of computed. The scalar transforms, used on WebAssembly
+  without `simd128`, also keep their sums independent of each other.
+  Byte-identical on every target.
+- **Choosing Huffman tables uses AVX2 where the CPU has it**, for every try of the
+  rate search and for the split search above. The search also keeps the granule
+  it has when its last plan is the one that granule was coded with. Output is
+  the same with and without AVX2.
+- **One pass less over every granule.** The split search prices the last coding of
+  a granule as well, and at VBR, where the distance is given, there is no trial
+  coding before it. Tables with escapes are looked up by the size of the peak,
+  codewords are written with their escapes and signs as one field, and the attack
+  detector sums each block once for the granules that share it.
+  Two rare cases come out differently from pricing the long way: a VBR granule
+  whose trial would have passed 4,095 bits keeps its quality target, and an attack
+  within rounding of the detector's threshold may be judged the other way.
+
+### Testing
+
+- A `huffman` fuzz target for the entropy stage (#365), run by CI with the others.
+
 ## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
 
 ### Performance

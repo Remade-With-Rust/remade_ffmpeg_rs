@@ -46,9 +46,9 @@ fn encode(pcm: &[f32], kbps: u32, threads: usize) -> Vec<u8> {
 fn output_is_identical_on_every_platform() {
     let pcm = material(44_100 * 3);
     for (kbps, expect) in [
-        (96, 0x7b1c_9b4e_26da_1c34_u64),
-        (128, 0xd27f_d01f_3eb4_f536),
-        (320, 0xef75_fb1e_487e_c45f),
+        (96, 0xf675_2efa_148a_29a1_u64),
+        (128, 0x73fc_3e1a_dc14_4f53),
+        (320, 0xfb31_4b9f_9c03_b9ea),
     ] {
         for threads in [1, 4] {
             assert_eq!(
@@ -88,7 +88,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
                 2,
                 44_100,
             ),
-            0x5235_bf71_8ef4_e81a_u64,
+            0x3deb_a66b_5e83_d761_u64,
         ),
         (
             "mono 128 kbps",
@@ -101,7 +101,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
                 1,
                 44_100,
             ),
-            0x9ab2_9fde_c6de_5867,
+            0xcdcf_572f_2611_9cd8,
         ),
         (
             "22.05 kHz 64 kbps",
@@ -114,7 +114,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
                 2,
                 22_050,
             ),
-            0x5f6a_5a0e_571c_becc,
+            0xcd9f_b826_18a0_9958,
         ),
     ];
     let thirty_two = material(32_000 * 3);
@@ -129,7 +129,7 @@ fn vbr_mono_and_low_rate_output_is_identical_on_every_platform() {
             2,
             32_000,
         ),
-        0x29da_03ad_8b46_7f57_u64,
+        0x0b7f_5e09_5ea6_c49d_u64,
     )]);
     for (name, mp3, expect) in cases {
         assert_eq!(fnv(&mp3), expect, "{name}: {:#018x}", fnv(&mp3));

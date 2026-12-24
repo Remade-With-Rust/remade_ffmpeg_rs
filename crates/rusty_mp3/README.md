@@ -110,8 +110,8 @@ so that players can trim the encoder's delay and padding.
 To encode a complete buffer on several threads, call
 `encoder.encode_f32_parallel(&pcm, channels, rate, threads)` in place of the push,
 finish and drain steps. The output is byte-identical to the streaming encoder's.
-CBR at 32 to 48 kHz and up to 256 kbps runs in parallel; everything else runs on
-the calling thread.
+Every rate mode runs in parallel, VBR included; short inputs, and everything on
+WebAssembly, run on the calling thread.
 
 ## API overview
 
