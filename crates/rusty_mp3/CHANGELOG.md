@@ -9,6 +9,14 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Performance
+
+- **`encode_f32_parallel` runs VBR, CBR above 256 kbps and the MPEG-2/2.5
+  rates on several threads.** Their frames are coded from the analysis state
+  alone, so pieces meet as CBR pieces do; the VBR frame sizes are assembled
+  afterwards, in order. Five minutes of stereo at VBR `-q:a 4`, 8 threads on an
+  M4 Pro: 0.67 s to 0.12 s wall time. Output is byte-identical to one thread.
+
 ## [1.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.0...rusty_mp3-v1.7.1) - 2026-12-22
 
 ### Performance

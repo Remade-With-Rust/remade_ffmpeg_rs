@@ -212,7 +212,7 @@ pub mod prof {
 /// One reservoir frame before assembly: its header, side info and raw main data.
 pub(crate) type BankedFrame = (FrameHeader, SideInfo, Vec<u8>);
 
-/// What one reservoir frame hands the next ([`Mp3Encode::boundary`]): the rate
+/// What one frame hands the next ([`Mp3Encode::boundary`]): the rate
 /// control exactly, the filterbank and MDCT memories as a 64-bit digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Boundary {
@@ -391,16 +391,45 @@ impl Mp3Encode {
         channels: &[C],
         quality: Option<f32>,
     ) -> Result<Vec<u8>> {
+        let frame = self.encode_frame_alone(header, channels, quality);
+        Ok(self.format_alone(&frame))
+    }
+
+    /// [`encode_frame`](Self::encode_frame) up to its header, side info and
+    /// main data, for the caller to format with
+    /// [`format_alone`](Self::format_alone) or, for a VBR frame of a rate whose
+    /// frames are sized, to size and assemble with the bit reservoir. A frame's
+    /// bits depend on nothing but the analysis state and its own samples, so
+    /// frames can be coded on several threads.
+    pub(crate) fn encode_frame_alone<C: AsRef<[f32]>>(
+        &mut self,
+        header: &FrameHeader,
+        channels: &[C],
+        quality: Option<f32>,
+    ) -> BankedFrame {
         // B7 (streaming, reservoir-free): the frame's whole region is its own budget.
         let frame_budget = bitstream::region_capacity(header) * 8;
         let (fheader, side, main_data, _pe) =
             self.encode_frame_raw(header, channels, quality, |_pe| frame_budget);
-        Ok(bitstream::format(
-            &fheader,
-            &side,
-            &main_data,
-            &mut self.reservoir,
-        ))
+        (fheader, side, main_data)
+    }
+
+    /// [`encode_frame_alone`](Self::encode_frame_alone), banked for
+    /// [`take_banked`](Self::take_banked).
+    pub(crate) fn bank_frame_alone<C: AsRef<[f32]>>(
+        &mut self,
+        header: &FrameHeader,
+        channels: &[C],
+        quality: Option<f32>,
+    ) {
+        let frame = self.encode_frame_alone(header, channels, quality);
+        self.resv_frames.push(frame);
+    }
+
+    /// A frame from [`encode_frame_alone`](Self::encode_frame_alone) as the
+    /// bytes [`encode_frame`](Self::encode_frame) gives.
+    pub(crate) fn format_alone(&mut self, (header, side, main_data): &BankedFrame) -> Vec<u8> {
+        bitstream::format(header, side, main_data, &mut self.reservoir)
     }
 
     /// **3R1** — encode a CBR frame into the reservoir buffer: the causal PE-weighted
@@ -495,7 +524,7 @@ impl Mp3Encode {
         self.resv_bank = RESV_MAX_BANK;
     }
 
-    /// Everything one reservoir frame hands the next. Two encoders with equal
+    /// Everything one frame hands the next. Two encoders with equal
     /// boundaries encode the same audio into the same raw frames from then on,
     /// which is what lets
     /// [`Mp3Encoder::encode_f32_parallel`](crate::Mp3Encoder::encode_f32_parallel)
@@ -580,18 +609,6 @@ impl Mp3Encode {
     /// budget chosen by `budget_fn(frame_pe)` — the seam that lets B7 pass a flat
     /// per-region budget and 3R1 pass a reservoir-weighted one. Returns the (possibly
     /// M/S) header, side info, raw main data, and the frame's total perceptual entropy.
-    /// Encode a VBR frame to its header, side info and main data, for the
-    /// caller to size and assemble with the bit reservoir.
-    pub(crate) fn encode_frame_vbr<C: AsRef<[f32]>>(
-        &mut self,
-        header: &FrameHeader,
-        channels: &[C],
-        quality: f32,
-    ) -> (FrameHeader, SideInfo, Vec<u8>) {
-        let (h, s, d, _) = self.encode_frame_raw(header, channels, Some(quality), |_| 0);
-        (h, s, d)
-    }
-
     fn encode_frame_raw<C: AsRef<[f32]>>(
         &mut self,
         header: &FrameHeader,

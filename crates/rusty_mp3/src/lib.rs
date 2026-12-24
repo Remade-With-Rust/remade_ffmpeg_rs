@@ -1683,11 +1683,10 @@ impl Mp3Encoder {
     /// [`next_packet`](Self::next_packet) give, whatever `threads` is. No more
     /// threads run than the machine has cores.
     ///
-    /// CBR up to 256 kbps at 32, 44.1 and 48 kHz is encoded in parallel. VBR,
-    /// higher bitrates, lower sample rates and short inputs are encoded on the
-    /// calling thread, as is everything on WebAssembly, and so is an encoder
-    /// that has already been given audio: that audio comes first in the stream,
-    /// with any packets not yet taken.
+    /// Every rate mode and sample rate is encoded in parallel. Short inputs are
+    /// encoded on the calling thread, as is everything on WebAssembly, and so
+    /// is an encoder that has already been given audio: that audio comes first
+    /// in the stream, with any packets not yet taken.
     ///
     /// The frames are analysed in pieces, each on its own thread. A piece
     /// starts its encoder a few frames early, so its filterbank, MDCT overlap
@@ -1695,8 +1694,11 @@ impl Mp3Encoder {
     /// where its encoder state equals that of the encoder before it, which
     /// runs on past its own piece until they meet. Pieces that never meet are
     /// encoded in order from the previous encoder, so the result never
-    /// depends on how the work was split. The bit reservoir and the tag are
-    /// then assembled once, in order, as `finish` does.
+    /// depends on how the work was split. A VBR frame, or a CBR frame above
+    /// 256 kbps or below 32 kHz, is coded from the analysis alone, so there the
+    /// bank plays no part and only the analysis state settles. The bit reservoir,
+    /// VBR frame sizes and the tag are then assembled once, in order, as
+    /// `finish` does.
     ///
     /// ```
     /// use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
@@ -1729,7 +1731,6 @@ impl Mp3Encoder {
                 if fresh
                     && threads > 1
                     && !cfg!(target_arch = "wasm32")
-                    && self.reservoir
                     && !self.resv_lookahead
                     && samples >= header.version.samples_per_frame() =>
             {
@@ -1745,11 +1746,21 @@ impl Mp3Encoder {
                     pcm: interleaved,
                     in_ch,
                     samples,
-                    gain: self.resv_gain,
+                    rate: if self.reservoir {
+                        parallel::Rate::Reservoir(self.resv_gain)
+                    } else {
+                        parallel::Rate::Alone(self.quality)
+                    },
                     total: total as usize,
                 }
                 .banked(threads);
-                self.state.set_banked(banked);
+                if self.reservoir {
+                    self.state.set_banked(banked);
+                } else {
+                    for frame in banked {
+                        self.emit_alone(&header, frame);
+                    }
+                }
                 self.complete(&header);
                 self.eof = true;
             }
@@ -1780,6 +1791,43 @@ impl Mp3Encoder {
         }
         self.queue.extend(self.tag_placeholder.take());
         self.queue.push_back(frame);
+    }
+
+    /// Send on a frame from [`encode::Mp3Encode::encode_frame_alone`]: a VBR
+    /// frame of a rate whose frames are sized gets the smallest bitrate that
+    /// holds it with what earlier frames left, and goes into the bit
+    /// reservoir; any other is formatted on its own.
+    fn emit_alone(&mut self, header: &FrameHeader, frame: encode::BankedFrame) {
+        if self.quality.is_none() || !encode::sizes_vbr_frames(header) {
+            let bytes = self.state.format_alone(&frame);
+            self.emit(bytes);
+            return;
+        }
+        let (mut h, si, data) = frame;
+        h.bitrate_kbps = tables::BITRATE_V1_L3[1..15]
+            .iter()
+            .copied()
+            .find(|&kbps| {
+                let mut at = h.clone();
+                at.bitrate_kbps = kbps;
+                encode::bitstream::region_capacity(&at) + self.vbr_banked >= data.len()
+            })
+            .unwrap_or(320);
+        let room = encode::bitstream::region_capacity(&h);
+        self.vbr_banked = (self.vbr_banked + room).saturating_sub(data.len()).min(511);
+        let (assembler, queue, stats, placeholder) = (
+            &mut self.assembler,
+            &mut self.queue,
+            &mut self.tag_stats,
+            &mut self.tag_placeholder,
+        );
+        assembler.push(h, si, &data, &mut |f| {
+            if let Some(stats) = stats.as_mut() {
+                stats.add_frame(&f);
+            }
+            queue.extend(placeholder.take());
+            queue.push_back(f);
+        });
     }
 
     /// Emit a frame for each full 1152-sample-per-channel block accumulated.
@@ -1829,40 +1877,9 @@ impl Mp3Encoder {
                         queue.push_back(f);
                     });
                 }
-            } else if let Some(quality) = self.quality.filter(|_| encode::sizes_vbr_frames(&header))
-            {
-                let (mut h, si, data) = self.state.encode_frame_vbr(&header, block, quality);
-                h.bitrate_kbps = tables::BITRATE_V1_L3[1..15]
-                    .iter()
-                    .copied()
-                    .find(|&kbps| {
-                        let mut at = h.clone();
-                        at.bitrate_kbps = kbps;
-                        encode::bitstream::region_capacity(&at) + self.vbr_banked >= data.len()
-                    })
-                    .unwrap_or(320);
-                let room = encode::bitstream::region_capacity(&h);
-                self.vbr_banked = (self.vbr_banked + room).saturating_sub(data.len()).min(511);
-                let (assembler, queue, stats, placeholder) = (
-                    &mut self.assembler,
-                    &mut self.queue,
-                    &mut self.tag_stats,
-                    &mut self.tag_placeholder,
-                );
-                assembler.push(h, si, &data, &mut |f| {
-                    if let Some(stats) = stats.as_mut() {
-                        stats.add_frame(&f);
-                    }
-                    queue.extend(placeholder.take());
-                    queue.push_back(f);
-                });
-            } else if let Ok(bytes) = self.state.encode_frame(&header, block, self.quality) {
-                // Not `emit`: `block` still borrows the staging buffers.
-                if let Some(stats) = self.tag_stats.as_mut() {
-                    stats.add_frame(&bytes);
-                }
-                self.queue.extend(self.tag_placeholder.take());
-                self.queue.push_back(bytes);
+            } else {
+                let frame = self.state.encode_frame_alone(&header, block, self.quality);
+                self.emit_alone(&header, frame);
             }
             off += spf;
         }
