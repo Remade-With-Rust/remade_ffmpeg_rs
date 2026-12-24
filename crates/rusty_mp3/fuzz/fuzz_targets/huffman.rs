@@ -2,7 +2,9 @@
 //! the input, then scalefactors, the Huffman decode and the fused long-block
 //! dequant for every granule and channel, over main data of any length and a
 //! `part2_3_length` that may run past it. Must never panic or read out of
-//! bounds, and both decodes must agree on the line count they report.
+//! bounds. The table decode must match the pre-D9 decode (`decode_reference`)
+//! bit for bit: every coefficient, the line count and the end position. The
+//! fused dequant must agree on the line count and the position.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use rusty_mp3::decode::{huffman, scalefactors, sideinfo};
@@ -31,8 +33,13 @@ fuzz_target!(|data: &[u8]| {
             let sf = scalefactors::decode(main, &mut pos, &h, &si, gr, ch, first[ch].as_ref());
             let end = start + usize::from(gi.part2_3_length);
             let mut a = pos;
-            let (_, nz) = huffman::decode(main, &mut a, end, &h, gi);
+            let (lines, nz) = huffman::decode(main, &mut a, end, &h, gi);
             assert!(nz <= GRANULE_LINES);
+            let mut r = pos;
+            let (want, nz_ref) = huffman::decode_reference(main, &mut r, end, &h, gi);
+            assert_eq!(lines, want);
+            assert_eq!(nz, nz_ref);
+            assert_eq!(a, r);
             if !(gi.window_switching && gi.block_type == BlockType::Short) {
                 let mut b = pos;
                 let mut out = [0f32; GRANULE_LINES];

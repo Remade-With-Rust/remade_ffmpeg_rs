@@ -9,6 +9,17 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Performance
+
+- **Long blocks decode in NEON registers from end to end on aarch64** (#373, from
+  ishubham21), as they already did with AVX and `simd128`. Byte-identical.
+
+### Testing
+
+- The `huffman` fuzz target compares the table decode with the reference decode,
+  bit for bit, and new tests pin the sign of zero that every NEON and `simd128` sum
+  starts from (#373).
+
 ## [1.8.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.7.1...rusty_mp3-v1.8.0) - 2026-12-24
 
 Better sound at the same bitrate, and faster encoding and decoding. Most of it is

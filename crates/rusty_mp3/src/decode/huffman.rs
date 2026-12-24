@@ -338,7 +338,7 @@ pub struct QuadTable {
 impl QuadTable {
     /// Decode one (v, w, x, y) quad: index bits give magnitudes (0/1), each
     /// non-zero followed by a sign bit. The reference for the count1 LUT.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     fn read(&self, r: &mut BitReader) -> (i32, i32, i32, i32) {
         let idx = self.book.decode_index(r).unwrap_or(0);
         let mut q = [
@@ -909,8 +909,9 @@ impl<'a> BitCache<'a> {
     }
 }
 
-/// The pre-D9 decode, verbatim -- the oracle [`decode`] is gated against.
-#[cfg(test)]
+/// The pre-D9 decode, verbatim -- the oracle [`decode`] is gated against, in
+/// the tests and in the `huffman` fuzz target.
+#[cfg(any(test, fuzzing))]
 pub fn decode_reference(
     main: &[u8],
     bit_pos: &mut usize,
