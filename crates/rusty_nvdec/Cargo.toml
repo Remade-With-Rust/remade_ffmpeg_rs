@@ -14,8 +14,6 @@ documentation = "https://docs.rs/rusty_nvdec"
 readme = "README.md"
 keywords = ["nvdec", "nvidia", "cuvid", "hevc", "h264"]
 categories = ["multimedia::video", "hardware-support", "external-ffi-bindings"]
-# Not released yet.
-publish = false
 # The hardware tests and the examples ship with the crate: they are how a
 # user checks it against their own GPU and driver.
 include = [

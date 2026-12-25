@@ -3,7 +3,8 @@
 A pure-Rust front end to NVIDIA's NVDEC hardware video decoder: no C headers, no `bindgen`, no
 `-sys` crate, no C toolchain in the build. The decoding twin of `rusty_nvenc`.
 
-**Not released yet.** The API will change.
+**An early release: the API may still change.** Checked on Windows with one GPU, an RTX 4060 Laptop.
+The Linux code compiles but has not been run with a GPU yet.
 
 ## What it is
 

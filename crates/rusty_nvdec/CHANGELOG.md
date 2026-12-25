@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/releases/tag/rusty_nvdec-v0.1.0) - 2026-12-25
+
 ### Added
 
 - The NVDEC API 12.1 types, written by hand and checked at compile time against the C headers'
