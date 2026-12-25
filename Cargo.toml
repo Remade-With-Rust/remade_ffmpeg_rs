@@ -119,6 +119,10 @@ rff-codec-mp3 = { path = "crates/rff-codec-mp3", version = "1.2.6" }
 rusty_vp9 = { path = "crates/rusty_vp9", version = "0.4.0" }
 # hevc, flac: published from their own repositories, like rusty_jpeg.
 rusty_h265 = "1.0"
+# NVIDIA GPUs: no dependencies of their own, and the driver is only opened when
+# one is used (crates/rff/src/nvidia).
+rusty_nvenc = { path = "crates/rusty_nvenc", version = "0.8.0" }
+rusty_nvdec = { path = "crates/rusty_nvdec", version = "0.1.0" }
 rusty_flac = "0.6"
 rusty_mp3 = { path = "crates/rusty_mp3", version = "1.8.1" }
 rusty_aac = { path = "crates/rusty_aac", version = "2.3.1" }

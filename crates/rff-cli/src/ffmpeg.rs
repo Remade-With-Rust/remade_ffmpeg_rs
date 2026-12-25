@@ -95,6 +95,9 @@ fn print_help() {
     println!("  -f FMT             force container format for the next input/output");
     println!("  -c:v CODEC         video codec for the output (e.g. h264, copy)");
     println!("  -c:a CODEC         audio codec for the output (e.g. opus, copy)");
+    println!("  -c:v NAME_nvenc    encode on an NVIDIA GPU: h264_nvenc, hevc_nvenc, av1_nvenc");
+    println!("                     (-preset p1..p7, -tune hq|uhq|ll|ull, -cq N, -qp N, -b:v RATE)");
+    println!("  -hwaccel cuda      decode the input on an NVIDIA GPU (before -i)");
     println!("  -b:v / -b:a RATE   target bitrate (e.g. 2M, 128k)");
     println!("  -preset P          encoder speed/quality (h264: fast|medium|slow)");
     println!("  -profile P         encoder profile (h264: baseline|main|high)");
@@ -133,6 +136,12 @@ fn print_codecs(engine: &Engine) {
             codec.name,
             codec.long_name
         );
+    }
+    println!("On an NVIDIA GPU, only when named (-c:v NAME; decoders before -i):");
+    let encoders = rff::nvidia::ENCODERS.iter().map(|c| (c, ".E"));
+    let decoders = rff::nvidia::DECODERS.iter().map(|c| (c, "D."));
+    for (codec, what) in encoders.chain(decoders) {
+        println!(" {what} video     {:<11} {}", codec.name, codec.long_name);
     }
 }
 

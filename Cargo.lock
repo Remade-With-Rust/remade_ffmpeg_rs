@@ -4916,6 +4916,8 @@ dependencies = [
  "rff-resample",
  "rff-targets",
  "rusty_alloc-api",
+ "rusty_nvdec",
+ "rusty_nvenc",
 ]
 
 [[package]]

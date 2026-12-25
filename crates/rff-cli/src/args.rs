@@ -18,6 +18,7 @@
 
 use std::path::PathBuf;
 
+use rff::nvidia;
 use rff::transcode::{InputSpec, MapSelector, MapSpec, OutputSpec, StreamCodec, TranscodeSpec};
 use rff_core::{CodecId, Dictionary, MediaType, PixelFormat};
 
@@ -106,6 +107,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut metadata = Dictionary::new();
     let mut copy_audio = false;
     let mut format_options = Dictionary::new();
+    // `-c:v h264_nvenc`: the encoder's name, and the options only it knows.
+    let mut hardware_encoder: Option<nvidia::HardwareCodec> = None;
+    let mut hardware_opts = Dictionary::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -162,8 +166,46 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 
             // Codec selection: -c / -codec (optionally :v / :a), and the legacy
             // -vcodec / -acodec aliases.
+            "c" | "codec" | "vcodec"
+                if (base == "vcodec" || spec.is_none_or(|s| s.starts_with('v')))
+                    && args.get(i + 1).is_some_and(|name| is_hardware(name)) =>
+            {
+                let name = take_value(args, &mut i, arg)?;
+                if let Some(encoder) = nvidia::encoder_named(&name) {
+                    video_codec = Some(encoder.codec);
+                    hardware_encoder = Some(encoder);
+                } else if inputs.is_empty() {
+                    format_options.set(nvidia::DECODER, name);
+                } else {
+                    return Err(format!(
+                        "`{name}` is a decoder: it goes before the first `-i`"
+                    ));
+                }
+            }
+            // `-hwaccel cuda`: decode on the GPU where it can.
+            "hwaccel" => {
+                let name = take_value(args, &mut i, arg)?;
+                match name.as_str() {
+                    "cuda" | "nvdec" | "cuvid" => {
+                        if format_options.get(nvidia::DECODER).is_none() {
+                            format_options.set(nvidia::DECODER, nvidia::DECODER_AUTO);
+                        }
+                    }
+                    "none" => {}
+                    other => warnings.push(format!(
+                        "-hwaccel {other}: not supported (cuda is); decoding in software"
+                    )),
+                }
+            }
+            // Decoded frames always pass through main memory here.
+            "hwaccel_output_format" => {
+                let _ = take_value(args, &mut i, arg)?;
+            }
             "c" | "codec" => {
                 let name = take_value(args, &mut i, arg)?;
+                if spec.is_none_or(|s| s.starts_with('v')) {
+                    hardware_encoder = None;
+                }
                 if spec.is_none_or(|s| s.starts_with('a')) {
                     copy_audio = name == "copy";
                 }
@@ -179,6 +221,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "vcodec" => {
                 let name = take_value(args, &mut i, arg)?;
+                hardware_encoder = None;
                 apply_codec(
                     Some("v"),
                     &name,
@@ -407,6 +450,21 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
             }
 
+            // What only the encoders on the GPU take. Whether there is one is
+            // known at the end.
+            "rc" | "cq" | "tune" | "bf" | "maxrate" | "bufsize" | "rc-lookahead"
+            | "rc_lookahead" | "tf_level" | "multipass" | "spatial-aq" | "spatial_aq"
+            | "aq-strength" | "temporal-aq" | "temporal_aq" | "gpu"
+                if i + 2 < args.len() =>
+            {
+                let value = take_value(args, &mut i, arg)?;
+                let key = match base {
+                    "tf_level" => base.to_string(),
+                    _ => base.replace('_', "-"),
+                };
+                hardware_opts.set(key, value);
+            }
+
             // Anything else: accept gracefully. Best-effort consume a trailing
             // value so we don't mistake it for the output path — but never the
             // last argument, which is where the output path goes.
@@ -428,6 +486,20 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             warnings,
             action,
         });
+    }
+
+    match hardware_encoder {
+        Some(encoder) => {
+            video_opts.set(nvidia::ENCODER, encoder.name);
+            for (key, value) in hardware_opts.iter() {
+                video_opts.set(key, value);
+            }
+        }
+        None => {
+            for (key, _) in hardware_opts.iter() {
+                warnings.push(format!("unrecognized option `-{key}` (ignored)"));
+            }
+        }
     }
 
     // Options for the audio with no codec named: they are for the one the output calls for.
@@ -549,6 +621,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         warnings,
         action: Action::Transcode(spec),
     })
+}
+
+/// Whether `name` is an encoder or decoder on an NVIDIA GPU.
+fn is_hardware(name: &str) -> bool {
+    nvidia::encoder_named(name).is_some() || nvidia::decoder_named(name).is_some()
 }
 
 /// Consume and return the value following an option, advancing the cursor.
@@ -729,6 +806,72 @@ mod tests {
         assert_eq!(out.video_codec.map(|c| c.codec), Some(CodecId::Hevc));
         let (out, _) = output(&["-i", "src.mp4", "-c:v", "copy", "out.mkv"]);
         assert!(out.video_codec.is_none());
+    }
+
+    #[test]
+    fn gpu_encoders_and_decoders_are_chosen_by_name() {
+        let (out, warnings) = output(&[
+            "-hwaccel",
+            "cuda",
+            "-i",
+            "a.mp4",
+            "-c:v",
+            "hevc_nvenc",
+            "-preset",
+            "p5",
+            "-tune",
+            "uhq",
+            "-spatial_aq",
+            "1",
+            "-cq",
+            "24",
+            "out.mp4",
+        ]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let video = out.video_codec.expect("a video codec");
+        assert_eq!(video.codec, CodecId::Hevc);
+        for (key, value) in [
+            (nvidia::ENCODER, "hevc_nvenc"),
+            ("preset", "p5"),
+            ("tune", "uhq"),
+            ("spatial-aq", "1"),
+            ("cq", "24"),
+        ] {
+            assert_eq!(video.options.get(key), Some(value), "{key}");
+        }
+        assert_eq!(out.format_options.get(nvidia::DECODER), Some("cuda"));
+
+        let (out, _) = output(&[
+            "-c:v",
+            "av1_cuvid",
+            "-i",
+            "a.mkv",
+            "-vcodec",
+            "av1_nvenc",
+            "o.mkv",
+        ]);
+        assert_eq!(out.format_options.get(nvidia::DECODER), Some("av1_cuvid"));
+        assert_eq!(out.video_codec.map(|c| c.codec), Some(CodecId::Avif));
+    }
+
+    #[test]
+    fn nothing_runs_on_the_gpu_unasked() {
+        let (out, warnings) = output(&[
+            "-i",
+            "a.mp4",
+            "-c:v",
+            "h264_nvenc",
+            "-c:v",
+            "h264",
+            "-rc",
+            "vbr",
+            "out.mp4",
+        ]);
+        let options = out.video_codec.expect("a video codec").options;
+        assert!(options.is_empty() && out.format_options.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let args = ["-i", "a.mp4", "-c:v", "h264_cuvid", "o.mp4"].map(String::from);
+        assert!(parse(&args).err().expect("too late").contains("before"));
     }
 
     #[test]
