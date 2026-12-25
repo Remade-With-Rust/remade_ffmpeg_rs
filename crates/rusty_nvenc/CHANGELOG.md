@@ -22,6 +22,8 @@ Compression:
   codecs) and `Config::lookahead_level`. They need NVENC API 12.2 or 13.0; `Config::required_api` says which,
   and an older driver ends in `Error::DriverTooOld`. A configuration without them still speaks API 12.1
   and runs on the same drivers as before.
+- The README compares the best settings with x264, x265 and SVT-AV1, in bitrate and in speed. AV1 in software makes
+  smaller files.
 - **`Config::lookahead`** (`Lookahead`) and **`Config::multi_pass`** (`MultiPass`), on every preset.
 - **Constant quality:** `RateControl::ConstantQuality` with a `TargetQuality`, and an optional ceiling on the
   bitrate.

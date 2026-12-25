@@ -367,8 +367,8 @@ assert_eq!(config.required_api().to_string(), "13.0");
   its session at the version its configuration needs; an older driver ends in `Error::DriverTooOld`.
 - What you set yourself wins over the tuning. Its filter goes off with fewer than 4 B-frames, zero reorder
   delay, intra refresh or intra-only.
-- They are for recording and transcoding: the tuning holds back tens of frames, and the encode is slower. How
-  much slower has not been measured here: `tools/nvenc/time_newer.sh` and `rate_clock.sh` do that.
+- They are for recording and transcoding: the tuning holds back tens of frames, and the encode is about half as fast:
+  210 frames a second in 1080p instead of 390 to 490, see [Against software encoders](#against-software-encoders).
 
 ### Quality per bit
 
@@ -398,6 +398,56 @@ table shows, and on AV1 neither saves anything on average.
 The first five rows are this crate's streams. Those for lookahead and two passes were measured with FFmpeg's
 encoder. Its lookahead was set to 32, which is more than this crate takes (31 together with the B-frames); that both
 write the same bytes with lookahead was checked at depths 8, 16 and 28.
+
+### Against software encoders
+
+How this crate's best settings compare with FFmpeg's software encoders: bitrate at the same quality (BD-rate;
+negative means this crate needs fewer bits) by VMAF for each clip, and the means by VMAF and PSNR.
+
+| This crate | Against | crowd | town | trees | mean, VMAF | mean, PSNR |
+|---|---|---|---|---|---|---|
+| H.264, temporal filter and 4 B-frames | x264 medium | +15% | -16% | -24% | **-8%** | -18% |
+| H.264, temporal filter and 4 B-frames | x264 slow | +17% | -13% | -20% | **-5%** | -20% |
+| H.264, temporal filter and 4 B-frames | x264 veryslow | +23% | -8% | -16% | **0%** | -20% |
+| HEVC, ultra high quality | x265 medium | +5% | -36% | -35% | **-22%** | -16% |
+| HEVC, ultra high quality | x265 slow | +32% | -5% | -1% | **+9%** | -2% |
+| HEVC, ultra high quality | x265 veryslow | +36% | -11% | -4% | **+7%** | -4% |
+| AV1, ultra high quality | SVT-AV1 preset 8 | +10% | +47% | +49% | **+35%** | +16% |
+| AV1, ultra high quality | SVT-AV1 preset 6 | +23% | +114% | +95% | **+78%** | +40% |
+| AV1, ultra high quality | SVT-AV1 preset 4 | +35% | +149% | +113% | **+99%** | +56% |
+
+And how fast they are, in frames a second for 1080p, on the crowd clip:
+
+| | this crate, default | this crate, best setting | software, by preset |
+|---|---|---|---|
+| H.264 | 454 | 206 | x264 medium 62, slow 33, veryslow 10 |
+| HEVC | 486 | 207 | x265 medium 21, slow 9, veryslow 1 |
+| AV1 | 388 | 210 | SVT-AV1 preset 8 78, 6 40, 4 17 |
+
+What to take from it:
+
+- **H.264 and HEVC:** about the bitrate of x264 and x265 at their usual presets, at many times the speed. It depends
+  on the clip: noisy, slow pictures (town, trees) need as many bits here or fewer, the busy crowd needs more.
+- **AV1:** SVT-AV1 makes smaller files on every clip by VMAF, even at its fast preset 8. Take it when size matters
+  most, and this crate for live video, capture and bulk work.
+- **Between the codecs here,** AV1 is still the smallest: at ultra high quality it needs 7% fewer bits than HEVC, and 35%
+  fewer than H.264 with the temporal filter (means by VMAF).
+- **PSNR flatters this crate** against x264 and x265, which by default aim at how a picture looks and not at PSNR. Against
+  x264 slow and x265 slow with `-tune psnr`, it needs 5% and 12% more bits by PSNR.
+- **None of this is an advantage over FFmpeg's `*_nvenc` encoders.** They reach the same NVIDIA settings and write
+  the same bytes.
+
+How it was measured: the four clips of the table above, 120 frames each, with a keyframe every 150. This crate at preset
+P4, VBR at 0.75, 1.5, 3, 6, 12 and 24 Mbit/s. The software at five CRF values: 18 to 34 for x264 and x265, 27 to 62
+for SVT-AV1. Rates are those of the files. The VMAF mean leaves out the pedestrians, whose VMAF is near its limit at
+most rates; the PSNR mean has all four clips. FFmpeg 9.1 with x264 core 165, x265 4.3 and SVT-AV1 4.3, all at 8
+bits and otherwise at their defaults.
+
+Speed: medians of 5 rounds in alternating order (2 rounds for the slowest preset of each software encoder), Core
+i7-14650HX and RTX 4060 Laptop on mains power; this crate at CBR 12 Mbit/s with frames from CPU memory, the software at
+one CRF each (26, 28 and 45). The same arm run twice differed by up to 12%, and the software by up to about 40% between
+rounds, so read these as sizes and not as exact ratios. Four short clips are few: measure your own material before you
+decide by a few percent.
 
 ### Lost frames without keyframes
 
