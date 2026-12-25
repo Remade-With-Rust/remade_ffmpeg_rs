@@ -2753,6 +2753,101 @@ fn a_watched_encoder_gives_the_same_stream() {
     }
 }
 
+/// A watched encoder resized down, up and back, fed from CPU memory: every
+/// packet is the plain encoder's. (The worker used to split each frame at the
+/// configuration's size, so any resize ended the stream.)
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn a_watched_encoder_resizes() {
+    let sizes = [(640usize, 360usize), (320, 180), (960, 540), (640, 360)];
+    for b in [0u32, 2] {
+        let mut c = Config::hevc(640, 360);
+        c.b_frames = Some(b);
+        c.max_size = Some((960, 540));
+        let mut plain = Encoder::new(&c).expect("encoder");
+        let limit = std::time::Duration::from_secs(10);
+        let mut watched = rusty_nvenc::WatchedEncoder::new(&c, limit).expect("watched");
+        let (mut want, mut got, mut pts) = (Vec::new(), Vec::new(), 0u64);
+        for (k, &(w, h)) in sizes.iter().enumerate() {
+            let size = (w as u32, h as u32);
+            if k > 0 {
+                want.extend(plain.resize(size.0, size.1).expect("resize"));
+                got.extend(watched.resize(size.0, size.1).expect("watched resize"));
+            }
+            for t in 0..8 {
+                let f = sized_frame(w, h, t);
+                let frame = Frame::from_nv12(&f, size.0, size.1, pts).expect("frame");
+                want.extend(plain.encode(&frame).expect("encode"));
+                got.extend(watched.encode(&frame).expect("watched encode"));
+                pts += 1;
+            }
+        }
+        plain.finish().expect("finish");
+        watched.finish().expect("watched finish");
+        while let Some(p) = plain.receive_packet().expect("packet") {
+            want.push(p);
+        }
+        while let Some(p) = watched.receive_packet().expect("watched packet") {
+            got.push(p);
+        }
+        assert_eq!(want.len(), 32, "b{b}: every frame once");
+        assert_eq!(got, want, "b{b}");
+    }
+}
+
+/// A resize that is refused loses no packet. Refused for its size, before
+/// anything was disturbed, the stream is the one without the attempt; refused
+/// by the driver, after the pictures in flight were taken out, they come out
+/// next, in order.
+#[test]
+#[ignore = "needs an NVIDIA GPU and driver"]
+fn a_refused_resize_keeps_every_packet() {
+    fn run(c: &Config, refuse: Option<(u32, u32)>) -> Vec<Packet> {
+        let mut e = Encoder::new(c).expect("encoder");
+        let mut packets = Vec::new();
+        for t in 0..20u64 {
+            if let (10, Some((w, h))) = (t, refuse) {
+                assert!(e.resize(w, h).is_err(), "the resize must be refused");
+                assert_eq!((e.width(), e.height()), (640, 360));
+                assert_eq!(e.packets_received() as usize, packets.len());
+            }
+            let f = sized_frame(640, 360, t as usize);
+            let frame = Frame::from_nv12(&f, 640, 360, t).expect("frame");
+            packets.extend(e.encode(&frame).expect("encode"));
+        }
+        e.finish().expect("finish");
+        while let Some(p) = e.receive_packet().expect("packet") {
+            packets.push(p);
+        }
+        assert_eq!(e.packets_received(), 20);
+        packets
+    }
+    for codec in [rusty_nvenc::Codec::H264, rusty_nvenc::Codec::Hevc] {
+        for b in [0u32, 2] {
+            let mut c = match codec {
+                rusty_nvenc::Codec::H264 => Config::h264(640, 360),
+                _ => Config::hevc(640, 360),
+            };
+            c.b_frames = Some(b);
+            c.max_size = Some((640, 360));
+            let want = run(&c, None);
+            assert_eq!(run(&c, Some((1280, 720))), want, "{codec} b{b}");
+
+            #[cfg(feature = "fault-injection")]
+            {
+                c.fault = Some(rusty_nvenc::Fault::ResizeRefused);
+                let got = run(&c, Some((320, 180)));
+                // The stream was ended to empty the encoder, so the bytes
+                // after it may differ; the frames may not.
+                let mut frames: Vec<u64> = got.iter().map(|p| p.pts).collect();
+                frames.sort_unstable();
+                assert_eq!(frames, (0..20).collect::<Vec<_>>(), "{codec} b{b}");
+                assert!(got.windows(2).all(|p| p[0].dts < p[1].dts), "{codec} b{b}");
+            }
+        }
+    }
+}
+
 /// Variable bitrate with a ceiling holds roughly to its average and decodes.
 #[test]
 #[ignore = "needs an NVIDIA GPU and driver"]

@@ -60,14 +60,20 @@ fn session(driver: Driver, all: bool) {
         Ok(name) => println!("cuda: context on device 0: {name}"),
         Err(e) => println!("cuda: context on device 0 (name unavailable: {e})"),
     }
-    let session = match Session::open(Arc::new(driver), Arc::new(cuda)) {
+    // The newest version the crate speaks that the driver has: only then does
+    // the driver answer for the capabilities the newer versions added.
+    let api = [ApiVersion::V13_0, ApiVersion::V12_2]
+        .into_iter()
+        .find(|v| *v <= driver.max_supported_version())
+        .unwrap_or(ApiVersion::REQUIRED);
+    let session = match Session::open_with_api(Arc::new(driver), Arc::new(cuda), api) {
         Ok(session) => session,
         Err(e) => {
             println!("session: {e}");
             return;
         }
     };
-    println!("session: opened");
+    println!("session: opened at API {}", session.api_version());
 
     let codecs = match session.codecs() {
         Ok(codecs) => codecs,
@@ -121,6 +127,11 @@ fn session(driver: Driver, all: bool) {
         println!("  4:4:4:         {}", yes(caps.supports_yuv444()));
         println!("  lossless:      {}", yes(caps.supports_lossless()));
         println!("  lookahead:     {}", yes(caps.supports_lookahead()));
+        println!("    max level:   {}", caps.max_lookahead_level());
+        println!(
+            "  temporal filter: {}",
+            yes(caps.supports_temporal_filter())
+        );
         println!("  temporal AQ:   {}", yes(caps.supports_temporal_aq()));
         println!(
             "  weighted pred: {}",

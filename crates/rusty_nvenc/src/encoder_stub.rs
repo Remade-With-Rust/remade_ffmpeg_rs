@@ -3,6 +3,11 @@
 //! The type and its methods exist so that code using the encoder compiles
 //! everywhere; [`Encoder::new`] always fails with [`Error::Unsupported`], so
 //! no value of the type can exist and the other methods cannot be reached.
+//!
+//! Left out are only the methods whose parameters or results are types that
+//! exist nowhere else than on the driver's platforms (sessions, CUDA contexts
+//! and pictures, page-locked memory, textures). `tests/stub.rs` keeps the rest
+//! the same as the real encoder's.
 
 use core::convert::Infallible;
 
@@ -57,6 +62,12 @@ impl Encoder {
         match self.never {}
     }
 
+    /// The number of frames the encoder looks ahead.
+    #[must_use]
+    pub fn lookahead(&self) -> u32 {
+        match self.never {}
+    }
+
     /// Bytes between rows of the GPU surfaces frames are uploaded to.
     #[must_use]
     pub fn input_pitch(&self) -> u32 {
@@ -99,6 +110,28 @@ impl Encoder {
         match self.never {}
     }
 
+    /// Hands one planar 4:2:0 or BGRA frame to the encoder.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn send_host_frame(&mut self, _frame: &crate::HostFrame<'_>) -> Result<(), Error> {
+        match self.never {}
+    }
+
+    /// Sends one planar 4:2:0 or BGRA frame and takes one packet if one is
+    /// ready.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn encode_host_frame(
+        &mut self,
+        _frame: &crate::HostFrame<'_>,
+    ) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
     /// Takes the next encoded picture.
     ///
     /// # Errors
@@ -115,6 +148,56 @@ impl Encoder {
     /// None on this target: the method cannot be reached.
     pub fn receive_packet_with<R>(
         &mut self,
+        _f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        match self.never {}
+    }
+
+    /// Takes the oldest picture started, waiting for it. `None` if there is
+    /// none, and with B-frames while only one frame has been sent.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet_now(&mut self) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
+    /// Takes the oldest picture started, waiting for it, lent to `f` without a copy.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet_now_with<R>(
+        &mut self,
+        _f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        match self.never {}
+    }
+
+    /// Takes the oldest picture started, waiting for at most `limit`. `None`
+    /// if it is not done by then, if there is none, and with B-frames while
+    /// only one frame has been sent.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet_within(
+        &mut self,
+        _limit: core::time::Duration,
+    ) -> Result<Option<Packet>, Error> {
+        match self.never {}
+    }
+
+    /// Takes the oldest picture started, waiting for at most `limit`, lent to
+    /// `f` without a copy.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn receive_packet_within_with<R>(
+        &mut self,
+        _limit: core::time::Duration,
         _f: impl FnOnce(crate::PacketRef<'_>) -> R,
     ) -> Result<Option<R>, Error> {
         match self.never {}
@@ -143,6 +226,15 @@ impl Encoder {
         match self.never {}
     }
 
+    /// Gives up a lost frame, and those made from it, as references.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn invalidate_from(&mut self, _frame_index: u32) -> Result<(), Error> {
+        match self.never {}
+    }
+
     /// Changes the picture size.
     ///
     /// # Errors
@@ -164,6 +256,26 @@ impl Encoder {
     /// Frames sent so far.
     #[must_use]
     pub fn frames_sent(&self) -> u32 {
+        match self.never {}
+    }
+
+    /// Sets how many textures or CUDA pictures stay registered between frames.
+    ///
+    /// # Errors
+    ///
+    /// None on this target: the method cannot be reached.
+    pub fn set_registration_limit(&mut self, _limit: usize) -> Result<(), Error> {
+        match self.never {}
+    }
+
+    /// Lets go of every registered input that is not being encoded.
+    pub fn release_inputs(&mut self) {
+        match self.never {}
+    }
+
+    /// How the frames sent so far reached the GPU.
+    #[must_use]
+    pub fn input_stats(&self) -> crate::InputStats {
         match self.never {}
     }
 

@@ -24,12 +24,35 @@ enum Job {
     /// A frame the worker owns, rows without padding: the caller's borrow
     /// ends when the call does, even if the driver has not answered by then.
     Frame(Stored, Meta),
+    /// The same for a planar or BGRA frame.
+    Host(Vec<u8>, crate::PixelFormat, Meta),
     #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
     Texture(crate::D3d11Texture, Meta),
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    Cuda(OwnedCuda, Meta),
     Reconfigure(RateControl),
     Resize(u32, u32),
+    InvalidateFrom(u32),
+    RegistrationLimit(usize),
+    ReleaseInputs,
     Finish,
-    Receive,
+    /// One of the encoder's receive calls.
+    Receive(fn(&mut Encoder) -> Result<Option<Packet>, Error>),
+    ReceiveWithin(Duration),
+}
+
+/// A [`CudaFrame`](crate::CudaFrame) the worker owns.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+struct OwnedCuda {
+    picture: crate::CudaPicture,
+    /// Read in place, with the caller's lease; `None` to copy.
+    in_place: Option<Box<dyn Send>>,
 }
 
 struct Reply {
@@ -72,7 +95,9 @@ struct Reply {
 ///
 /// What it costs: two thread switches per call, and a copy of each frame in
 /// CPU memory, because the driver may still be reading when the call has
-/// given up. Textures are not copied.
+/// given up. Pictures already on the GPU, textures and CUDA memory, are not
+/// copied by the CPU: give a CUDA picture an owner, which is then kept for as
+/// long as the driver may read it.
 pub struct WatchedEncoder {
     /// `None` once dropping has begun: the worker's loop ends with it.
     jobs: Option<Sender<Job>>,
@@ -116,6 +141,30 @@ impl WatchedEncoder {
         config.validate()?;
         let (config, device) = (config.clone(), device.clone());
         Self::spawn(config, limit, move |c| Encoder::with_d3d11(c, &device))
+    }
+
+    /// [`Encoder::with_cuda`] with a time limit.
+    ///
+    /// After a timeout the driver may still be using the context, and keeps
+    /// its `Arc`. Do not destroy a context of your own then; giving it an
+    /// owner in [`CudaContext::from_raw`](crate::CudaContext::from_raw) sees to
+    /// that.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::with_cuda`].
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn with_cuda(
+        config: &Config,
+        context: &std::sync::Arc<crate::CudaContext>,
+        limit: Duration,
+    ) -> Result<Self, Error> {
+        config.validate()?;
+        let (config, context) = (config.clone(), std::sync::Arc::clone(context));
+        Self::spawn(config, limit, move |c| Encoder::with_cuda(c, &context))
     }
 
     fn spawn(
@@ -212,6 +261,34 @@ impl WatchedEncoder {
         self.ask(Job::Frame(S::store(samples), meta))
     }
 
+    /// [`Encoder::encode_host_frame`] with the time limit. The frame is
+    /// copied.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::encode_host_frame`].
+    pub fn encode_host_frame(
+        &mut self,
+        frame: &crate::HostFrame<'_>,
+    ) -> Result<Option<Packet>, Error> {
+        if self.timed_out {
+            return Err(Error::Timeout);
+        }
+        let mut bytes: Vec<u8> = self
+            .buffer
+            .take()
+            .map(crate::config::sealed::Sealed::reuse)
+            .unwrap_or_default();
+        bytes.clear();
+        frame.pack(self.width as u32, self.height as u32, &mut bytes)?;
+        let meta = Meta {
+            pts: frame.pts,
+            duration: frame.duration,
+            force_keyframe: frame.force_keyframe,
+        };
+        self.ask(Job::Host(bytes, frame.format(), meta))
+    }
+
     /// [`Encoder::encode_texture`] with the time limit. Nothing is copied.
     ///
     /// # Errors
@@ -230,13 +307,119 @@ impl WatchedEncoder {
         self.ask(Job::Texture(frame.texture.clone(), meta))
     }
 
+    /// [`Encoder::encode_cuda`] with the time limit. The picture is copied on
+    /// the GPU, not in CPU memory.
+    ///
+    /// After a timeout the driver may still be reading the picture. The worker
+    /// keeps a clone of it until it is done: give the picture an owner.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], [`Error::InvalidCall`] for a frame with
+    /// [`CudaFrame::after_stream`](crate::CudaFrame::after_stream) (the stream
+    /// could be gone before the worker gets to it: wait for it first), and
+    /// those of [`Encoder::encode_cuda`].
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn encode_cuda(&mut self, frame: &crate::CudaFrame<'_>) -> Result<Option<Packet>, Error> {
+        self.ask_cuda(frame, None)
+    }
+
+    /// [`Encoder::encode_cuda_in_place`] with the time limit. After a timeout
+    /// `lease` is kept until the driver has let go of the picture.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_cuda`](Self::encode_cuda), and those of
+    /// [`Encoder::encode_cuda_in_place`].
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn encode_cuda_in_place(
+        &mut self,
+        frame: &crate::CudaFrame<'_>,
+        lease: impl Send + 'static,
+    ) -> Result<Option<Packet>, Error> {
+        self.ask_cuda(frame, Some(Box::new(lease)))
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    fn ask_cuda(
+        &mut self,
+        frame: &crate::CudaFrame<'_>,
+        in_place: Option<Box<dyn Send>>,
+    ) -> Result<Option<Packet>, Error> {
+        if frame.after().is_some() {
+            return Err(Error::InvalidCall {
+                reason: "a watched encoder cannot wait for the caller's stream: synchronize it",
+            });
+        }
+        let meta = Meta {
+            pts: frame.pts,
+            duration: frame.duration,
+            force_keyframe: frame.force_keyframe,
+        };
+        let picture = frame.picture.clone();
+        self.ask(Job::Cuda(OwnedCuda { picture, in_place }, meta))
+    }
+
+    /// [`Encoder::set_registration_limit`] with the time limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::set_registration_limit`].
+    pub fn set_registration_limit(&mut self, limit: usize) -> Result<(), Error> {
+        self.ask(Job::RegistrationLimit(limit)).map(|_| ())
+    }
+
+    /// [`Encoder::release_inputs`] with the time limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`].
+    pub fn release_inputs(&mut self) -> Result<(), Error> {
+        self.ask(Job::ReleaseInputs).map(|_| ())
+    }
+
     /// [`Encoder::receive_packet`] with the time limit.
     ///
     /// # Errors
     ///
     /// [`Error::Timeout`], and those of [`Encoder::receive_packet`].
     pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
-        self.ask(Job::Receive)
+        self.ask(Job::Receive(Encoder::receive_packet))
+    }
+
+    /// [`Encoder::receive_packet_now`] with the time limit: waits for the
+    /// oldest picture started, at most for the limit, instead of holding it
+    /// back for [`Config::output_delay`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::receive_packet_now`].
+    pub fn receive_packet_now(&mut self) -> Result<Option<Packet>, Error> {
+        self.ask(Job::Receive(Encoder::receive_packet_now))
+    }
+
+    /// [`Encoder::receive_packet_within`]: waits for the picture for at most
+    /// `wait`, then returns `Ok(None)`, and the encoder goes on. The time limit
+    /// comes on top, for a driver that does not answer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::receive_packet_within`].
+    pub fn receive_packet_within(&mut self, wait: Duration) -> Result<Option<Packet>, Error> {
+        let limit = self.limit;
+        self.limit = limit.saturating_add(wait);
+        let result = self.ask(Job::ReceiveWithin(wait));
+        self.limit = limit;
+        result
     }
 
     /// [`Encoder::finish`] with the time limit.
@@ -258,6 +441,15 @@ impl WatchedEncoder {
         self.width = width as usize;
         self.height = height as usize;
         Ok(core::mem::take(&mut self.drained))
+    }
+
+    /// [`Encoder::invalidate_from`] with the time limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`], and those of [`Encoder::invalidate_from`].
+    pub fn invalidate_from(&mut self, frame_index: u32) -> Result<(), Error> {
+        self.ask(Job::InvalidateFrom(frame_index)).map(|_| ())
     }
 
     /// [`Encoder::reconfigure`] with the time limit.
@@ -322,7 +514,14 @@ fn work(
         #[cfg(feature = "fault-injection")]
         if !matches!(
             job,
-            Job::Reconfigure(_) | Job::Resize(..) | Job::Finish | Job::Receive
+            Job::Reconfigure(_)
+                | Job::Resize(..)
+                | Job::InvalidateFrom(_)
+                | Job::RegistrationLimit(_)
+                | Job::ReleaseInputs
+                | Job::Finish
+                | Job::Receive(_)
+                | Job::ReceiveWithin(_)
         ) {
             if config.fault == Some(crate::config::Fault::StuckEncode(frames)) {
                 stuck();
@@ -330,9 +529,10 @@ fn work(
             frames += 1;
         }
         let (result, buffer) = match job {
-            Job::Frame(stored, meta) => (
-                encode_stored(&mut encoder, config, &stored, meta),
-                Some(stored),
+            Job::Frame(stored, meta) => (encode_stored(&mut encoder, &stored, meta), Some(stored)),
+            Job::Host(bytes, format, meta) => (
+                encode_packed(&mut encoder, &bytes, format, meta),
+                Some(Stored::Eight(bytes)),
             ),
             #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
             Job::Texture(texture, meta) => {
@@ -341,7 +541,27 @@ fn work(
                 frame.force_keyframe = meta.force_keyframe;
                 (encoder.encode_texture(&frame), None)
             }
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            Job::Cuda(OwnedCuda { picture, in_place }, meta) => {
+                let mut frame = crate::CudaFrame::new(&picture, meta.pts);
+                frame.duration = meta.duration;
+                frame.force_keyframe = meta.force_keyframe;
+                let result = match in_place {
+                    Some(lease) => encoder.encode_cuda_in_place(&frame, lease),
+                    None => encoder.encode_cuda(&frame),
+                };
+                (result, None)
+            }
+            Job::RegistrationLimit(n) => (encoder.set_registration_limit(n).map(|()| None), None),
+            Job::ReleaseInputs => {
+                encoder.release_inputs();
+                (Ok(None), None)
+            }
             Job::Reconfigure(rc) => (encoder.reconfigure(rc).map(|()| None), None),
+            Job::InvalidateFrom(index) => (encoder.invalidate_from(index).map(|()| None), None),
             Job::Resize(width, height) => {
                 let (result, drained) = match encoder.resize(width, height) {
                     Ok(packets) => (Ok(None), packets),
@@ -355,7 +575,8 @@ fn work(
                 continue;
             }
             Job::Finish => (encoder.finish().map(|()| None), None),
-            Job::Receive => (encoder.receive_packet(), None),
+            Job::Receive(receive) => (receive(&mut encoder), None),
+            Job::ReceiveWithin(wait) => (encoder.receive_packet_within(wait), None),
         };
         reply(result, buffer);
     }
@@ -369,7 +590,6 @@ fn work(
 
 fn encode_stored(
     encoder: &mut Encoder,
-    config: &Config,
     stored: &Stored,
     meta: Meta,
 ) -> Result<Option<Packet>, Error> {
@@ -391,11 +611,27 @@ fn encode_stored(
             force_keyframe: meta.force_keyframe,
         })
     }
-    let size = (config.width as usize, config.height as usize);
+    // The encoder's size, not the configuration's: a resize changes it, and
+    // `WatchedEncoder::encode` packs frames of the new one.
+    let size = (encoder.width() as usize, encoder.height() as usize);
     match stored {
         Stored::Eight(samples) => go(encoder, samples, size, meta),
         Stored::Ten(samples) => go(encoder, samples, size, meta),
     }
+}
+
+/// `WatchedEncoder::encode_host_frame` filled `bytes`.
+fn encode_packed(
+    encoder: &mut Encoder,
+    bytes: &[u8],
+    format: crate::PixelFormat,
+    meta: Meta,
+) -> Result<Option<Packet>, Error> {
+    let (width, height) = (encoder.width(), encoder.height());
+    let mut frame = crate::HostFrame::from_packed(format, bytes, width, height, meta.pts)?;
+    frame.duration = meta.duration;
+    frame.force_keyframe = meta.force_keyframe;
+    encoder.encode_host_frame(&frame)
 }
 
 /// A driver call that never returns.

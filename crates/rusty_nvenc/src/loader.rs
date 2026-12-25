@@ -13,9 +13,10 @@
 use core::ffi::{c_void, CStr};
 use core::ptr::NonNull;
 use std::ffi::CString;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::abi::{
-    self, NvEncodeAPICreateInstanceFn, NvEncodeAPIGetMaxSupportedVersionFn, Zeroed,
+    NvEncodeAPICreateInstanceFn, NvEncodeAPIGetMaxSupportedVersionFn, StructVersions, Zeroed,
     NV_ENCODE_API_FUNCTION_LIST,
 };
 use crate::{ApiVersion, Error, Status};
@@ -241,9 +242,15 @@ impl Library {
 /// `Driver` is `Send` and `Sync`: it is the library handle and a table of
 /// function pointers that never changes after loading. One `Driver` can serve
 /// sessions on several threads; what must not be shared is a session.
+///
+/// A session of a newer API version ([`crate::Config::required_api`]) has a
+/// `Driver` of its own, the same library with a function table of that
+/// version, which `Session::driver` returns.
 pub struct Driver {
     library_name: String,
     max_supported: ApiVersion,
+    api: ApiVersion,
+    create: NvEncodeAPICreateInstanceFn,
     functions: Box<NV_ENCODE_API_FUNCTION_LIST>,
     /// Keeps the driver mapped. Declared last so it drops last: `functions`
     /// points into it.
@@ -319,6 +326,37 @@ impl Driver {
     ///
     /// The same as [`Driver::load`].
     pub unsafe fn load_from(library: &str) -> Result<Self, Error> {
+        // SAFETY: the caller's.
+        unsafe { Self::load_at(library, ApiVersion::REQUIRED) }
+    }
+
+    /// This driver with a function table of version `api`: itself, or the same
+    /// library loaded again.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn at(self: &Arc<Self>, api: ApiVersion) -> Result<Arc<Self>, Error> {
+        if self.api == api {
+            return Ok(Arc::clone(self));
+        }
+        check_version(self.max_supported, api)?;
+        // SAFETY: the name is the one this driver was loaded from, so by the
+        // contract of `load_from` (or of `load`) it is an NVENC driver; the
+        // library is still open, so the loader hands out the same one.
+        unsafe { Self::load_at(&self.library_name, api) }.map(Arc::new)
+    }
+
+    /// [`Driver::load_from`], for one API version.
+    ///
+    /// # Safety
+    ///
+    /// As [`Driver::load_from`].
+    unsafe fn load_at(library: &str, api: ApiVersion) -> Result<Self, Error> {
+        let versions = api.struct_versions()?;
         let no_driver = |detail: String| Error::NoDriver {
             library: library.to_owned(),
             detail,
@@ -363,28 +401,20 @@ impl Driver {
             });
         }
         let max_supported = ApiVersion::from_driver(raw_version);
-        check_version(max_supported, ApiVersion::REQUIRED)?;
+        check_version(max_supported, api)?;
 
-        let mut functions = Box::new(NV_ENCODE_API_FUNCTION_LIST::ZERO);
-        functions.version = abi::NV_ENCODE_API_FUNCTION_LIST_VER;
-        // SAFETY: the function fills in the table it is handed. `functions`
-        // is a live, writable `NV_ENCODE_API_FUNCTION_LIST` whose size and
-        // field offsets are proven equal to the C struct's (`abi::layout`),
-        // with the version field set as the driver requires and everything
-        // else zero. `lib` is still open.
-        let status = Status(unsafe { create(&mut *functions) });
-        if !status.is_success() {
-            return Err(Error::Driver {
-                call: "NvEncodeAPICreateInstance",
-                status,
-                detail: String::new(),
-            });
-        }
+        let functions = {
+            let _turn = version_turn();
+            // SAFETY: `create` is the library's, and `lib` is still open.
+            unsafe { function_table(create, &versions) }?
+        };
         check_function_table(&functions)?;
 
         Ok(Self {
             library_name: library.to_owned(),
             max_supported,
+            api,
+            create,
             functions,
             _library: lib,
         })
@@ -397,10 +427,12 @@ impl Driver {
         self.max_supported
     }
 
-    /// The NVENC API version this crate speaks to the driver.
+    /// The NVENC API version this crate speaks to the driver through this
+    /// value: [`ApiVersion::REQUIRED`], or a newer one if it came from a
+    /// session of a newer one.
     #[must_use]
     pub fn api_version(&self) -> ApiVersion {
-        ApiVersion::REQUIRED
+        self.api
     }
 
     /// The library this driver was loaded from.
@@ -421,6 +453,57 @@ impl Driver {
     pub(crate) fn functions(&self) -> &NV_ENCODE_API_FUNCTION_LIST {
         &self.functions
     }
+
+    /// Asks the driver for sessions of this value's API version again. It
+    /// opens only sessions of the version that anyone in the process last
+    /// asked a function table for. Hold [`version_turn`] from here until the
+    /// session is open.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn select_version(&self) -> Result<(), Error> {
+        // SAFETY: the library `create` came from is open as long as `self` is.
+        unsafe { function_table(self.create, &self.api.struct_versions()?) }.map(drop)
+    }
+}
+
+/// Held while the driver is asked for a function table, and while a session is
+/// opened that needs the version just asked for: the version of the last table
+/// asked for is one setting for the whole process.
+pub(crate) fn version_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Asks the driver for its function table, in the API version of `versions`.
+///
+/// # Safety
+///
+/// `create` is the `NvEncodeAPICreateInstance` of a library that is open.
+unsafe fn function_table(
+    create: NvEncodeAPICreateInstanceFn,
+    versions: &StructVersions,
+) -> Result<Box<NV_ENCODE_API_FUNCTION_LIST>, Error> {
+    let mut functions = Box::new(NV_ENCODE_API_FUNCTION_LIST::ZERO);
+    functions.version = versions.function_list;
+    // SAFETY: the function fills in the table it is handed. `functions`
+    // is a live, writable `NV_ENCODE_API_FUNCTION_LIST` whose size and
+    // field offsets are proven equal to the C struct's (`abi::layout`),
+    // with the version field set as the driver requires and everything
+    // else zero. The library is open (the caller's contract).
+    let status = Status(unsafe { create(&mut *functions) });
+    if !status.is_success() {
+        return Err(Error::Driver {
+            call: "NvEncodeAPICreateInstance",
+            status,
+            detail: String::new(),
+        });
+    }
+    Ok(functions)
 }
 
 impl core::fmt::Debug for Driver {
@@ -484,6 +567,7 @@ fn check_function_table(list: &NV_ENCODE_API_FUNCTION_LIST) -> Result<(), Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi;
 
     const V12_1: ApiVersion = ApiVersion {
         major: 12,

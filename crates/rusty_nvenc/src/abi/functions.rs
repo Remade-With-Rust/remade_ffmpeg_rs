@@ -126,11 +126,11 @@ api_fn!(
     PNVENCGETSEQUENCEPARAMS(encoder: *mut c_void, sequenceParamPayload: *mut NV_ENC_SEQUENCE_PARAM_PAYLOAD) -> NVENCSTATUS
 );
 api_fn!(
-    /// `NvEncRegisterAsyncEvent`. `eventParams` is a `NV_ENC_EVENT_PARAMS*` (not defined here yet).
+    /// `NvEncRegisterAsyncEvent`. `eventParams` is a `NV_ENC_EVENT_PARAMS*`.
     PNVENCREGISTERASYNCEVENT(encoder: *mut c_void, eventParams: *mut c_void) -> NVENCSTATUS
 );
 api_fn!(
-    /// `NvEncUnregisterAsyncEvent`. `eventParams` is a `NV_ENC_EVENT_PARAMS*` (not defined here yet).
+    /// `NvEncUnregisterAsyncEvent`. `eventParams` is a `NV_ENC_EVENT_PARAMS*`.
     PNVENCUNREGISTERASYNCEVENT(encoder: *mut c_void, eventParams: *mut c_void) -> NVENCSTATUS
 );
 api_fn!(

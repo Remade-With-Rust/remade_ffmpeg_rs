@@ -9,29 +9,35 @@
 //!
 //! # Status
 //!
-//! Early: an H.264, HEVC and AV1 encode path on Linux and Windows x86-64, at
-//! constant QP or under bitrate rate control ([`RateControl::Cbr`],
-//! [`RateControl::Vbr`]), each byte-identical to FFmpeg's NVENC encoders at
-//! matched settings. The API is unstable.
+//! H.264, HEVC and AV1 encoding on Linux and Windows x86-64, at constant QP
+//! or under rate control ([`RateControl::Cbr`], [`RateControl::Vbr`],
+//! [`RateControl::ConstantQuality`]), each byte-identical to FFmpeg's NVENC
+//! encoders at matched settings. The API is unstable.
 //!
 //! - [`abi`]: the NVENC API 12.1 structs, enums, GUIDs and version constants,
-//!   each checked at compile time against the real header's layout.
+//!   each checked at compile time against the real header's layout. The
+//!   encoder speaks API 12.2 or 13.0 where a configuration needs it
+//!   ([`Config::required_api`]).
 //! - [`Driver`]: loads the driver, reads the newest API version it supports,
 //!   and fetches its function table.
 //! - `CudaContext`: a CUDA context on one GPU, for the device memory
-//!   frames are uploaded to.
+//!   frames are uploaded to, or a borrowed one of yours.
 //! - `Session`: an encode session, and what the GPU's encoder can do
 //!   ([`CodecCapabilities`]).
 //! - [`Encoder`]: H.264, HEVC and AV1, from 8-bit NV12
 //!   frames, or for HEVC Main 10 and 10-bit AV1 from 10-bit P010 frames
-//!   ([`P010Frame`]). AV1 needs an RTX 40 series GPU or later.
+//!   ([`P010Frame`]), also from planar 4:2:0 and BGRA ([`HostFrame`]). AV1
+//!   needs an RTX 40 series GPU or later. Frames on the GPU are taken as they
+//!   are: `CudaPicture`, and `D3d11Texture` on Windows.
+//! - [`WatchedEncoder`]: the encoder with a time limit on every call.
 //!
 //! For low-latency streaming: [`Tuning::UltraLowLatency`], an infinite GOP
 //! ([`Config::INFINITE_GOP`]) with an IDR on request ([`Frame::force_keyframe`]),
 //! [`Config::zero_reorder_delay`], and bitrate changes in place
-//! (`Encoder::reconfigure`).
+//! (`Encoder::reconfigure`). After a lost frame, `Encoder::invalidate_from` or
+//! [`Config::intra_refresh`] go on without a keyframe.
 //!
-//! Not here yet: D3D11 texture input on Windows, 4:4:4 and lossless.
+//! Not here yet: Direct3D 12 and Vulkan input, 4:4:4 and lossless.
 //!
 //! # Platforms
 //!
@@ -121,6 +127,7 @@
 //! | `CudaContext` | yes | yes | CUDA contexts are made current per thread, around each call |
 //! | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 //! | [`Encoder`] | yes | no | it owns a session and everything made from it |
+//! | `CudaPicture` | yes | yes | a description of the caller's memory that never changes, and its owner |
 //! | `PinnedBuffer` | yes | yes | owned page-locked memory, like a `Box<[S]>` |
 //!
 //! No CUDA context is ever left current on a thread: each driver call pushes
@@ -129,10 +136,12 @@
 //!
 //! # `unsafe`
 //!
-//! The crate root denies `unsafe_code`. It is allowed in five modules, all
-//! private, each behind a safe public API: the driver loader, the CUDA and
-//! Direct3D devices, the session, and the encoder (one self-borrow and its `Send`
-//! implementation). Every block carries a `// SAFETY:` comment.
+//! The crate root denies `unsafe_code`. It is allowed in four private
+//! modules: the driver loader, the devices (CUDA, Direct3D 11, and the pictures,
+//! events and priorities that go with them), the session, and the encoder (one
+//! self-borrow and its `Send` implementation). Their public API is safe, except
+//! for the functions that take the caller's raw handles, which are `unsafe fn`s
+//! with a `# Safety` section. Every block carries a `// SAFETY:` comment.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -141,6 +150,33 @@ pub mod abi;
 mod caps;
 mod config;
 mod error;
+mod host_frame;
+mod input;
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )),
+    allow(dead_code)
+)]
+mod newer_api;
+mod rate;
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )),
+    allow(dead_code)
+)]
+mod recovery;
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )),
+    allow(dead_code)
+)]
+mod signalling;
 mod version;
 mod watched;
 
@@ -193,11 +229,17 @@ pub use caps::{BufferFormat, Codec, CodecCapabilities, Preset, Profile, Tuning};
 #[cfg(feature = "fault-injection")]
 pub use config::Fault;
 pub use config::{
-    Av1Color, Av1Options, Bitrate, Config, EntropyCoding, Frame, H264Options, HevcOptions,
-    P010Frame, Packet, PacketRef, PictureType, PixelFormat, RateControl, Sample,
+    Av1Color, Av1Options, Bitrate, Config, CudaWait, EntropyCoding, Frame, H264Options,
+    HevcOptions, P010Frame, Packet, PacketRef, PictureType, PixelFormat, RateControl, Sample,
 };
 pub use error::{Error, Status};
+pub use host_frame::HostFrame;
+pub use input::InputStats;
 pub use loader::Driver;
+pub use newer_api::LookaheadLevel;
+pub use rate::{Lookahead, MultiPass, TargetQuality};
+pub use recovery::IntraRefresh;
+pub use signalling::{ColorDescription, ContentLight, HdrMetadata, MasteringDisplay};
 pub use version::ApiVersion;
 pub use watched::WatchedEncoder;
 
@@ -206,6 +248,13 @@ pub use watched::WatchedEncoder;
     any(target_os = "linux", target_os = "windows")
 ))]
 pub use device::cuda::{CudaContext, PinnedBuffer};
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+pub use device::cuda_picture::{CudaFrame, CudaPicture, CudaPlanes};
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+pub use device::d3d11::priority::{GpuPriorityClass, GpuProcessPriority};
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 pub use device::d3d11::{D3d11Device, D3d11Texture, TextureFrame};
 #[cfg(all(

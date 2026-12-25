@@ -276,9 +276,10 @@ fn wrong_textures_and_frames_are_refused_and_do_no_harm() {
 
     let mut cuda = Encoder::new(&c).expect("CUDA encoder");
     assert!(is_call(send(&mut cuda, &t)), "texture to a CUDA encoder");
-    c.pixel_format = PixelFormat::Bgra8;
+    // Direct3D has no planar 4:2:0 texture.
+    c.pixel_format = PixelFormat::Yuv420p;
     assert!(matches!(
-        Encoder::new(&c),
+        Encoder::with_d3d11(&c, &device),
         Err(Error::UnsupportedConfig { .. })
     ));
 }

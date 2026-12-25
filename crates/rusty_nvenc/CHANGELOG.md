@@ -7,6 +7,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release has breaking changes: see Changed. Everything new is off unless you set it. With a
+configuration of 0.7.1 the stream is the same, byte for byte, with one exception: zero reorder delay
+where the preset has B-frames.
+
+Times below: RTX 4060 Laptop, driver 616.64, Windows 11, release builds, 1920x1080, 2026-12-24, on a quiet
+machine with the arms alternating and one of them repeated as the noise.
+
+### Added
+
+Compression:
+
+- **Newer driver features.** `Tuning::UltraHighQuality` (HEVC, AV1), `Config::temporal_filter` (all three
+  codecs) and `Config::lookahead_level`. They need NVENC API 12.2 or 13.0; `Config::required_api` says which,
+  and an older driver ends in `Error::DriverTooOld`. A configuration without them still speaks API 12.1
+  and runs on the same drivers as before.
+- The README compares the best settings with x264, x265 and SVT-AV1, in bitrate and in speed. AV1 in software makes
+  smaller files.
+- **`Config::lookahead`** (`Lookahead`) and **`Config::multi_pass`** (`MultiPass`), on every preset.
+- **Constant quality:** `RateControl::ConstantQuality` with a `TargetQuality`, and an optional ceiling on the
+  bitrate.
+- **QP limits:** `min_qp` and `max_qp` in `Bitrate` and `TargetQuality`.
+- `Av1Options::level`, the level in AV1's sequence header.
+
+Input:
+
+- **Frames in CUDA device memory.** `Encoder::send_cuda` copies them on the GPU, `send_cuda_in_place` reads them
+  where they are. `CudaContext::from_raw` borrows your context and `Encoder::with_cuda` encodes on it.
+  Counted for a 1080p NV12 frame: 0 bytes through the CPU instead of 3,110,400. From call to packet, the
+  median of 7,260 HEVC frames took 1.38 ms from CPU memory, 1.05 ms copied on the GPU and 1.03 ms in place.
+  Tested on Windows; compiled but not yet run on Linux.
+- **Direct3D 11:** slices of texture arrays (`D3d11Texture::from_raw_slice`), frames in larger textures
+  (`cropped`, for example 1080 rows of 1088) and `D3d11Device::create_texture_array`. A slice encoded where
+  it is took 0.95 ms from call to packet, and 1.03 ms copied into a texture first (medians, 7,260 frames).
+- `Encoder::set_registration_limit`, `release_inputs` and `input_stats`. A rotation of 17 or 24 textures no
+  longer has to register one for every frame: 17 or 24 registrations for 96 frames instead of 96, with
+  the limit raised or with the textures as slices of one array. That saves about 0.5% of the time per frame.
+- **Other layouts in CPU memory.** `HostFrame` with `send_host_frame` and `encode_host_frame` takes planar
+  4:2:0 (`PixelFormat::Yuv420p`, not on a Direct3D 11 device) and BGRA as they are. Planar frames give the
+  same bytes as NV12. This saves the caller an interleaving pass in its code and no time: 1.36 ms per frame
+  either way.
+
+Low latency and waiting:
+
+- **`Encoder::receive_packet_now`** hands out what the driver has announced, without keeping `output_delay`
+  pictures back. For a paced caller the packet came out before the next frame was sent instead of 2 frames
+  later (no B-frames), and 1 frame later instead of 5 (2 B-frames). At 60 fps the median time from sending a
+  frame to its packet fell from 33.9 to 10.7 ms (HEVC, no B-frames), from 67.4 to 27.4 ms (H.264, 2 B-frames)
+  and from 84.0 to 27.4 ms (AV1, 2 B-frames), with the same bytes.
+- **`Config::completion_events`** and `receive_packet_within(limit)`: the driver signals each picture, and a
+  wait has a time limit (Windows). The same three medians with it: 2.7, 21.2 and 23.3 ms.
+- `Config::cuda_wait` (`CudaWait`): how threads wait for the GPU inside CUDA. `Blocking` took 3% fewer
+  processor cycles per frame flat out, and 7 to 11% fewer beside two other encoders. The delay was the same.
+- `D3d11Device::set_gpu_thread_priority`, `hardware_scheduling` and `GpuProcessPriority` (Windows), for a host
+  that shares the GPU with a game. **No gain on our machine:** 3.24 ms per frame beside a game-like load
+  without them, 3.24 to 3.29 ms with them. Measure with `examples/nvenc_contention.rs` before you use them.
+
+Lossy links and colour:
+
+- **`Encoder::invalidate_from`** recovers from a lost frame without a keyframe, as far back as
+  `Config::reference_frames` reaches (at most 4 pictures for AV1).
+- **`Config::intra_refresh`** (H.264, HEVC): the picture is refreshed a piece at a time, without keyframes.
+- **`Config::color`**: the colour description for all three codecs. For BGRA it is also the matrix and the
+  range the GPU converts with; `ColorDescription::BGRA_DESKTOP` is the one for a desktop.
+- **`Config::hdr`**: HDR10's static metadata with every keyframe (HEVC, AV1).
+
+For sessions of your own: `Session::open_with_api` and `api_version`, `ApiVersion::V12_2` and `V13_0`,
+`CudaContext::create_with`, `wait_policy` and `as_raw`, `Encoder::lookahead`, and `supports_temporal_filter`,
+`max_lookahead_level`, `supports_intra_refresh` and `supports_reference_invalidation` in `CodecCapabilities`.
+`receive_packet_now_with` and `receive_packet_within_with` lend the packet, as `receive_packet_with` does.
+`Error` has a new variant, `GpuPriority`.
+
+`WatchedEncoder` has the new encode, receive and recovery calls, but not `input_stats`, `lookahead` or the calls
+that lend a packet. New examples: `nvenc_gpu_input`, `nvenc_host_frame`, `nvenc_lossy`,
+`nvenc_delay`, `nvenc_start` and `nvenc_contention`.
+
+### Changed
+
+- **Breaking:** zero reorder delay now means no B-frames, as NVIDIA's header describes it: with `b_frames`
+  unset they are left out, and a number above 0 is refused, also where the tuning's preset turns zero reorder
+  delay on. At presets P1 to P5 with the high-quality tuning the default output delay is then 2 pictures
+  instead of 4.
+- **Breaking:** `Bitrate::initial_qp` above the codec's largest QP (51 for H.264 and HEVC) is refused with
+  `Error::InvalidConfig`.
+- `Config::temporal_aq` set to `Some(true)` on a GPU that does not have it for the codec ends in
+  `Error::UnsupportedConfig`.
+- Starting an encoder asks the driver only for the capabilities its configuration needs: at most 19
+  calls, where 0.7.1 made 65 (HEVC, AV1) or 126 (H.264). The start takes the same time as before.
+- `Error::DriverTooOld` names the driver version for the API that the configuration needs.
+- `Av1Color` is now another name for `ColorDescription`. Code that uses it compiles as before.
+
+### Fixed
+
+- With B-frames, a frame's surface or texture is held until the packet of that frame is out. It was given
+  back with an earlier packet, which left it free for a new picture too soon when the output delay was small.
+- If the chroma copy of a frame failed, the call could return while the luma copy was still reading the
+  caller's memory.
+- `Encoder::resize` flushes a picture whose packet could not be read, before it changes the size.
+- `Encoder::finish` right after `resize` sends nothing to the encoder, which is empty.
+- If the closure given to `receive_packet_with` panics, the picture's surface, texture or lease is given back.
+- `Encoder::reconfigure` is refused while the encoder is still being emptied after an error, as sending is.
+- The documentation said that BGRA is always converted with BT.601. Without a colour label the matrix depends
+  on the picture size: see the README.
+
 ## [0.7.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.7.0...rusty_nvenc-v0.7.1) - 2026-12-24
 
 ### Other

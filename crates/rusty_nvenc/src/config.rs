@@ -11,7 +11,10 @@ use crate::abi::{
     NV_ENC_CONFIG_HEVC, NV_ENC_PIC_TYPE, NV_ENC_QP,
 };
 use crate::caps::{Codec, Preset, Profile, Tuning};
-use crate::Error;
+use crate::rate::{self, Lookahead, MultiPass, TargetQuality};
+use crate::recovery::IntraRefresh;
+use crate::signalling::{ColorDescription, HdrMetadata};
+use crate::{Error, LookaheadLevel};
 
 /// The layout of the frames an encoder takes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -27,9 +30,17 @@ pub enum PixelFormat {
     /// (a 10-bit Main stream).
     P010,
     /// 8-bit blue, green, red, alpha, one byte each: what Windows captures and
-    /// games draw. The GPU converts it to 4:2:0 as it encodes. Only as a
-    /// Direct3D 11 texture (`Encoder::with_d3d11`), not from CPU memory.
+    /// games draw. The GPU converts it to 4:2:0 as it encodes: set
+    /// [`Config::color`] to [`ColorDescription::BGRA_DESKTOP`]. As a
+    /// Direct3D 11 texture (`Encoder::with_d3d11`), or from CPU memory as a
+    /// [`HostFrame`](crate::HostFrame).
     Bgra8,
+    /// 8-bit planar 4:2:0: a luma plane, a Cb plane and a Cr plane, the last
+    /// two at half resolution each way. FFmpeg's `yuv420p`, NVENC's
+    /// `NV_ENC_BUFFER_FORMAT_IYUV`: what software decoders give. Frames are
+    /// [`HostFrame`](crate::HostFrame)s. Not on a Direct3D 11 device, which
+    /// has no such texture.
+    Yuv420p,
 }
 
 impl PixelFormat {
@@ -38,9 +49,26 @@ impl PixelFormat {
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::Nv12 => 1,
+            Self::Nv12 | Self::Yuv420p => 1,
             Self::P010 => 2,
             Self::Bgra8 => 4,
+        }
+    }
+
+    /// The bytes of one frame in this layout, without row padding.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) const fn frame_bytes(self, width: u32, height: u32) -> u64 {
+        let pixels = width as u64 * height as u64;
+        match self {
+            Self::Nv12 | Self::Yuv420p => pixels * 3 / 2,
+            Self::P010 => pixels * 3,
+            Self::Bgra8 => pixels * 4,
         }
     }
 
@@ -51,6 +79,7 @@ impl PixelFormat {
             Self::Nv12 => abi::NV_ENC_BUFFER_FORMAT_NV12,
             Self::P010 => abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
             Self::Bgra8 => abi::NV_ENC_BUFFER_FORMAT_ARGB,
+            Self::Yuv420p => abi::NV_ENC_BUFFER_FORMAT_IYUV,
         }
     }
 }
@@ -134,6 +163,10 @@ pub enum RateControl {
     /// bounds the bursts. With a low-latency tuning this is NVENC's
     /// low-latency VBR.
     Vbr(Bitrate),
+    /// Constant quality (FFmpeg's `-rc vbr -cq Q -b:v 0`): the driver aims at
+    /// a quality and spends what the content needs, up to an optional
+    /// ceiling. See [`TargetQuality`].
+    ConstantQuality(TargetQuality),
 }
 
 impl RateControl {
@@ -164,19 +197,29 @@ impl RateControl {
         Self::Vbr(b)
     }
 
-    /// The bitrate settings of a bitrate mode; `None` for constant QP.
+    /// Constant quality at `quality` (1 to 51, for AV1 to 63; lower is
+    /// better), with no ceiling on the bitrate.
+    #[must_use]
+    pub const fn constant_quality(quality: u8) -> Self {
+        Self::ConstantQuality(TargetQuality::new(quality))
+    }
+
+    /// The bitrate settings of a bitrate mode; `None` for constant QP and
+    /// constant quality.
     #[must_use]
     pub const fn bitrate(&self) -> Option<&Bitrate> {
         match self {
             Self::Cbr(b) | Self::Vbr(b) => Some(b),
-            Self::ConstQp { .. } => None,
+            Self::ConstQp { .. } | Self::ConstantQuality(_) => None,
         }
     }
 }
 
 /// The numbers of a bitrate mode ([`RateControl::Cbr`], [`RateControl::Vbr`]).
 /// Every value is in bits (per second for the rates). `None` leaves the
-/// preset's (driver's) choice in place.
+/// preset's (driver's) choice in place; in
+/// [`Encoder::reconfigure`](crate::Encoder::reconfigure) it keeps the value
+/// the encoder runs with.
 ///
 /// Build one with [`Bitrate::new`] and set the fields; new settings are added
 /// without a breaking release.
@@ -202,6 +245,17 @@ pub struct Bitrate {
     /// to (21, 26, 34); under the low-latency tunings they change the
     /// stream, so matching FFmpeg's VBR bytes needs them.
     pub initial_qp: Option<(u8, u8, u8)>,
+    /// The lowest QPs the rate controller may use, as (intra, P, B)
+    /// (`enableMinQP`, `minQP`; FFmpeg's `-qmin`): easy pictures then stop
+    /// growing in quality and leave bits unspent. For AV1 these are quantizer
+    /// indices, 0 to 255. To lift the limit of a running encoder, set 0.
+    pub min_qp: Option<(u8, u8, u8)>,
+    /// The highest QPs the rate controller may use, as (intra, P, B)
+    /// (`enableMaxQP`, `maxQP`; FFmpeg's `-qmax`): a floor under the quality,
+    /// for which the bitrate overshoots when the content is too hard. To lift
+    /// the limit of a running encoder, set the codec's largest QP (51, or 255
+    /// for AV1).
+    pub max_qp: Option<(u8, u8, u8)>,
 }
 
 impl Bitrate {
@@ -214,6 +268,8 @@ impl Bitrate {
             vbv_buffer_size: None,
             vbv_initial_delay: None,
             initial_qp: None,
+            min_qp: None,
+            max_qp: None,
         }
     }
 
@@ -265,6 +321,20 @@ impl RateControl {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Cbr(b) | Self::Vbr(b) => b.validate(),
+            // Checked against the codec, by `validate_for`.
+            Self::ConstQp { .. } | Self::ConstantQuality(_) => Ok(()),
+        }
+    }
+
+    /// The checks of a bitrate or constant quality mode, given the codec's
+    /// largest QP.
+    pub(crate) fn validate_for(&self, codec_max_qp: u8) -> Result<(), Error> {
+        self.validate()?;
+        match self {
+            Self::Cbr(b) | Self::Vbr(b) => {
+                rate::check_qps(b.min_qp, b.max_qp, b.initial_qp, codec_max_qp)
+            }
+            Self::ConstantQuality(q) => q.validate(codec_max_qp),
             Self::ConstQp { .. } => Ok(()),
         }
     }
@@ -302,6 +372,11 @@ impl RateControl {
                 rc.rateControlMode = abi::NV_ENC_PARAMS_RC_VBR;
                 b
             }
+            Self::ConstantQuality(q) => {
+                q.apply(rc);
+                rc.multiPass = abi::NV_ENC_MULTI_PASS_DISABLED;
+                return;
+            }
         };
         rc.averageBitRate = bitrate.average;
         if let Some(max) = bitrate.max {
@@ -321,6 +396,8 @@ impl RateControl {
                 qpIntra: u32::from(intra),
             };
         }
+        rate::apply_limits(bitrate.min_qp, bitrate.max_qp, rc);
+        // `Config::multi_pass` is written after this.
         // FFmpeg writes its `-multipass` (default: disabled) into every
         // bitrate-mode configuration; a one-pass encode is also what low
         // latency wants. (At constant QP the field has no effect.)
@@ -391,49 +468,29 @@ pub struct Av1Options {
     /// Encode a 10-bit stream from 8-bit NV12 input (FFmpeg's
     /// `-highbitdepth`). 10-bit (P010) input is always encoded at 10 bits.
     pub high_bit_depth: Option<bool>,
-    /// The colour description written into the sequence header.
+    /// The colour description written into the sequence header. The same as
+    /// [`Config::color`], which every codec has; set one of the two. This one
+    /// is written as it is: [`Config::validate`] does not check its numbers,
+    /// nor that they fit [`PixelFormat::Bgra8`], as it does for the other.
     pub color: Option<Av1Color>,
+    /// The level written into the sequence header, as its `seq_level_idx`
+    /// (`level`, FFmpeg's `-level`): 4 times the major number less 2, plus
+    /// the minor number, so 8 is level 4.0, 13 is 5.1 and 19 is 6.3. The
+    /// levels AV1 defines are taken: 2.0, 2.1, 3.0, 3.1, 4.0, 4.1, 5.0 to 5.3
+    /// and 6.0 to 6.3. It says what a decoder must be able to do.
+    ///
+    /// `None` lets the driver choose. At a [`TargetQuality`] of 22 or lower
+    /// it writes 7.3 (23), which AV1 does not define and
+    /// libaom refuses, so set a level there. The level also caps the
+    /// bitrate: see [`TargetQuality`].
+    pub level: Option<u8>,
 }
 
-/// The colour description of an AV1 sequence header (`color_config`), as
-/// the numbers of ITU-T H.273, which AV1 uses unchanged.
+/// The former name of [`ColorDescription`], from when only AV1 had one.
 ///
-/// [`Av1Color::UNSPECIFIED`] is what FFmpeg's `av1_nvenc` writes for input
-/// that does not say otherwise.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-#[non_exhaustive]
-pub struct Av1Color {
-    /// `color_primaries` (1 is BT.709, 2 unspecified).
-    pub primaries: u32,
-    /// `transfer_characteristics` (1 is BT.709, 2 unspecified).
-    pub transfer: u32,
-    /// `matrix_coefficients` (1 is BT.709, 2 unspecified).
-    pub matrix: u32,
-    /// `color_range`: full range when true, studio (limited) range when
-    /// false.
-    pub full_range: bool,
-}
-
-impl Av1Color {
-    /// Primaries, transfer and matrix unspecified (2), limited range.
-    pub const UNSPECIFIED: Self = Self {
-        primaries: 2,
-        transfer: 2,
-        matrix: 2,
-        full_range: false,
-    };
-
-    /// A colour description from its four parts.
-    #[must_use]
-    pub const fn new(primaries: u32, transfer: u32, matrix: u32, full_range: bool) -> Self {
-        Self {
-            primaries,
-            transfer,
-            matrix,
-            full_range,
-        }
-    }
-}
+/// [`Av1Color::UNSPECIFIED`](ColorDescription::UNSPECIFIED) is what FFmpeg's
+/// `av1_nvenc` writes for input that does not say otherwise.
+pub type Av1Color = ColorDescription;
 
 /// A deliberate mistake in what is sent to the driver, for the negative
 /// controls of the test suite: each one must end in a typed error or in a
@@ -463,12 +520,89 @@ pub enum Fault {
     /// Send this `inputPixelBitDepthMinus8` in the AV1 configuration instead
     /// of the one the pixel format needs.
     Av1InputBitDepthMinus8(u32),
+    /// Fail `Encoder::resize` where the driver would refuse the new size,
+    /// after the pictures in flight have been taken out.
+    ResizeRefused,
+    /// With [`Config::completion_events`]: this many times, waiting for the
+    /// signal that the driver has let go of everything ends as on a lost
+    /// device, whether the signal came or not.
+    FlushSignalLost(u32),
+    /// This many times, taking a packet fails with [`Error::Driver`] before the
+    /// driver is asked for it, which so keeps the picture.
+    OutputNotRead(u32),
     /// `WatchedEncoder` only: opening the session never returns. The driver is
     /// not called, so this works on a machine without a GPU.
     StuckOpen,
     /// `WatchedEncoder` only: encoding the frame with this number (counted
     /// from 0) never returns.
     StuckEncode(u32),
+}
+
+/// Events given up without closing them.
+#[cfg(feature = "fault-injection")]
+pub(crate) static LEAKED_EVENTS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "fault-injection")]
+impl Fault {
+    /// How many events this process has given up without closing them, because
+    /// the driver might still have signalled them.
+    #[must_use]
+    pub fn leaked_events() -> u32 {
+        LEAKED_EVENTS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What a thread does while a CUDA call makes it wait for the GPU: the
+/// scheduling policy of a CUDA context (`CU_CTX_SCHED_*`).
+///
+/// It changes processor time and wake-up delay only, never a byte of the
+/// stream. Set it with [`Config::cuda_wait`], or on a context of your own with
+/// `CudaContext::create_with`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
+pub enum CudaWait {
+    /// The driver decides (`CU_CTX_SCHED_AUTO`, CUDA's default). It keeps the
+    /// processor busy while it waits, unless there are more CUDA contexts
+    /// than logical processors.
+    #[default]
+    Auto,
+    /// Keep the processor busy (`CU_CTX_SCHED_SPIN`): the shortest wake-up.
+    Spin,
+    /// Let other threads run between checks (`CU_CTX_SCHED_YIELD`).
+    Yield,
+    /// Sleep until the GPU is done (`CU_CTX_SCHED_BLOCKING_SYNC`): no processor
+    /// time while waiting, for a wake-up that can take longer. It changes only
+    /// the waits inside CUDA, and with the GPU to itself an encoder hardly has
+    /// any: measure before you count on a saving.
+    Blocking,
+}
+
+impl CudaWait {
+    /// The flag `cuCtxCreate` takes.
+    #[allow(dead_code)] // unused on targets without NVENC
+    pub(crate) const fn to_flag(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Spin => 1,
+            Self::Yield => 2,
+            Self::Blocking => 4,
+        }
+    }
+
+    /// The policy in a context's flags (`cuCtxGetFlags`), whose other bits
+    /// say nothing about waiting. More than one policy bit means none that
+    /// this crate knows.
+    #[allow(dead_code)] // unused on targets without NVENC
+    pub(crate) const fn from_flags(flags: u32) -> Option<Self> {
+        match flags & 7 {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Spin),
+            2 => Some(Self::Yield),
+            4 => Some(Self::Blocking),
+            _ => None,
+        }
+    }
 }
 
 /// Everything needed to start an encoder.
@@ -506,22 +640,58 @@ pub struct Config {
     /// [`Config::INFINITE_GOP`] makes only the first one a keyframe, and the
     /// rest come only when asked for ([`Frame::force_keyframe`]). The
     /// low-latency tunings default to an infinite GOP.
+    ///
+    /// NVIDIA's header advises no B-frames with an endless GOP: set
+    /// [`Config::b_frames`] to `Some(0)` for that, `None` keeps the preset's.
     pub gop_length: Option<u32>,
-    /// Consecutive B-frames; `None` keeps the preset's.
+    /// Consecutive B-frames; `None` keeps the preset's, or none at all with
+    /// [`Config::zero_reorder_delay`].
     pub b_frames: Option<u32>,
     /// Zero reorder delay (`zeroReorderDelay`, FFmpeg's `-zerolatency 1`):
     /// the driver hands a picture out as soon as it is coded, never holding
-    /// it back for reordering. Meant for streams without B-frames; `None`
-    /// keeps the preset's.
+    /// it back for reordering. `None` keeps the preset's.
+    ///
+    /// Zero reorder delay means no B-frames, as NVIDIA's header describes it:
+    /// they are left out when [`Config::b_frames`] is `None`, and a number
+    /// above 0 there is refused. That also holds when the preset turns it on.
     pub zero_reorder_delay: Option<bool>,
     /// Spatial adaptive quantization (`enableAQ`, `aqStrength`): fewer bits in
     /// busy areas, more in flat ones. `Some(0)` turns it off, 1 to 15 is its
     /// strength; `None` keeps the preset's (off). Not with constant QP.
+    ///
+    /// It is meant for the eye and scores worse: over four 1080p clips at P4
+    /// it needed on average 18 to 50% more bitrate, by codec and metric, for
+    /// the same PSNR or VMAF (from nothing on one clip to 96% on another).
     pub spatial_aq: Option<u8>,
     /// Temporal adaptive quantization (`enableTemporalAQ`): more bits for
     /// what stays still across frames. `None` keeps the preset's (off). Not
     /// with constant QP.
     pub temporal_aq: Option<bool>,
+    /// Looking ahead before each picture is coded (`enableLookahead`,
+    /// FFmpeg's `-rc-lookahead`). `None` keeps the preset's: on for H.264 at
+    /// P6 and P7 under the high-quality tuning, and under the
+    /// ultra-high-quality one.
+    ///
+    /// On HEVC with [`Config::temporal_filter`] on, driver 616.64 gives the
+    /// same stream with and without it, unless [`Config::lookahead_level`] is
+    /// above 0.
+    pub lookahead: Option<Lookahead>,
+    /// How hard the lookahead works (`lookaheadLevel`, FFmpeg's
+    /// `-lookahead_level`). Needs lookahead, from [`Config::lookahead`] or the
+    /// preset, and API 12.2 (see [`Config::required_api`]).
+    pub lookahead_level: Option<LookaheadLevel>,
+    /// The temporal filter (`tfLevel`, FFmpeg's `-tf_level 4`): the encoder
+    /// averages out noise along the motion before coding a picture. That saves
+    /// bits on noisy camera pictures; NVIDIA says it helps little on screen
+    /// content. Needs at least 4 B-frames, so neither zero reorder delay nor
+    /// intra refresh, and API 12.2 for HEVC or 13.0 for
+    /// H.264 and AV1 (see [`Config::required_api`]). `Some(false)` turns off
+    /// the one the ultra-high-quality tuning brings; `None` keeps the preset's.
+    pub temporal_filter: Option<bool>,
+    /// Coding each picture twice (`multiPass`, FFmpeg's `-multipass`).
+    /// `None` is one pass. Not with constant QP, which has nothing for a
+    /// first pass to tell. `Encoder::reconfigure` keeps it.
+    pub multi_pass: Option<MultiPass>,
     /// H.264 settings. Must be left at their defaults for another codec.
     pub h264: H264Options,
     /// HEVC settings. Must be left at their defaults for another codec.
@@ -532,9 +702,12 @@ pub struct Config {
     /// them: `Encoder::receive_packet` hands a picture out only once this
     /// many newer ones have been started. `None` is 0 for the low-latency
     /// tunings; otherwise [`Config::DEFAULT_OUTPUT_DELAY`] when B-frames are
-    /// off (`b_frames = Some(0)`) on a preset without lookahead (P1-P5), and
+    /// off (`b_frames = Some(0)`, or `None` with
+    /// [`Config::zero_reorder_delay`] or [`Config::intra_refresh`], which leave
+    /// them out) on a preset without lookahead (P1-P5), and
     /// [`Config::REORDER_OUTPUT_DELAY`] when the stream may reorder or look
-    /// ahead (B-frames on or left to the preset, or P6/P7). At most
+    /// ahead (B-frames on or left to the preset, [`Config::lookahead`], or
+    /// P6/P7 without it turned off). At most
     /// [`Config::MAX_OUTPUT_DELAY`].
     ///
     /// It trades latency for throughput and changes no byte of the stream.
@@ -549,9 +722,57 @@ pub struct Config {
     /// it. For AV1 it is written into the sequence header, so set it only when
     /// you will resize: the bytes then differ from FFmpeg's.
     pub max_size: Option<(u32, u32)>,
+    /// What the stream says its colours are. `None` (the default) says
+    /// nothing, as FFmpeg does for input that does not either.
+    ///
+    /// For [`PixelFormat::Bgra8`] it also says how the GPU converts the
+    /// colours: see [`ColorDescription`](ColorDescription#bgra), and set
+    /// [`ColorDescription::BGRA_DESKTOP`].
+    pub color: Option<ColorDescription>,
+    /// HDR10's static metadata, written with every keyframe. HEVC and AV1.
+    pub hdr: Option<HdrMetadata>,
+    /// How many earlier pictures the encoder keeps to predict from
+    /// (`maxNumRefFrames`, FFmpeg's `-dpb_size`); `None` keeps the preset's.
+    ///
+    /// Keep several when the link loses packets: after a loss,
+    /// `Encoder::invalidate_from` can then go back to a picture the receiver
+    /// still has, instead of sending a keyframe. With N pictures it can when
+    /// fewer than N frames were sent from the lost one on.
+    ///
+    /// AV1 takes 1 to 8 here, but the GPU keeps the last 4 pictures at most
+    /// (measured, driver 616.64): more than 4 changes nothing.
+    pub reference_frames: Option<u32>,
+    /// Refresh the picture a piece at a time instead of with keyframes.
+    pub intra_refresh: Option<IntraRefresh>,
     /// The GPU, by CUDA ordinal. Used by `Encoder::new`, which creates its
     /// own device context.
     pub device: u32,
+    /// How the encoder's threads wait for the GPU in CUDA calls. The default,
+    /// [`CudaWait::Auto`], is CUDA's own; [`CudaWait::Blocking`] gives the
+    /// processor away meanwhile. No byte of the stream depends on it.
+    ///
+    /// The policy belongs to the CUDA context. `Encoder::new` creates its
+    /// context with it. `Encoder::with_session` and `Encoder::with_cuda` get
+    /// a context that exists
+    /// already, perhaps shared with other encoders, and never changes it:
+    /// [`CudaWait::Auto`] takes it as it is, anything else must be the policy
+    /// it has, or the encoder is refused with [`Error::InvalidConfig`]. So it
+    /// is on a Direct3D 11 device, where there is no CUDA to wait for.
+    pub cuda_wait: CudaWait,
+    /// Lets the driver say when a picture is done (`enableEncodeAsync` with
+    /// one Windows event per output buffer), which is what
+    /// `Encoder::receive_packet_within` needs. Windows only: elsewhere, and on
+    /// a GPU that does not offer it, starting the encoder fails with
+    /// [`Error::UnsupportedConfig`]. Off by default. No byte of the stream
+    /// depends on it.
+    ///
+    /// The encoder then waits for the driver's signals, and a GPU that is lost
+    /// gives none. So while it waits it asks the device once a second whether
+    /// it is still there. Direct3D 11 answers that. For CUDA the question is
+    /// whether the context still works, and that this notices a lost GPU is
+    /// not proven: a program that must never hang should use
+    /// `WatchedEncoder`, whose time limit holds in every case.
+    pub completion_events: bool,
     /// A deliberate mistake, for the negative controls.
     #[cfg(feature = "fault-injection")]
     pub fault: Option<Fault>,
@@ -585,11 +806,28 @@ impl Config {
     pub fn effective_output_delay(&self) -> u32 {
         self.output_delay.unwrap_or(match self.tuning {
             Tuning::LowLatency | Tuning::UltraLowLatency => 0,
-            _ if self.b_frames == Some(0) && !matches!(self.preset, Preset::P6 | Preset::P7) => {
-                Self::DEFAULT_OUTPUT_DELAY
-            }
+            _ if self.has_no_b_frames() && !self.looks_ahead() => Self::DEFAULT_OUTPUT_DELAY,
             _ => Self::REORDER_OUTPUT_DELAY,
         })
+    }
+
+    /// Whether the configuration itself leaves no room for B-frames, whatever
+    /// the preset has.
+    fn has_no_b_frames(&self) -> bool {
+        let left_out = self.zero_reorder_delay == Some(true) || self.intra_refresh.is_some();
+        self.b_frames.map_or(left_out, |b| b == 0)
+    }
+
+    /// Whether the tuning, one of the high-quality ones, looks ahead: as
+    /// configured, or else as the preset does.
+    fn looks_ahead(&self) -> bool {
+        match self.lookahead {
+            Some(l) => l.depth > 0,
+            None => {
+                self.tuning == Tuning::UltraHighQuality
+                    || matches!(self.preset, Preset::P6 | Preset::P7)
+            }
+        }
     }
 
     /// H.264 at `width` by `height`: preset P4, high-quality tuning, the
@@ -612,12 +850,22 @@ impl Config {
             zero_reorder_delay: None,
             spatial_aq: None,
             temporal_aq: None,
+            lookahead: None,
+            lookahead_level: None,
+            temporal_filter: None,
+            multi_pass: None,
             h264: H264Options::default(),
             hevc: HevcOptions::default(),
             av1: Av1Options::default(),
             output_delay: None,
             max_size: None,
+            color: None,
+            hdr: None,
+            reference_frames: None,
+            intra_refresh: None,
             device: 0,
+            cuda_wait: CudaWait::Auto,
+            completion_events: false,
             #[cfg(feature = "fault-injection")]
             fault: None,
         }
@@ -726,7 +974,7 @@ impl Config {
                     return invalid("a QP is at most 51 for H.264 and HEVC");
                 }
             }
-            RateControl::Cbr(_) | RateControl::Vbr(_) => self.rate_control.validate()?,
+            _ => self.rate_control.validate_for(self.max_qp())?,
         }
         if self.h264.slices == Some(0) || self.hevc.slices == Some(0) {
             return invalid("a picture has at least one slice");
@@ -736,6 +984,13 @@ impl Config {
         }
         if self.codec != Codec::Hevc && self.hevc != HevcOptions::default() {
             return invalid("HEVC options are set on a configuration for another codec");
+        }
+        if self
+            .av1
+            .level
+            .is_some_and(|l| !matches!(l, 0 | 1 | 4 | 5 | 8 | 9 | 12..=19))
+        {
+            return invalid("the AV1 level is not one that AV1 defines");
         }
         if self.codec != Codec::Av1 && self.av1 != Av1Options::default() {
             return invalid("AV1 options are set on a configuration for another codec");
@@ -763,12 +1018,36 @@ impl Config {
         if self.spatial_aq.is_some_and(|s| s > 15) {
             return invalid("the spatial AQ strength is 0 (off) to 15");
         }
+        if let Some(color) = &self.color {
+            if self.av1.color.is_some() {
+                return invalid("set the colour description once: color or av1.color");
+            }
+            color.validate(self.pixel_format == PixelFormat::Bgra8)?;
+        }
+        if let Some(hdr) = &self.hdr {
+            hdr.validate(self.codec)?;
+        }
+        crate::recovery::validate(self)?;
         let aq = self.spatial_aq.is_some_and(|s| s > 0) || self.temporal_aq == Some(true);
         if aq && matches!(self.rate_control, RateControl::ConstQp { .. }) {
             return invalid("adaptive quantization needs a bitrate mode, not a constant QP");
         }
+        let two_pass = !matches!(self.multi_pass, None | Some(MultiPass::Disabled));
+        if two_pass && matches!(self.rate_control, RateControl::ConstQp { .. }) {
+            return invalid("two passes need a bitrate or quality mode, not a constant QP");
+        }
+        if let Some(lookahead) = &self.lookahead {
+            lookahead.validate(self.b_frames.unwrap_or(0))?;
+        }
         if self.gop_length == Some(0) {
             return invalid("the keyframe distance must be at least 1");
+        }
+        // With a distance of 1 there are no B-frames, whatever the count says.
+        if self.zero_reorder_delay == Some(true)
+            && self.b_frames.is_some_and(|b| b > 0)
+            && self.gop_length != Some(1)
+        {
+            return invalid(Self::NO_REORDERING);
         }
         if let (Some(gop), Some(b)) = (self.gop_length, self.b_frames) {
             // A distance of 1 is intra-only and ignores the B-frame count.
@@ -778,6 +1057,7 @@ impl Config {
                 return invalid("the keyframe distance must be more than the B-frame count plus 1");
             }
         }
+        self.validate_newer()?;
         let profile_fits = match self.codec {
             Codec::H264 => matches!(
                 self.profile,
@@ -854,6 +1134,10 @@ impl Config {
         if let Some(on) = self.h264.bitstream_restriction {
             h264.h264VUIParameters.bitstreamRestrictionFlag = u32::from(on);
         }
+        if let Some(color) = &self.color {
+            color.apply_vui(&mut h264.h264VUIParameters);
+        }
+        crate::recovery::apply_h264(self, h264);
         if let Some(slices) = self.h264.slices {
             // Slice mode 3: `sliceModeData` is the number of slices per picture.
             h264.sliceMode = 3;
@@ -880,7 +1164,7 @@ impl Config {
         // input and the stream (FFmpeg sets the same two fields).
         bits = NV_ENC_CONFIG_HEVC::chromaFormatIDC.insert(bits, 1);
         let depth_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 | PixelFormat::Yuv420p => 0,
             PixelFormat::P010 => 2,
         };
         #[cfg(feature = "fault-injection")]
@@ -904,6 +1188,10 @@ impl Config {
             hevc.sliceMode = 3;
             hevc.sliceModeData = slices;
         }
+        if let Some(color) = &self.color {
+            color.apply_vui(&mut hevc.hevcVUIParameters);
+        }
+        crate::recovery::apply_hevc(self, hevc);
     }
 
     /// Writes this configuration over a preset's `NV_ENC_CONFIG` for AV1;
@@ -930,7 +1218,7 @@ impl Config {
         // 4:2:0; the input's bit depth, and the stream's.
         bits = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(bits, 1);
         let input_minus_8 = match self.pixel_format {
-            PixelFormat::Nv12 | PixelFormat::Bgra8 => 0,
+            PixelFormat::Nv12 | PixelFormat::Bgra8 | PixelFormat::Yuv420p => 0,
             PixelFormat::P010 => 2,
         };
         let stream_minus_8 = self.stream_bit_depth() - 8;
@@ -945,12 +1233,48 @@ impl Config {
             bits = NV_ENC_CONFIG_AV1::enableTimingInfo.insert(bits, u32::from(on));
         }
         av1.bitfields = bits;
-        if let Some(color) = self.av1.color {
-            av1.colorPrimaries = abi::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries);
-            av1.transferCharacteristics = abi::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer);
-            av1.matrixCoefficients = abi::NV_ENC_VUI_MATRIX_COEFFS(color.matrix);
-            av1.colorRange = u32::from(color.full_range);
+        if let Some(level) = self.av1.level {
+            av1.level = u32::from(level);
         }
+        if let Some(color) = self.av1.color.or(self.color) {
+            color.apply_av1(av1);
+        }
+        crate::recovery::apply_av1(self, av1);
+    }
+
+    const NO_REORDERING: &'static str =
+        "zero reorder delay means no B-frames: leave b_frames unset or at 0";
+
+    /// Whether a merged configuration has both zero reorder delay and
+    /// B-frames.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    fn reorders_against_its_word(config: &NV_ENC_CONFIG) -> bool {
+        let zero = abi::NV_ENC_RC_PARAMS::zeroReorderDelay.extract(config.rcParams.bitfields);
+        zero != 0 && config.frameIntervalP > 1
+    }
+
+    /// The check on the merged configuration: a preset can turn zero reorder
+    /// delay on under a B-frame count that [`Config::validate`] found good.
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn check_merged(config: &NV_ENC_CONFIG) -> Result<(), Error> {
+        if Self::reorders_against_its_word(config) {
+            return Err(Error::InvalidConfig {
+                reason: Self::NO_REORDERING,
+            });
+        }
+        Ok(())
     }
 
     /// The codec-independent part of [`Config::apply`],
@@ -976,6 +1300,7 @@ impl Config {
             // than the B-frames between them.
             config.frameIntervalP = i32::try_from(b.saturating_add(1)).unwrap_or(i32::MAX);
         }
+        crate::recovery::apply_common(self, config);
         if config.gopLength == 1 {
             // Every picture a keyframe: the header's value for "intra only"
             // is a P distance of 0, and there is nothing to put B-frames
@@ -985,6 +1310,11 @@ impl Config {
         if let Some(on) = self.zero_reorder_delay {
             config.rcParams.bitfields = abi::NV_ENC_RC_PARAMS::zeroReorderDelay
                 .insert(config.rcParams.bitfields, u32::from(on));
+        }
+        if self.b_frames.is_none() && Self::reorders_against_its_word(config) {
+            // Zero reorder delay, from here or from the preset, over the
+            // preset's own B-frames.
+            config.frameIntervalP = 1;
         }
         let rc = &mut config.rcParams;
         if let Some(strength) = self.spatial_aq {
@@ -997,7 +1327,14 @@ impl Config {
             rc.bitfields =
                 abi::NV_ENC_RC_PARAMS::enableTemporalAQ.insert(rc.bitfields, u32::from(on));
         }
+        if let Some(lookahead) = &self.lookahead {
+            lookahead.apply(rc);
+        }
         self.rate_control.apply(&mut config.rcParams);
+        if let Some(passes) = self.multi_pass {
+            config.rcParams.multiPass = passes.to_abi();
+        }
+        self.apply_newer(&mut config.rcParams);
     }
 }
 
@@ -1207,6 +1544,25 @@ mod tests {
         assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
         c.preset = Preset::P1;
         assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
+        // Options that leave B-frames out count as asking for none.
+        c.b_frames = None;
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.zero_reorder_delay = Some(false);
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.zero_reorder_delay = Some(true);
+        assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
+        c.preset = Preset::P6;
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.preset = Preset::P1;
+        c.zero_reorder_delay = None;
+        c.intra_refresh = Some(crate::IntraRefresh::new(30, 5));
+        assert_eq!(c.effective_output_delay(), Config::DEFAULT_OUTPUT_DELAY);
+        // So do a lookahead of the caller's and the ultra-high-quality tuning.
+        c.lookahead = Some(Lookahead::new(16));
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
+        c.lookahead = None;
+        c.tuning = Tuning::UltraHighQuality;
+        assert_eq!(c.effective_output_delay(), Config::REORDER_OUTPUT_DELAY);
         c.tuning = Tuning::LowLatency;
         assert_eq!(c.effective_output_delay(), 0);
         c.tuning = Tuning::UltraLowLatency;
@@ -1516,6 +1872,8 @@ mod tests {
         let (mut cfg, mut av1) = (preset, av1_preset);
         c.pixel_format = PixelFormat::P010;
         c.av1.timing_info = Some(true);
+        c.av1.level = Some(13);
+        assert_eq!(c.validate(), Ok(()));
         c.av1.color = Some(Av1Color::new(1, 1, 1, true));
         c.gop_length = Some(1);
         c.apply_av1(&mut cfg, &mut av1);
@@ -1538,8 +1896,8 @@ mod tests {
             (1, 1, 1, 1)
         );
         assert_eq!(
-            (cfg.gopLength, cfg.frameIntervalP, av1.idrPeriod),
-            (1, 0, 1),
+            (cfg.gopLength, cfg.frameIntervalP, av1.idrPeriod, av1.level),
+            (1, 0, 1, 13),
             "intra-only"
         );
 
@@ -1790,5 +2148,112 @@ mod tests {
             PictureType::from_abi(abi::NV_ENC_PIC_TYPE_UNKNOWN),
             PictureType::Other(0xff)
         );
+    }
+
+    /// Zero reorder delay means no B-frames, for every codec, whether the
+    /// configuration or the preset turns it on; an endless GOP alone changes
+    /// nothing.
+    #[test]
+    fn zero_reorder_delay_leaves_b_frames_out() {
+        const INF: u32 = Config::INFINITE_GOP;
+        // The merged keyframe distance and P distance, and whether the merged
+        // check passes. The preset has a GOP of 250 and 3 B-frames.
+        let merged = |c: &Config, preset_zero: bool| {
+            let mut cfg = NV_ENC_CONFIG::ZERO;
+            cfg.gopLength = 250;
+            cfg.frameIntervalP = 4;
+            cfg.rcParams.bitfields =
+                abi::NV_ENC_RC_PARAMS::zeroReorderDelay.insert(0, u32::from(preset_zero));
+            match c.codec {
+                Codec::H264 => {
+                    let mut part = NV_ENC_CONFIG_H264::ZERO;
+                    c.apply(&mut cfg, &mut part)
+                }
+                Codec::Hevc => {
+                    let mut part = NV_ENC_CONFIG_HEVC::ZERO;
+                    c.apply_hevc(&mut cfg, &mut part)
+                }
+                Codec::Av1 => {
+                    let mut part = NV_ENC_CONFIG_AV1::ZERO;
+                    c.apply_av1(&mut cfg, &mut part)
+                }
+            }
+            let good = Config::check_merged(&cfg).is_ok();
+            // A new bitrate goes over the merged configuration and brings
+            // nothing back.
+            RateControl::cbr(1_000_000).apply(&mut cfg.rcParams);
+            assert_eq!(Config::check_merged(&cfg).is_ok(), good);
+            (cfg.gopLength, cfg.frameIntervalP, good)
+        };
+        for base in [
+            Config::h264(640, 360),
+            Config::hevc(640, 360),
+            Config::av1(640, 360),
+        ] {
+            // (gop_length, zero_reorder_delay, b_frames), whether the preset
+            // has zero reorder delay on, and what comes out.
+            for (set, preset_zero, want) in [
+                ((None, None, None), false, (250, 4, true)),
+                ((None, Some(false), None), false, (250, 4, true)),
+                ((Some(INF), None, None), false, (INF, 4, true)),
+                ((Some(INF), None, Some(2)), false, (INF, 3, true)),
+                ((None, Some(true), None), false, (250, 1, true)),
+                ((Some(60), Some(true), None), false, (60, 1, true)),
+                ((Some(INF), Some(true), None), false, (INF, 1, true)),
+                ((Some(INF), Some(true), Some(0)), false, (INF, 1, true)),
+                // On by the preset.
+                ((None, None, None), true, (250, 1, true)),
+                ((Some(INF), None, None), true, (INF, 1, true)),
+                ((None, None, Some(0)), true, (250, 1, true)),
+                ((None, None, Some(2)), true, (250, 3, false)),
+                ((None, Some(false), Some(2)), true, (250, 3, true)),
+                // Every picture a keyframe stays that.
+                ((Some(1), Some(true), None), false, (1, 0, true)),
+                ((Some(1), Some(true), Some(2)), false, (1, 0, true)),
+            ] {
+                let mut c = base.clone();
+                (c.gop_length, c.zero_reorder_delay, c.b_frames) = set;
+                assert_eq!(c.validate(), Ok(()), "{} {set:?}", c.codec);
+                assert_eq!(merged(&c, preset_zero), want, "{} {set:?}", c.codec);
+            }
+            for gop in [None, Some(60), Some(INF)] {
+                let mut c = base.clone();
+                (c.gop_length, c.zero_reorder_delay, c.b_frames) = (gop, Some(true), Some(2));
+                assert!(matches!(c.validate(), Err(Error::InvalidConfig { .. })));
+            }
+        }
+    }
+
+    /// BGRA has one plane of four-byte pixels, the others are 4:2:0.
+    #[test]
+    fn a_frame_has_the_bytes_of_its_layout() {
+        for (format, bytes) in [
+            (PixelFormat::Nv12, 345_600),
+            (PixelFormat::Yuv420p, 345_600),
+            (PixelFormat::P010, 691_200),
+            (PixelFormat::Bgra8, 921_600),
+        ] {
+            assert_eq!(format.frame_bytes(640, 360), bytes, "{format:?}");
+        }
+    }
+
+    /// The flags are `cuda.h`'s, and reading them back ignores the bits that
+    /// are not about waiting.
+    #[test]
+    fn wait_policies_are_cudas_flags() {
+        let all = [
+            (CudaWait::Auto, 0),
+            (CudaWait::Spin, 1),
+            (CudaWait::Yield, 2),
+            (CudaWait::Blocking, 4),
+        ];
+        for (wait, flag) in all {
+            assert_eq!(wait.to_flag(), flag);
+            assert_eq!(CudaWait::from_flags(flag), Some(wait));
+            // CU_CTX_MAP_HOST and CU_CTX_LMEM_RESIZE_TO_MAX.
+            assert_eq!(CudaWait::from_flags(flag | 0x18), Some(wait));
+        }
+        assert_eq!(CudaWait::from_flags(3), None);
+        assert_eq!(Config::h264(640, 360).cuda_wait, CudaWait::Auto);
     }
 }

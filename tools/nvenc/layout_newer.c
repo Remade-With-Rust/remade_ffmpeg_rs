@@ -1,0 +1,127 @@
+/*
+ * layout_newer.c: the layout proof for the NVENC API versions rusty_nvenc can
+ * speak above its base version, 12.1.
+ *
+ * A DEVELOPER TOOL, never part of the cargo build. It includes one newer header
+ * (12.2 or 13.0) and prints, in the form of layout_dump.c, where that header
+ * puts every field the 12.1 dump names (newer.inc.c, written by gen_newer.py),
+ * then the fields and constants it added that the crate uses:
+ *
+ *   n!(T, field, offset, size)   a field added inside 12.1's reserved words
+ *   z!(T, size, align)           a struct shorter than 12.1's
+ *   x!(T, field, offset, size)   a field that moved or grew, and that the crate
+ *   x!(T, size, align)           never sets (the lists are in gen_newer.py)
+ *
+ * The output is committed as crates/rusty_nvenc/src/abi/layout/v12_2.in and
+ * v13_0.in, and checked by src/abi/newer.rs against the 12.1 structs.
+ */
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <ffnvcodec/nvEncodeAPI.h>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#define ALIGNOF(T) __alignof(T)
+#pragma warning(disable : 4127 4244 4245 4309)
+#else
+#define ALIGNOF(T) _Alignof(T)
+#endif
+
+#define AT_LEAST(major, minor)                                                       \
+    (NVENCAPI_MAJOR_VERSION > (major) ||                                             \
+     (NVENCAPI_MAJOR_VERSION == (major) && NVENCAPI_MINOR_VERSION >= (minor)))
+
+/* The first set bit and the number of set bits: where a bitfield lives. */
+static void bits(const char *t, const char *f, const unsigned char *p, size_t n)
+{
+    size_t i, first = (size_t)-1, count = 0;
+    for (i = 0; i < n * 8; i++) {
+        if (p[i / 8] >> (i % 8) & 1) {
+            if (first == (size_t)-1)
+                first = i;
+            count++;
+        }
+    }
+    printf("b!(%s, %s, %lu, %lu);\n", t, f, (unsigned long)first, (unsigned long)count);
+}
+
+#define PLACE(kind, T, f)                                                            \
+    printf(kind "!(%s, %s, %lu, %lu);\n", #T, #f, (unsigned long)offsetof(T, f),     \
+           (unsigned long)sizeof(((T *)0)->f))
+#define SIZE(kind, T)                                                                \
+    printf(kind "!(%s, %lu, %lu);\n", #T, (unsigned long)sizeof(T), (unsigned long)ALIGNOF(T))
+#define S(T) SIZE("s", T)
+#define Z(T) SIZE("z", T)
+#define X_S(T) SIZE("x", T)
+#define F(T, f) PLACE("f", T, f)
+#define M(T, f) PLACE("m", T, f)
+#define N(T, f) PLACE("n", T, f)
+#define X(T, f) PLACE("x", T, f)
+#define B(T, f)                                                                      \
+    do {                                                                             \
+        static T x;                                                                  \
+        memset(&x, 0, sizeof x);                                                     \
+        x.f = -1;                                                                    \
+        bits(#T, #f, (const unsigned char *)&x, sizeof x);                           \
+    } while (0)
+#define V(N) printf("v!(%s, 0x%08lx);\n", #N, (unsigned long)(N))
+#define K(N) printf("k!(%s, %lu);\n", #N, (unsigned long)(N))
+#define E(N) printf("e!(%s, %ld);\n", #N, (long)(N))
+#define G(N)                                                                         \
+    printf("g!(%s, 0x%08lx, 0x%04x, 0x%04x, [0x%02x, 0x%02x, 0x%02x, 0x%02x, "       \
+           "0x%02x, 0x%02x, 0x%02x, 0x%02x]);\n",                                    \
+           #N, (unsigned long)N.Data1, (unsigned)N.Data2, (unsigned)N.Data3,         \
+           (unsigned)N.Data4[0], (unsigned)N.Data4[1], (unsigned)N.Data4[2],         \
+           (unsigned)N.Data4[3], (unsigned)N.Data4[4], (unsigned)N.Data4[5],         \
+           (unsigned)N.Data4[6], (unsigned)N.Data4[7])
+
+#include "newer.inc.c"
+
+static void added(void)
+{
+    N(NV_ENC_RC_PARAMS, lookaheadLevel);
+    N(NV_ENC_CONFIG_H264, outputBitDepth);
+    N(NV_ENC_CONFIG_H264, inputBitDepth);
+    N(NV_ENC_CONFIG_HEVC, tfLevel);
+    N(NV_ENC_CONFIG_HEVC, outputBitDepth);
+    N(NV_ENC_CONFIG_HEVC, inputBitDepth);
+    N(NV_ENC_CONFIG_AV1, outputBitDepth);
+    N(NV_ENC_CONFIG_AV1, inputBitDepth);
+#if AT_LEAST(13, 0)
+    N(NV_ENC_CONFIG_H264, tfLevel);
+    N(NV_ENC_CONFIG_AV1, tfLevel);
+#endif
+    E(NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY);
+    E(NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER);
+    E(NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
+    E(NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B);
+    E(NV_ENC_TEMPORAL_FILTER_LEVEL_0);
+    E(NV_ENC_TEMPORAL_FILTER_LEVEL_4);
+    E(NV_ENC_LOOKAHEAD_LEVEL_0);
+    E(NV_ENC_LOOKAHEAD_LEVEL_1);
+    E(NV_ENC_LOOKAHEAD_LEVEL_2);
+    E(NV_ENC_LOOKAHEAD_LEVEL_3);
+    E(NV_ENC_LOOKAHEAD_LEVEL_AUTOSELECT);
+    E(NV_ENC_BIT_DEPTH_8);
+    E(NV_ENC_BIT_DEPTH_10);
+}
+
+int main(void)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY); /* LF line ends, as on Linux */
+#endif
+    printf("// Generated by tools/nvenc/layout_newer.c. Do not edit; rerun the tool.\n");
+    printf("// header: nv-codec-headers, nvEncodeAPI.h, NVENCAPI %d.%d\n",
+           NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION);
+    constants();
+    structs();
+    enums();
+    added();
+    return 0;
+}
