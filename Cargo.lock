@@ -5490,7 +5490,7 @@ version = "0.9.15"
 
 [[package]]
 name = "rff-server"
-version = "0.3.66"
+version = "0.3.67"
 dependencies = [
  "axum",
  "remade-ffmpeg",
@@ -5972,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_nvenc"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "rusty_alloc-api",
  "rusty_av1d",
