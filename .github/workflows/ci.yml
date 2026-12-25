@@ -75,6 +75,38 @@ jobs:
       - run: cargo clippy -p rusty_nvenc --all-targets --features fault-injection --locked -- -D warnings
       - run: cargo test -p rusty_nvenc --features fault-injection --locked --no-fail-fast
 
+  # The same for its decoding twin (nvcuvid.dll): clippy with -D warnings and
+  # the fault-injection build on Windows. The workspace test job compiles the
+  # Windows layout assertions too.
+  nvdec-windows:
+    name: rusty_nvdec (windows x86-64, no GPU)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rusty_nvdec --all-targets --features fault-injection --locked -- -D warnings
+      - run: cargo test -p rusty_nvdec --features fault-injection --locked --no-fail-fast
+      # Ignored elsewhere, because it opens the driver of a machine that has one.
+      - run: cargo test -p rusty_nvdec --features fault-injection --locked --lib load_never_panics -- --ignored
+
+  # The oldest Rust rusty_nvdec promises (`rust-version` in its Cargo.toml), on
+  # the two targets with a layout proof.
+  nvdec-msrv:
+    name: rusty_nvdec (Rust 1.85, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo +1.85.0 check -p rusty_nvdec --lib --locked
+      - run: cargo +1.85.0 check -p rusty_nvdec --lib --features fault-injection --locked
+
   # `cargo install rff-cli --no-default-features` must build on a machine with
   # no NASM (issue #172). No setup-nasm step here on purpose: the job fails if
   # anything in that graph still reaches for the assembler, and it fails before
