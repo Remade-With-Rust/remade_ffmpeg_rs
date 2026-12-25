@@ -1,0 +1,48 @@
+[package]
+name = "rusty_nvdec"
+version = "0.1.0"
+edition = "2021"
+# 1.85, as rusty_nvenc: `core::mem::size_of_val` in const context (the layout
+# proof) and the workspace floor.
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+authors = ["Mata Network <https://www.mata.network>"]
+description = "Pure-Rust front end to NVIDIA's NVDEC hardware video decoder. H.264, HEVC (4:4:4 included), AV1, VP9, VP8, MPEG-1/2/4 and VC-1 to NV12, P010 or planar YUV on Linux and Windows x86-64, in host memory or as mapped CUDA device memory; hand-written ABI (API 12.1) proven against the C headers' layout; run-time driver loading. Needs an NVIDIA GPU and driver. No bindgen, no -sys crate, no C toolchain in the build."
+documentation = "https://docs.rs/rusty_nvdec"
+readme = "README.md"
+keywords = ["nvdec", "nvidia", "cuvid", "hevc", "h264"]
+categories = ["multimedia::video", "hardware-support", "external-ffi-bindings"]
+# The hardware tests and the examples ship with the crate: they are how a
+# user checks it against their own GPU and driver.
+include = [
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE.md",
+    "/README.md",
+    "/examples/",
+    "/src/",
+    "/tests/",
+]
+
+[package.metadata.docs.rs]
+# docs.rs builds on the two targets where everything exists.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+# No dependencies. The driver libraries are opened at run time with
+# hand-written dlopen/dlsym (Linux) and LoadLibraryExW/GetProcAddress
+# (Windows) declarations (src/loader.rs); there is no build script.
+[dependencies]
+
+[features]
+# Test-only: lets a `Config` carry one deliberate mistake (a wrong pitch, a
+# wrong crop, a dropped frame), so the negative controls can check that the
+# comparison with FFmpeg fails. Nothing but the gate turns it on.
+fault-injection = []
+
+[dev-dependencies]
+# Example roots only (project convention, see CLAUDE.md): every binary that
+# runs a codec declares rusty_alloc as its global allocator. The library
+# itself never does.
+rusty_alloc-api.workspace = true
