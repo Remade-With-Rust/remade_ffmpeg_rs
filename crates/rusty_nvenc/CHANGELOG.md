@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_nvenc-v0.7.1...rusty_nvenc-v0.8.0) - 2026-12-25
+
+### Added
+
+- *(rusty_nvenc)* [**breaking**] GPU-memory input, lower packet delay, quality modes, loss recovery, HDR10
+
+### Other
+
+- *(rusty_nvenc)* compare the best settings with x264, x265 and SVT-AV1
+
 This release has breaking changes: see Changed. Everything new is off unless you set it. With a
 configuration of 0.7.1 the stream is the same, byte for byte, with one exception: zero reorder delay
 where the preset has B-frames.
