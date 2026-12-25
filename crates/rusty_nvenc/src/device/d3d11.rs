@@ -13,13 +13,14 @@
 //! # `unsafe`
 //!
 //! All of it is calls through COM vtables and the two system libraries that
-//! create a device. Outside this module only the two `from_raw` functions
+//! create a device. Outside this module only the `from_raw` functions
 //! are `unsafe`: they take a pointer whose type nothing can check.
 
 use core::ffi::{c_void, CStr};
 use core::ptr::NonNull;
 
 use crate::config::PixelFormat;
+use crate::input::SourceKey;
 use crate::loader::{Library, OpenError};
 use crate::Error;
 
@@ -58,6 +59,7 @@ const CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 const SDK_VERSION: u32 = 7;
 const BIND_SHADER_RESOURCE: u32 = 0x8;
 const BIND_RENDER_TARGET: u32 = 0x20;
+const BIND_DECODER: u32 = 0x200;
 const VENDOR_NVIDIA: u32 = 0x10DE;
 
 /// Positions in the vtables, counted from `QueryInterface` at 0
@@ -71,10 +73,13 @@ mod slot {
     pub const ADAPTER1_GET_DESC1: usize = 10;
     pub const ADAPTER_GET_DESC: usize = 8;
     pub const DXGI_DEVICE_GET_ADAPTER: usize = 7;
+    pub const DXGI_DEVICE_SET_GPU_THREAD_PRIORITY: usize = 10;
+    pub const DXGI_DEVICE_GET_GPU_THREAD_PRIORITY: usize = 11;
     pub const DEVICE_CREATE_TEXTURE_2D: usize = 5;
     pub const DEVICE_GET_CREATION_FLAGS: usize = 38;
     pub const DEVICE_GET_REMOVED_REASON: usize = 39;
     pub const DEVICE_GET_IMMEDIATE_CONTEXT: usize = 40;
+    pub const CONTEXT_COPY_SUBRESOURCE_REGION: usize = 46;
     pub const CONTEXT_COPY_RESOURCE: usize = 47;
     pub const CONTEXT_UPDATE_SUBRESOURCE: usize = 48;
     pub const CONTEXT_FLUSH: usize = 111;
@@ -99,6 +104,17 @@ struct TextureDesc {
     bind_flags: u32,
     cpu_access_flags: u32,
     misc_flags: u32,
+}
+
+/// `D3D11_BOX`, in pixels; the ends are exclusive.
+#[repr(C)]
+struct PixelBox {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
 }
 
 /// `DXGI_ADAPTER_DESC1`; `DXGI_ADAPTER_DESC` is the same without `flags`.
@@ -383,6 +399,11 @@ impl D3d11Device {
     ///
     /// [`Error::D3d11`] if DXGI does not say.
     pub fn vendor(&self) -> Result<u32, Error> {
+        Ok(self.adapter()?.vendor_id)
+    }
+
+    /// The `IDXGIDevice` side of the device.
+    fn dxgi(&self) -> Result<Com, Error> {
         let mut raw = core::ptr::null_mut();
         // SAFETY: a live object; writes one counted pointer to a live local.
         let code = unsafe {
@@ -394,7 +415,12 @@ impl D3d11Device {
                 &mut raw
             )
         };
-        let dxgi = Com::owned("QueryInterface(IDXGIDevice)", code, raw)?;
+        Com::owned("QueryInterface(IDXGIDevice)", code, raw)
+    }
+
+    /// What DXGI says about the GPU the device is on (`flags` is not set).
+    fn adapter(&self) -> Result<AdapterDesc, Error> {
+        let dxgi = self.dxgi()?;
         let mut raw = core::ptr::null_mut();
         // SAFETY: a live `IDXGIDevice`; writes one counted pointer to a local.
         let code = unsafe {
@@ -419,7 +445,7 @@ impl D3d11Device {
             )
         };
         check("IDXGIAdapter::GetDesc", code)?;
-        Ok(desc.vendor_id)
+        Ok(desc)
     }
 
     /// The error to report if the device is lost (GPU reset, driver restart),
@@ -473,21 +499,70 @@ impl D3d11Device {
     ///
     /// # Errors
     ///
-    /// [`Error::D3d11`] if the device refuses it.
+    /// [`Error::D3d11`] if the device refuses it; [`Error::InvalidFrame`] for
+    /// [`PixelFormat::Yuv420p`], which Direct3D does not have.
     pub fn create_texture(
         &self,
         format: PixelFormat,
         width: u32,
         height: u32,
     ) -> Result<D3d11Texture, Error> {
+        let bind = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE;
+        D3d11Texture::new(
+            self.create_texture_2d(format, width, height, 1, bind)?,
+            None,
+        )
+    }
+
+    /// Creates one texture array and returns its `slices` slices, each a
+    /// texture the encoder can read: a pool of frames in one object, as video
+    /// decoders make them.
+    ///
+    /// Copy into a slice or write to it, as with
+    /// [`create_texture`](Self::create_texture). Only BGRA slices can be drawn
+    /// into: NVIDIA's driver makes NV12 and P010 arrays for video decoders
+    /// (`D3D11_BIND_DECODER`, and shader input) and refuses them as render
+    /// targets.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_texture`](Self::create_texture).
+    pub fn create_texture_array(
+        &self,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        slices: u32,
+    ) -> Result<Vec<D3d11Texture>, Error> {
+        let bind = match format {
+            PixelFormat::Bgra8 => BIND_RENDER_TARGET | BIND_SHADER_RESOURCE,
+            // Planar 4:2:0 is refused below, whatever it is bound as.
+            PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p => {
+                BIND_DECODER | BIND_SHADER_RESOURCE
+            }
+        };
+        let array = self.create_texture_2d(format, width, height, slices, bind)?;
+        (0..slices)
+            .map(|slice| D3d11Texture::new(array.clone(), Some(slice)))
+            .collect()
+    }
+
+    fn create_texture_2d(
+        &self,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        array_size: u32,
+        bind_flags: u32,
+    ) -> Result<Com, Error> {
         let desc = TextureDesc {
             width,
             height,
             mip_levels: 1,
-            array_size: 1,
-            format: dxgi_format(format),
+            array_size,
+            format: dxgi_format(format)?,
             sample_count: 1,
-            bind_flags: BIND_RENDER_TARGET | BIND_SHADER_RESOURCE,
+            bind_flags,
             ..TextureDesc::default()
         };
         let mut raw = core::ptr::null_mut();
@@ -503,7 +578,7 @@ impl D3d11Device {
                 &mut raw
             )
         };
-        D3d11Texture::new(Com::owned("ID3D11Device::CreateTexture2D", code, raw)?)
+        Com::owned("ID3D11Device::CreateTexture2D", code, raw)
     }
 }
 
@@ -515,13 +590,24 @@ impl core::fmt::Debug for D3d11Device {
 
 /// A Direct3D 11 texture holding one frame: NV12, P010 or BGRA.
 ///
-/// Cloning it clones the reference, not the texture.
+/// It is a whole texture ([`from_raw`](Self::from_raw)) or one slice of a
+/// texture array ([`from_raw_slice`](Self::from_raw_slice)), which is how
+/// video decoders hand out their frames. The frame may be smaller than the
+/// texture ([`cropped`](Self::cropped)).
+///
+/// Cloning it clones the reference, not the texture. A slice keeps its whole
+/// array alive.
 #[derive(Clone)]
 pub struct D3d11Texture {
     texture: Com,
     device: D3d11Device,
+    /// The frame's size: the texture's, unless cropped.
     width: u32,
     height: u32,
+    /// The texture's own size.
+    full: (u32, u32),
+    slice: u32,
+    in_array: bool,
     format: PixelFormat,
 }
 
@@ -533,8 +619,9 @@ impl D3d11Texture {
     ///
     /// - [`Error::InvalidCall`]: the pointer is null.
     /// - [`Error::InvalidFrame`]: the format is not `DXGI_FORMAT_NV12`,
-    ///   `_P010` or `_B8G8R8A8_UNORM`, or the texture is an array, has mip
-    ///   levels or is multisampled.
+    ///   `_P010` or `_B8G8R8A8_UNORM`, or the texture is an array (see
+    ///   [`from_raw_slice`](Self::from_raw_slice)), has mip levels or is
+    ///   multisampled.
     /// - [`Error::D3d11`]: its device cannot be used (see
     ///   [`D3d11Device::from_raw`]).
     ///
@@ -546,10 +633,72 @@ impl D3d11Texture {
             reason: "the Direct3D 11 texture is null",
         })?;
         let borrowed = core::mem::ManuallyDrop::new(Com(texture));
-        Self::new(Com::clone(&borrowed))
+        Self::new(Com::clone(&borrowed), None)
     }
 
-    fn new(texture: Com) -> Result<Self, Error> {
+    /// Wraps slice `slice` (counted from 0) of the caller's
+    /// `ID3D11Texture2D`, a texture array. Direct3D 11 video decoders and
+    /// Media Foundation return each frame as an array and a slice number.
+    ///
+    /// Decoded frames are often in textures larger than the picture (1088
+    /// rows for 1080): see [`cropped`](Self::cropped).
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{D3d11Texture, Encoder, Error, TextureFrame};
+    /// # fn f(encoder: &mut Encoder, array: *mut core::ffi::c_void, slice: u32) -> Result<(), Error> {
+    /// // SAFETY: `array` is the live `ID3D11Texture2D` the decoder returned.
+    /// let decoded = unsafe { D3d11Texture::from_raw_slice(array, slice) }?;
+    /// let picture = decoded.cropped(encoder.width(), encoder.height())?;
+    /// let packet = encoder.encode_texture(&TextureFrame::new(&picture, 0))?;
+    /// # let _ = packet; Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_raw`](Self::from_raw), except that an array is what it
+    /// takes, and [`Error::InvalidFrame`] if it has no such slice.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must be null or point at a live `ID3D11Texture2D`.
+    pub unsafe fn from_raw_slice(texture: *mut c_void, slice: u32) -> Result<Self, Error> {
+        let texture = NonNull::new(texture).ok_or(Error::InvalidCall {
+            reason: "the Direct3D 11 texture is null",
+        })?;
+        let borrowed = core::mem::ManuallyDrop::new(Com(texture));
+        Self::new(Com::clone(&borrowed), Some(slice))
+    }
+
+    /// The same texture (and slice) holding a frame of `width` x `height`
+    /// pixels in its top left corner; the rest is not encoded. For textures
+    /// larger than the picture, such as the 1920x1088 ones a decoder makes
+    /// for 1920x1080. No copy is made.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFrame`] if the size is zero, odd or larger than the
+    /// texture.
+    pub fn cropped(&self, width: u32, height: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::InvalidFrame {
+                reason: "the cropped size must be even and non-zero",
+            });
+        }
+        if width > self.full.0 || height > self.full.1 {
+            return Err(Error::InvalidFrame {
+                reason: "the cropped size is larger than the texture",
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            ..self.clone()
+        })
+    }
+
+    /// `slice` is `None` for a texture that must not be an array.
+    fn new(texture: Com, slice: Option<u32>) -> Result<Self, Error> {
         let mut desc = TextureDesc::default();
         // SAFETY: a live `ID3D11Texture2D`, which fills in the live struct.
         unsafe {
@@ -570,9 +719,20 @@ impl D3d11Texture {
                 })
             }
         };
-        if (desc.mip_levels, desc.array_size, desc.sample_count) != (1, 1, 1) {
+        if (desc.mip_levels, desc.sample_count) != (1, 1) {
             return Err(Error::InvalidFrame {
-                reason: "the texture is an array, has mip levels or is multisampled",
+                reason: "the texture has mip levels or is multisampled",
+            });
+        }
+        if slice.is_none() && desc.array_size != 1 {
+            return Err(Error::InvalidFrame {
+                reason: "the texture is an array: name the slice (D3d11Texture::from_raw_slice)",
+            });
+        }
+        let slice = slice.unwrap_or(0);
+        if slice >= desc.array_size {
+            return Err(Error::InvalidFrame {
+                reason: "the texture array has no slice of that number",
             });
         }
         let mut raw = core::ptr::null_mut();
@@ -591,6 +751,9 @@ impl D3d11Texture {
             device,
             width: desc.width,
             height: desc.height,
+            full: (desc.width, desc.height),
+            slice,
+            in_array: desc.array_size != 1,
             format,
         })
     }
@@ -601,13 +764,31 @@ impl D3d11Texture {
         self.texture.0.as_ptr()
     }
 
-    /// Width in pixels.
+    /// What the encoder tells registered textures apart by.
+    pub(crate) fn key(&self) -> SourceKey {
+        SourceKey(self.as_raw() as u64, u64::from(self.slice))
+    }
+
+    /// Which slice of the texture array it is; 0 for a texture that is none.
+    #[must_use]
+    pub fn slice(&self) -> u32 {
+        self.slice
+    }
+
+    /// The texture's own width and height, whatever the frame in it was
+    /// [cropped](Self::cropped) to.
+    #[must_use]
+    pub fn texture_size(&self) -> (u32, u32) {
+        self.full
+    }
+
+    /// The frame's width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
-    /// Height in pixels.
+    /// The frame's height in pixels.
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height
@@ -633,7 +814,8 @@ impl D3d11Texture {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidFrame`] if the two differ in size, format or device.
+    /// [`Error::InvalidFrame`] if the two frames differ in size, format or
+    /// device. (Slices and textures of different sizes are fine.)
     pub fn copy_from(&self, source: &D3d11Texture) -> Result<(), Error> {
         let shape = |t: &Self| (t.width, t.height, t.format, t.device.as_raw());
         if shape(self) != shape(source) {
@@ -641,7 +823,34 @@ impl D3d11Texture {
                 reason: "the textures differ in size, format or device",
             });
         }
-        if self.as_raw() == source.as_raw() {
+        if (self.as_raw(), self.slice) == (source.as_raw(), source.slice) {
+            return Ok(());
+        }
+        // `CopyResource` copies every slice of two equal textures, so it is
+        // for two whole ones only.
+        let whole = |t: &Self| !t.in_array && t.full == (t.width, t.height);
+        if !whole(self) || !whole(source) {
+            let frame = self.frame_box();
+            // SAFETY: the live immediate context of the device both live
+            // textures belong to (checked); one mip level each, so the
+            // subresource is the slice, which exists; the box is the frame,
+            // inside both textures, and even-sided for NV12 and P010, which
+            // need it; the subresources differ.
+            unsafe {
+                com!(
+                    self.device.context,
+                    slot::CONTEXT_COPY_SUBRESOURCE_REGION,
+                    fn(*mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const PixelBox) -> (),
+                    self.as_raw(),
+                    self.slice,
+                    0,
+                    0,
+                    0,
+                    source.as_raw(),
+                    source.slice,
+                    &frame
+                )
+            };
             return Ok(());
         }
         // SAFETY: the live immediate context of the device both live textures
@@ -689,24 +898,45 @@ impl D3d11Texture {
                 reason: "the data is shorter than its pitch, width and height need",
             });
         }
+        // A null box means the whole subresource.
+        let frame = self.frame_box();
+        let region = if self.full == (self.width, self.height) {
+            core::ptr::null()
+        } else {
+            core::ptr::from_ref(&frame)
+        };
         // SAFETY: the live immediate context of the device the live texture
-        // belongs to. A null box means the whole subresource 0: `rows` rows
-        // `pitch` bytes apart, which `data` holds (checked). Direct3D copies
-        // them before it returns.
+        // belongs to; one mip level, so the subresource is the slice, which
+        // exists. `region` is null or a live box inside the texture, and
+        // even-sided for NV12 and P010, which need it. Either way Direct3D reads the frame's `rows` rows, `pitch`
+        // bytes apart, which `data` holds (checked), and copies them before
+        // it returns.
         unsafe {
             com!(
                 self.device.context,
                 slot::CONTEXT_UPDATE_SUBRESOURCE,
                 fn(*mut c_void, u32, *const c_void, *const c_void, u32, u32) -> (),
                 self.as_raw(),
-                0,
-                core::ptr::null(),
+                self.slice,
+                region.cast(),
                 data.as_ptr().cast(),
                 pitch32,
                 0
             )
         };
         Ok(())
+    }
+
+    /// The part of the texture the frame is in.
+    fn frame_box(&self) -> PixelBox {
+        PixelBox {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.width,
+            bottom: self.height,
+            back: 1,
+        }
     }
 }
 
@@ -715,6 +945,8 @@ impl core::fmt::Debug for D3d11Texture {
         f.debug_struct("D3d11Texture")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("texture_size", &self.full)
+            .field("slice", &self.slice)
             .field("format", &self.format)
             .finish_non_exhaustive()
     }
@@ -747,11 +979,14 @@ impl<'a> TextureFrame<'a> {
     }
 }
 
-fn dxgi_format(format: PixelFormat) -> u32 {
+fn dxgi_format(format: PixelFormat) -> Result<u32, Error> {
     match format {
-        PixelFormat::Nv12 => DXGI_FORMAT_NV12,
-        PixelFormat::P010 => DXGI_FORMAT_P010,
-        PixelFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        PixelFormat::Nv12 => Ok(DXGI_FORMAT_NV12),
+        PixelFormat::P010 => Ok(DXGI_FORMAT_P010),
+        PixelFormat::Bgra8 => Ok(DXGI_FORMAT_B8G8R8A8_UNORM),
+        PixelFormat::Yuv420p => Err(Error::InvalidFrame {
+            reason: "Direct3D 11 has no planar 4:2:0 texture: use NV12",
+        }),
     }
 }
 
@@ -780,9 +1015,12 @@ fn export(
     })
 }
 
+pub(crate) mod priority;
+
 /// The layouts the calls above rely on.
 const _: () = {
     assert!(core::mem::size_of::<TextureDesc>() == 44);
+    assert!(core::mem::size_of::<PixelBox>() == 24);
     assert!(core::mem::size_of::<AdapterDesc>() == 312);
     assert!(core::mem::size_of::<Iid>() == 16);
 };
@@ -819,6 +1057,29 @@ mod tests {
         assert_eq!(t.device().as_raw(), device.as_raw());
         t.write(&[7; 64 * 32 * 4], 256).expect("write");
         assert!(t.write(&[7; 64 * 32 * 4 - 1], 256).is_err());
+        // SAFETY: a live texture.
+        assert!(unsafe { D3d11Texture::from_raw_slice(t.as_raw(), 0) }.is_ok());
+        // SAFETY: a live texture.
+        assert!(unsafe { D3d11Texture::from_raw_slice(t.as_raw(), 1) }.is_err());
+        for (w, h) in [(0, 32), (64, 0), (63, 32), (64, 31), (66, 32), (64, 34)] {
+            assert!(t.cropped(w, h).is_err(), "{w}x{h}");
+        }
+
+        // Slices of one array, and a frame smaller than its texture.
+        let array = again
+            .create_texture_array(PixelFormat::Bgra8, 64, 48, 3)
+            .expect("array");
+        // SAFETY: a live texture: an array, which `from_raw` refuses.
+        assert!(unsafe { D3d11Texture::from_raw(array[0].as_raw()) }.is_err());
+        // SAFETY: a live texture.
+        let s = unsafe { D3d11Texture::from_raw_slice(array[0].as_raw(), 2) }.expect("slice");
+        assert_eq!((s.slice(), s.as_raw()), (2, array[2].as_raw()));
+        assert!(s.copy_from(&t).is_err(), "sizes differ");
+        let s = s.cropped(64, 32).expect("crop");
+        assert_eq!((s.width(), s.height()), (64, 32));
+        assert_eq!(s.texture_size(), (64, 48));
+        s.copy_from(&t).expect("copy into a slice");
+        s.write(&[7; 64 * 32 * 4], 256).expect("write a slice");
         t.copy_from(
             &again
                 .create_texture(PixelFormat::Bgra8, 64, 32)

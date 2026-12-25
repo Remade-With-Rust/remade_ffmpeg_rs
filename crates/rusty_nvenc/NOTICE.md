@@ -13,6 +13,15 @@ distributed in FFmpeg's `nv-codec-headers`:
 - File `include/ffnvcodec/nvEncodeAPI.h`, SHA-256
   `ffd219487aba9f2318989eb62657aae2f7ee984dfea6d245f81ae4f29d21c153`
 
+What `src/abi/newer.rs`, `src/abi/layout/v12_2.in` and `src/abi/layout/v13_0.in` add for NVENC
+API 12.2 and 13.0 was written the same way from two later versions of the same file, which
+carry the same notice with the years 2010-2024:
+
+- Tag `n12.2.72.0`, commit `c69278340ab1d5559c7d7bf0edf615dc33ddbba7`, SHA-256
+  `9425f03bc0357c9dcd3bdc6fcbce5c3401899a843b5ac6f9a8faa5cf561c9327`
+- Tag `n13.0.19.0`, commit `e844e5b26f46bb77479f063029595293aa8f812d`, SHA-256
+  `6cca5db41ba7a3120de9987f9ce5c54ac9089da97a7faa6a3a81fae62b9c4269`
+
 The header itself is not included in this crate or this repository. Its names (struct, field,
 enum and constant names) and its values are reproduced. The files
 `src/abi/layout/linux_x86_64.in` and `src/abi/layout/windows_x86_64.in` are the output of a

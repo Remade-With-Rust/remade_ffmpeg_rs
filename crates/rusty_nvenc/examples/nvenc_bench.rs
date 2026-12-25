@@ -5,8 +5,9 @@
 //!
 //! ```text
 //! nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010]
-//!     [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N]
+//!     [--preset p1..p7] [--tune hq|ll|ull|uhq] [--profile main|high|main10] [--qp N]
 //!     [--gop N] [--bf N] [--cbr BPS [--vbv BITS]] [--delay N] [--preload] [--nohash]
+//!     [--cq N] [--lookahead N] [--multipass qres|fullres] [--tf on|off]
 //! ```
 //!
 //! `--delay` is `Config::output_delay`. The low-latency tunings default to 0
@@ -33,8 +34,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use rusty_nvenc::{
-    Bitrate, Codec, Config, Encoder, Error, Frame, PixelFormat, Preset, Profile, RateControl,
-    Tuning,
+    Bitrate, Codec, Config, Encoder, Error, Frame, Lookahead, MultiPass, PixelFormat, Preset,
+    Profile, RateControl, Tuning,
 };
 
 // Project convention: every binary that carries an encoder runs under
@@ -69,8 +70,9 @@ fn pinned<S: rusty_nvenc::Sample>(_encoder: &Encoder) -> Result<Buffer<S>, Error
 fn usage() -> ! {
     eprintln!(
         "usage: nvenc_bench <clip> <width> <height> <frames> [--codec h264|hevc|av1] [--p010] \
-         [--preset p1..p7] [--tune hq|ll|ull] [--profile main|high|main10] [--qp N] [--gop N] \
-         [--bf N] [--cbr BPS [--vbv BITS]] [--delay N] [--pinned]"
+         [--preset p1..p7] [--tune hq|ll|ull|uhq] [--profile main|high|main10] [--qp N] [--gop N] \
+         [--bf N] [--cbr BPS [--vbv BITS]] [--delay N] [--pinned] [--cq N] [--lookahead N] \
+         [--multipass qres|fullres] [--tf on|off]"
     );
     std::process::exit(2)
 }
@@ -139,6 +141,7 @@ fn run() -> Result<(), Error> {
                     "hq" => Tuning::HighQuality,
                     "ll" => Tuning::LowLatency,
                     "ull" => Tuning::UltraLowLatency,
+                    "uhq" => Tuning::UltraHighQuality,
                     _ => usage(),
                 }
             }
@@ -153,9 +156,19 @@ fn run() -> Result<(), Error> {
                 }
             }
             "--qp" => c.rate_control = RateControl::const_qp(num() as u8),
+            "--cq" => c.rate_control = RateControl::constant_quality(num() as u8),
+            "--lookahead" => c.lookahead = Some(Lookahead::new(num() as u16)),
+            "--multipass" => {
+                c.multi_pass = Some(match v.as_str() {
+                    "qres" => MultiPass::QuarterResolution,
+                    "fullres" => MultiPass::FullResolution,
+                    _ => usage(),
+                });
+            }
             "--gop" => c.gop_length = Some(num()),
             "--delay" => c.output_delay = Some(num()),
             "--bf" => c.b_frames = Some(num()),
+            "--tf" => c.temporal_filter = Some(v == "on"),
             "--cbr" => cbr = Some(Bitrate::new(num())),
             "--vbv" => {
                 if let Some(b) = cbr.as_mut() {

@@ -46,8 +46,9 @@
 use std::process::ExitCode;
 
 use rusty_nvenc::{
-    Av1Color, Bitrate, Config, Encoder, EntropyCoding, Error, Frame, Packet, PictureType,
-    PixelFormat, Preset, Profile, RateControl, Sample, Tuning,
+    Av1Color, Bitrate, Config, ContentLight, Encoder, EntropyCoding, Error, Frame, HdrMetadata,
+    IntraRefresh, Lookahead, LookaheadLevel, MasteringDisplay, MultiPass, Packet, PictureType,
+    PixelFormat, Preset, Profile, RateControl, Sample, TargetQuality, Tuning,
 };
 
 // Project convention: every binary that carries an encoder runs under
@@ -87,11 +88,19 @@ struct Args {
     bufsize: Option<u32>,
     /// `--init-qp I,P,B`: the rate controller's starting QPs.
     init_qp: Option<(u8, u8, u8)>,
+    /// `--qmin I,P,B` and `--qmax I,P,B`: the rate controller's QP limits.
+    qmin: Option<(u8, u8, u8)>,
+    qmax: Option<(u8, u8, u8)>,
+    /// `--cq Q` (`24` or `24.5`): constant quality instead of a bitrate.
+    cq: Option<TargetQuality>,
     /// `--reconfigure FRAME:BITRATE:BUFSIZE`: change the rate control in
     /// place before sending that frame.
     reconfigure: Option<(usize, u32, u32)>,
     /// Fail the run if a non-key picture exceeds the VBV buffer.
     vbv_strict: bool,
+    /// `--encode-only`: stop once the stream is written and its packets are
+    /// checked, before anything is decoded (gates 1 and 4 are not run).
+    encode_only: bool,
 }
 
 fn usage() -> ! {
@@ -99,12 +108,12 @@ fn usage() -> ! {
         "usage: nvenc_gate <in.nv12|in.p010> <width> <height> <out-prefix> [--codec h264|hevc|av1] \
          [--p010] [--qp N] [--preset p1..p7] \
          [--timing-info on|off] [--highbitdepth on|off] \
-         [--color unspecified|P,T,M,FULL] \
-         [--tune hq|ll|ull] [--gop N] [--bf N] [--profile baseline|main|high|main10|auto] \
+         [--color unspecified|P,T,M,FULL] [--av1-level SEQ_LEVEL_IDX] \
+         [--tune hq|ll|ull|uhq] [--gop N] [--bf N] [--profile baseline|main|high|main10|auto] \
          [--aud on|off] \
          [--entropy cabac|cavlc] [--t8x8 on|off] [--pic-timing on|off] \
          [--bitstream-restriction on|off] [--slices N] [--fps N] [--frames N] [--min-psnr DB] \
-         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--output-delay N] \n         [--rc cbr|vbr --bitrate BPS [--maxrate BPS] [--bufsize BITS|1frame]] [--zerolatency on|off] [--init-qp I,P,B] \n         [--bp-sei on|off] [--force-idr N,M,...] [--reconfigure FRAME:BPS:BUFSIZE] [--vbv-strict] [--gop N|inf] \n         [--fault NAME[=N]]"
+         [--stride-pad BYTES] [--lie-stride BYTES] [--late] [--output-delay N] \n         [--rc cbr|vbr --bitrate BPS [--maxrate BPS] [--bufsize BITS|1frame]] [--zerolatency on|off] [--init-qp I,P,B] \n         [--cq Q [--maxrate BPS] [--bufsize BITS]] [--qmin I,P,B] [--qmax I,P,B] [--multipass disabled|qres|fullres] \n         [--lookahead N [--scenecut on|off] [--b-adapt on|off] [--lookahead-level 0..3|auto]] [--tf on|off] [--spatial-aq 0..15] [--temporal-aq on|off] \n         [--bp-sei on|off] [--force-idr N,M,...] [--reconfigure FRAME:BPS:BUFSIZE] [--vbv-strict] [--encode-only] [--gop N|inf] \n         [--hdr p3] [--refs N] [--intra-refresh PERIOD,COUNT,0|1] \n         [--fault NAME[=N]]"
     );
     std::process::exit(2)
 }
@@ -156,8 +165,12 @@ fn parse_args() -> Args {
         maxrate: None,
         bufsize: None,
         init_qp: None,
+        qmin: None,
+        qmax: None,
+        cq: None,
         reconfigure: None,
         vbv_strict: false,
+        encode_only: false,
     };
     let mut one_frame_vbv = false;
     while let Some(flag) = it.next() {
@@ -166,6 +179,10 @@ fn parse_args() -> Args {
             continue;
         }
         if flag == "--p010" {
+            continue;
+        }
+        if flag == "--encode-only" {
+            args.encode_only = true;
             continue;
         }
         if flag == "--vbv-strict" {
@@ -187,6 +204,7 @@ fn parse_args() -> Args {
                     "hq" => Tuning::HighQuality,
                     "ll" => Tuning::LowLatency,
                     "ull" => Tuning::UltraLowLatency,
+                    "uhq" => Tuning::UltraHighQuality,
                     _ => usage(),
                 };
             }
@@ -207,14 +225,34 @@ fn parse_args() -> Args {
             "--maxrate" => args.maxrate = Some(number()),
             "--bufsize" if value == "1frame" => one_frame_vbv = true,
             "--bufsize" => args.bufsize = Some(number()),
-            "--init-qp" => {
-                let v: Vec<u8> = value
-                    .split(',')
-                    .map(|t| t.parse().unwrap_or_else(|_| usage()))
-                    .collect();
-                let [i, p, b] = v[..] else { usage() };
-                args.init_qp = Some((i, p, b));
+            "--init-qp" => args.init_qp = Some(three_qps(&value)),
+            "--qmin" => args.qmin = Some(three_qps(&value)),
+            "--qmax" => args.qmax = Some(three_qps(&value)),
+            "--cq" => {
+                let q: f64 = value.parse().unwrap_or_else(|_| usage());
+                args.cq = Some(TargetQuality::from_256ths((q * 256.0) as u16));
             }
+            "--multipass" => {
+                args.config.multi_pass = Some(match value.as_str() {
+                    "disabled" => MultiPass::Disabled,
+                    "qres" => MultiPass::QuarterResolution,
+                    "fullres" => MultiPass::FullResolution,
+                    _ => usage(),
+                });
+            }
+            "--lookahead" => args.config.lookahead = Some(Lookahead::new(number() as u16)),
+            "--scenecut" | "--b-adapt" => {
+                let Some(l) = &mut args.config.lookahead else {
+                    usage()
+                };
+                *(if flag == "--scenecut" {
+                    &mut l.adaptive_i
+                } else {
+                    &mut l.adaptive_b
+                }) = value == "on";
+            }
+            "--spatial-aq" => args.config.spatial_aq = Some(number() as u8),
+            "--temporal-aq" => args.config.temporal_aq = Some(value == "on"),
             "--zerolatency" => args.config.zero_reorder_delay = Some(value == "on"),
             "--bp-sei" if args.hevc => args.config.hevc.buffering_period_sei = Some(value == "on"),
             "--bp-sei" => args.config.h264.buffering_period_sei = Some(value == "on"),
@@ -232,6 +270,17 @@ fn parse_args() -> Args {
                 let [f, b, s] = v[..] else { usage() };
                 args.reconfigure = Some((f as usize, b, s));
             }
+            "--lookahead-level" => {
+                args.config.lookahead_level = Some(match value.as_str() {
+                    "0" => LookaheadLevel::Level0,
+                    "1" => LookaheadLevel::Level1,
+                    "2" => LookaheadLevel::Level2,
+                    "3" => LookaheadLevel::Level3,
+                    "auto" => LookaheadLevel::Auto,
+                    _ => usage(),
+                });
+            }
+            "--tf" => args.config.temporal_filter = Some(value == "on"),
             "--bf" => args.config.b_frames = Some(number()),
             "--profile" => {
                 args.config.profile = match (value.as_str(), args.hevc, args.av1) {
@@ -264,10 +313,11 @@ fn parse_args() -> Args {
             "--slices" if args.hevc => args.config.hevc.slices = Some(number()),
             "--slices" => args.config.h264.slices = Some(number()),
             "--fps" => args.config.frame_rate = (number(), 1),
+            "--av1-level" => args.config.av1.level = Some(number() as u8),
             "--timing-info" => args.config.av1.timing_info = Some(value == "on"),
             "--highbitdepth" => args.config.av1.high_bit_depth = Some(value == "on"),
             "--color" => {
-                args.config.av1.color = Some(if value == "unspecified" {
+                args.config.color = Some(if value == "unspecified" {
                     Av1Color::UNSPECIFIED
                 } else {
                     let v: Vec<u32> = value
@@ -277,6 +327,28 @@ fn parse_args() -> Args {
                     let [p, t, m, r] = v[..] else { usage() };
                     Av1Color::new(p, t, m, r != 0)
                 });
+            }
+            // P3 primaries, 1000 cd/m2 at the brightest and 0.005 at the
+            // darkest, content up to 1000 and 400 on average.
+            "--hdr" if value == "p3" => {
+                args.config.hdr = Some(HdrMetadata::new(
+                    Some(MasteringDisplay::display_p3(10_000_000, 50)),
+                    Some(ContentLight::new(1000, 400)),
+                ));
+            }
+            "--refs" => args.config.reference_frames = Some(number()),
+            "--intra-refresh" => {
+                let v: Vec<u32> = value
+                    .split(',')
+                    .map(|t| t.parse().unwrap_or_else(|_| usage()))
+                    .collect();
+                let [period, count, exact] = v[..] else {
+                    usage()
+                };
+                let mut refresh = IntraRefresh::new(period, count);
+                refresh.exact = exact != 0;
+                args.config.intra_refresh = Some(refresh);
+                args.config.gop_length = None;
             }
             "--output-delay" => args.config.output_delay = Some(number()),
             "--frames" => args.frames = Some(number() as usize),
@@ -296,13 +368,36 @@ fn parse_args() -> Args {
         }
         b.vbv_buffer_size = args.bufsize;
         b.initial_qp = args.init_qp;
+        b.min_qp = args.qmin;
+        b.max_qp = args.qmax;
         args.config.rate_control = if rc == "cbr" {
             RateControl::Cbr(b)
         } else {
             RateControl::Vbr(b)
         };
     }
+    if let Some(mut q) = args.cq {
+        q.max_bitrate = args.maxrate;
+        q.vbv_buffer_size = args.bufsize;
+        q.initial_qp = args.init_qp;
+        q.min_qp = args.qmin;
+        q.max_qp = args.qmax;
+        args.config.rate_control = RateControl::ConstantQuality(q);
+    }
     args
+}
+
+/// `I,P,B`, or one number for all three.
+fn three_qps(value: &str) -> (u8, u8, u8) {
+    let v: Vec<u8> = value
+        .split(',')
+        .map(|t| t.parse().unwrap_or_else(|_| usage()))
+        .collect();
+    match v[..] {
+        [q] => (q, q, q),
+        [i, p, b] => (i, p, b),
+        _ => usage(),
+    }
 }
 
 #[cfg(feature = "fault-injection")]
@@ -940,7 +1035,16 @@ fn helper_mode(mode: &str, rest: &[String]) -> ExitCode {
     }
 }
 
+/// On a thread with room: an unoptimised build of the AV1 decoder needs more
+/// stack than the main thread has on Windows.
 fn main() -> ExitCode {
+    let gate = std::thread::Builder::new().stack_size(64 << 20).spawn(run);
+    gate.ok()
+        .and_then(|t| t.join().ok())
+        .unwrap_or(ExitCode::from(101))
+}
+
+fn run() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if let Some(mode) = raw.first().filter(|m| {
         matches!(
@@ -1250,6 +1354,19 @@ fn main() -> ExitCode {
             String::new()
         }
     );
+
+    if args.av1 && args.config.av1.timing_info != Some(true) {
+        // Without timing information it is the top of the fourth byte.
+        let level = sequence_headers(&stream)
+            .first()
+            .and_then(|h| obus(h).ok())
+            .and_then(|o| o.first().and_then(|o| o.payload.get(3).copied()));
+        println!("seq_level_idx={}", level.map_or(255, |b| b >> 3));
+    }
+    if args.encode_only {
+        println!("encode_only={} frames", packets.len());
+        return ExitCode::from(u8::from(!gates.failed.is_empty()));
+    }
 
     // ---- Gate 1: our decoder accepts the stream ------------------------
     let source_ten_bit = args.p010;

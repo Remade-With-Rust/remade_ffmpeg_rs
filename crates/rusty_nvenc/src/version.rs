@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::abi;
+use crate::{abi, Error};
 
 /// An NVENC API version, such as 12.1.
 ///
@@ -34,6 +34,32 @@ impl ApiVersion {
         major: abi::NVENCAPI_MAJOR_VERSION,
         minor: abi::NVENCAPI_MINOR_VERSION,
     };
+
+    /// API 12.2 (Video Codec SDK 12.2): the HEVC temporal filter and
+    /// ultra-high-quality tuning, lookahead levels.
+    pub const V12_2: Self = Self {
+        major: 12,
+        minor: 2,
+    };
+
+    /// API 13.0 (Video Codec SDK 13.0): the temporal filter for H.264 and
+    /// AV1, ultra-high-quality tuning for AV1.
+    pub const V13_0: Self = Self {
+        major: 13,
+        minor: 0,
+    };
+
+    /// The version words of this version's structs, if the crate speaks it.
+    pub(crate) const fn struct_versions(self) -> Result<abi::StructVersions, Error> {
+        match (self.major, self.minor) {
+            (12, 1) => Ok(abi::StructVersions::V12_1),
+            (12, 2) => Ok(abi::StructVersions::V12_2),
+            (13, 0) => Ok(abi::StructVersions::V13_0),
+            _ => Err(Error::InvalidCall {
+                reason: "the API versions spoken are 12.1, 12.2 and 13.0",
+            }),
+        }
+    }
 
     /// Decodes the value `NvEncodeAPIGetMaxSupportedVersion` writes.
     #[must_use]

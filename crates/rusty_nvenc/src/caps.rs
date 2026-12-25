@@ -131,6 +131,14 @@ pub enum Tuning {
     UltraLowLatency,
     /// Lossless (`-tune lossless`).
     Lossless,
+    /// Ultra high quality (`-tune uhq`), for HEVC and AV1: the preset brings a
+    /// long lookahead, more B-frames and the temporal filter. Usually fewer
+    /// bits for the same quality than [`Tuning::HighQuality`], a slower encode,
+    /// and tens of frames of delay. The filter is off if
+    /// [`crate::Config::b_frames`] is below 4, every picture is a keyframe, the
+    /// reorder delay is zero or the stream has an intra refresh. Needs a newer driver than the rest (see
+    /// [`crate::Config::required_api`]).
+    UltraHighQuality,
 }
 
 impl Tuning {
@@ -142,6 +150,7 @@ impl Tuning {
             Self::LowLatency => abi::NV_ENC_TUNING_INFO_LOW_LATENCY,
             Self::UltraLowLatency => abi::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             Self::Lossless => abi::NV_ENC_TUNING_INFO_LOSSLESS,
+            Self::UltraHighQuality => abi::NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY,
         }
     }
 
@@ -153,6 +162,7 @@ impl Tuning {
             Self::LowLatency => "ll",
             Self::UltraLowLatency => "ull",
             Self::Lossless => "lossless",
+            Self::UltraHighQuality => "uhq",
         }
     }
 }
@@ -208,10 +218,10 @@ impl fmt::Debug for BufferFormat {
     }
 }
 
-/// Every capability API 12.1 lets a client query, with the header's name
-/// minus its `NV_ENC_CAPS_` prefix. In the header's order; the value is the
-/// index (checked by a unit test).
-pub(crate) const CAP_NAMES: [(NV_ENC_CAPS, &str); 55] = [
+/// Every capability API 12.1 lets a client query, and the three API 12.2
+/// added, with the header's name minus its `NV_ENC_CAPS_` prefix. In the
+/// header's order; the value is the index (checked by a unit test).
+pub(crate) const CAP_NAMES: [(NV_ENC_CAPS, &str); 58] = [
     (abi::NV_ENC_CAPS_NUM_MAX_BFRAMES, "NUM_MAX_BFRAMES"),
     (
         abi::NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES,
@@ -363,6 +373,18 @@ pub(crate) const CAP_NAMES: [(NV_ENC_CAPS, &str); 55] = [
     ),
     (abi::NV_ENC_CAPS_OUTPUT_BLOCK_STATS, "OUTPUT_BLOCK_STATS"),
     (abi::NV_ENC_CAPS_OUTPUT_ROW_STATS, "OUTPUT_ROW_STATS"),
+    (
+        abi::NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER,
+        "SUPPORT_TEMPORAL_FILTER",
+    ),
+    (
+        abi::NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL,
+        "SUPPORT_LOOKAHEAD_LEVEL",
+    ),
+    (
+        abi::NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B,
+        "SUPPORT_UNIDIRECTIONAL_B",
+    ),
 ];
 
 /// The driver's B-frame limit for AV1 without a hierarchical GOP.
@@ -500,10 +522,38 @@ impl CodecCapabilities {
         self.flag(abi::NV_ENC_CAPS_SUPPORT_LOOKAHEAD)
     }
 
+    /// Whether the temporal filter ([`crate::Config::temporal_filter`]) is
+    /// supported. `false` from a session of API 12.1, which cannot ask.
+    #[must_use]
+    pub fn supports_temporal_filter(&self) -> bool {
+        self.flag(abi::NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)
+    }
+
+    /// The highest [`crate::LookaheadLevel`] supported, 0 to 3. 0 from a
+    /// session of API 12.1, which cannot ask (see [`crate::Session::open_with_api`]).
+    #[must_use]
+    pub fn max_lookahead_level(&self) -> u32 {
+        self.size(abi::NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL)
+    }
+
     /// Whether temporal adaptive quantization is supported.
     #[must_use]
     pub fn supports_temporal_aq(&self) -> bool {
         self.flag(abi::NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)
+    }
+
+    /// Whether intra refresh is supported
+    /// ([`Config::intra_refresh`](crate::Config::intra_refresh)).
+    #[must_use]
+    pub fn supports_intra_refresh(&self) -> bool {
+        self.flag(abi::NV_ENC_CAPS_SUPPORT_INTRA_REFRESH)
+    }
+
+    /// Whether reference pictures can be given up after a loss
+    /// (`Encoder::invalidate_from`).
+    #[must_use]
+    pub fn supports_reference_invalidation(&self) -> bool {
+        self.flag(abi::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION)
     }
 
     /// Whether weighted prediction is supported.
@@ -579,7 +629,10 @@ mod tests {
         for (i, (cap, name)) in CAP_NAMES.iter().enumerate() {
             assert_eq!(cap.0 as usize, i, "{name} is out of order");
         }
-        assert_eq!(CAP_NAMES.len(), abi::NV_ENC_CAPS_EXPOSED_COUNT.0 as usize);
+        assert_eq!(
+            CAP_NAMES.len(),
+            abi::NV_ENC_CAPS_EXPOSED_COUNT.0 as usize + 3
+        );
     }
 
     #[test]
@@ -602,19 +655,26 @@ mod tests {
         assert_eq!(Profile::from_guid(&Codec::H264.guid()), None);
     }
 
+    impl CodecCapabilities {
+        /// H.264's, with these answers and no others.
+        pub(crate) fn with(values: &[(NV_ENC_CAPS, i32)]) -> Self {
+            let mut all = vec![None; CAP_NAMES.len()];
+            for (cap, value) in values {
+                all[cap.0 as usize] = Some(*value);
+            }
+            Self {
+                codec: Codec::H264,
+                profiles: Vec::new(),
+                presets: Vec::new(),
+                input_formats: Vec::new(),
+                unknown_guids: Vec::new(),
+                values: all,
+            }
+        }
+    }
+
     fn caps_with(values: &[(NV_ENC_CAPS, i32)]) -> CodecCapabilities {
-        let mut all = vec![None; CAP_NAMES.len()];
-        for (cap, value) in values {
-            all[cap.0 as usize] = Some(*value);
-        }
-        CodecCapabilities {
-            codec: Codec::H264,
-            profiles: Vec::new(),
-            presets: Vec::new(),
-            input_formats: Vec::new(),
-            unknown_guids: Vec::new(),
-            values: all,
-        }
+        CodecCapabilities::with(values)
     }
 
     /// The driver's answers on the dev machine (section 14 of the plan):
@@ -719,7 +779,7 @@ mod tests {
         assert!(!caps.supports_size(1280, 720));
         assert_eq!(caps.iter().count(), 0);
         // A capability number past the table is `None`, not a panic.
-        assert_eq!(caps.get(abi::NV_ENC_CAPS_EXPOSED_COUNT), None);
+        assert_eq!(caps.get(NV_ENC_CAPS(CAP_NAMES.len() as u32)), None);
         // A negative answer is not a size.
         let odd = caps_with(&[(abi::NV_ENC_CAPS_WIDTH_MAX, -1)]);
         assert_eq!(odd.max_width(), 0);

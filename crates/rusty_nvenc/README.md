@@ -6,23 +6,28 @@ no `-sys` crate, no C toolchain in the build.
 ## What it is
 
 - **H.264, HEVC and AV1 encoding on Linux x86-64 and Windows x86-64**, at constant QP or
-  under bitrate rate control (CBR, VBR, with a VBV buffer size, changeable on the fly). NV12
+  under rate control (CBR, VBR, constant quality, with a VBV buffer size and QP limits,
+  changeable on the fly), with lookahead and two passes on every preset if asked for. NV12
   frames in (or, for HEVC Main 10 and 10-bit AV1, 10-bit P010 frames); an Annex B stream out
   for H.264 and HEVC, low-overhead OBUs (one temporal unit per packet) for AV1. Each is
   byte-identical to FFmpeg's `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` at matched settings.
 - **Low-latency streaming**: ultra-low-latency tuning, presets P1 to P7, an infinite GOP with
   an IDR on exactly the frame asked for, zero reorder delay, one packet back per `encode`
-  call, and bitrate changes without a new session (`Encoder::reconfigure`).
+  call, bitrate changes without a new session (`Encoder::reconfigure`), and recovery from a lost
+  frame without a keyframe.
+- **Frames from where they are**: CPU memory (NV12, P010, planar 4:2:0, BGRA), Direct3D 11 textures
+  and CUDA device memory.
 - **It needs an NVIDIA GPU and NVIDIA's driver**, new enough for NVENC API 12.1: driver
   **530.41.03 or newer on Linux, 531.61 or newer on Windows**. Without them every entry point
-  returns a typed error; nothing falls back to software.
+  returns a typed error; nothing falls back to software. The temporal filter, lookahead levels and
+  the ultra-high-quality tuning need a newer driver, and only a configuration that asks for them does.
 - **The driver is NVIDIA's and is not replaced.** NVENC is silicon, reached through NVIDIA's
   closed driver library. This crate replaces the C layer above the driver, not the driver.
 - **AV1 needs an RTX 40 series GPU or later.** On an older GPU the encoder refuses an AV1
   configuration with `Error::UnsupportedConfig`.
 - **The API is unstable.** Expect breaking changes in 0.x.
-- Not here yet: Direct3D 12 and Vulkan input, GPU-memory input on Linux, 4:4:4 input,
-  lossless, AV1 hierarchical GOPs and film grain.
+- Not here yet: Direct3D 12 and Vulkan input, 4:4:4 input, lossless, AV1 hierarchical GOPs and
+  film grain. Input from CUDA memory is compiled for Linux but has been run on Windows only.
 
 ## What "pure Rust" means for a hardware encoder
 
@@ -123,6 +128,12 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   `encode` return `None`, and `finish` then `receive_packet` hands out the rest. The delay
   changes when a packet arrives and no byte of the stream. Set it to `Some(0)` to get each
   packet as early as possible, at the price of throughput (see Speed below).
+- A caller that sends frames at a fixed rate can have both. `receive_packet_now`, called just before the
+  next frame is due, hands out what the driver has announced and keeps nothing back: packets then came
+  out before the next frame was sent instead of 2 frames later (no B-frames), and 1 frame later instead of
+  5 (2 B-frames). On Windows, `Config::completion_events` lets the driver say when a picture is done, and
+  `receive_packet_within(limit)` waits for that no longer than `limit`. See
+  [Packet delay](#packet-delay-at-a-fixed-frame-rate-windows).
 - A `Frame` borrows its two planes with their strides (in samples). It is uploaded during
   the call; nothing is kept. For low latency, `Encoder::alloc_pinned_frame()` gives a
   frame-sized `PinnedBuffer` of page-locked host memory: frames written into it go to the
@@ -131,6 +142,14 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   an ordinary `Vec` is as fast or faster, because a copy from ordinary memory returns once
   the driver has staged it. Allocate a few and reuse them. A frame whose sample type is not the encoder's pixel format is
   refused with `Error::InvalidFrame`.
+- Planar 4:2:0 (`yuv420p`) and BGRA pictures in CPU memory go in as they are: set
+  `config.pixel_format` to `PixelFormat::Yuv420p` or `Bgra8` and send a `HostFrame` with
+  `encode_host_frame`. Planar frames give the same bytes as NV12. They need an encoder on CUDA, not on a
+  Direct3D 11 device.
+- `Config::cuda_wait` says how threads wait for the GPU inside CUDA. `CudaWait::Blocking` gives the
+  processor to others meanwhile. The saving is small: 3% fewer processor cycles per frame flat out and 7 to
+  11% fewer beside two other encoders, at the same delay (HEVC 1080p, RTX 4060 Laptop, driver 616.64). Measure it on
+  your machine with `examples/nvenc_delay.rs`.
 - A `Packet` owns its bytes and carries the frame's own timestamp, duration and index, the
   picture type and a keyframe flag. Packets come out in decode order, which differs from
   input order only with B-frames, and then only for H.264 and HEVC: AV1 codes the future
@@ -148,7 +167,37 @@ fn encode_av1(frames: &[Vec<u8>], width: u32, height: u32) -> Result<Vec<u8>, ru
   nothing: collect packets and send the frame again.
 - Dropping an encoder at any point is safe, including with frames still inside the driver.
 
-## Frames already on the GPU (Windows)
+## Frames already on the GPU
+
+Frames that are already on the GPU stay there: no pixel passes through the CPU.
+`examples/nvenc_gpu_input.rs` compares every way in. Its result for HEVC at 1920x1080 on 2026-12-24 (RTX 4060
+Laptop, driver 616.64, Windows 11, release build, 7,260 frames per arm, the arms alternating, the same stream from
+each), in milliseconds from call to packet:
+
+| Frames from | p50 / p99 |
+|---|---|
+| CPU memory | 1.38 / 1.72 |
+| the same again (noise) | 1.38 / 1.77 |
+| CUDA memory, copied on the GPU | 1.05 / 1.34 |
+| CUDA memory, in place | **1.03 / 1.29** |
+| Direct3D 11 textures | **0.95 / 1.07** |
+| slices of a texture array | **0.95 / 1.08** |
+| slices the caller first copies into a texture | 1.03 / 1.24 |
+
+### CUDA device memory
+
+`Encoder::with_cuda` encodes on a CUDA context of yours (`CudaContext::from_raw`). NV12 and P010 pictures in
+its memory are described by a `CudaPicture`, and there are two ways to send one:
+
+- `send_cuda` copies it on the GPU. When the call returns the picture is yours again.
+- `send_cuda_in_place` makes no copy. The encoder reads your memory, and drops the lease you hand it when
+  the frame's packet is out. With B-frames it can hold a picture longer, by as many packets as there are
+  B-frames at most.
+
+`CudaFrame::after_stream` makes either wait for the work on your own CUDA stream, without blocking the CPU.
+Tested on Windows; on Linux the same code is compiled but not yet run.
+
+### Direct3D 11 textures (Windows)
 
 A captured desktop or a game's picture is a Direct3D 11 texture. The encoder can read it where
 it is: no copy through CPU memory, and no CUDA. The stream is the same, byte for byte, as from
@@ -169,13 +218,18 @@ let packet = encoder.encode_texture(&TextureFrame::new(&texture, 0))?;
 ```
 
 - **Formats:** NV12, P010 and BGRA (`B8G8R8A8_UNORM`). The GPU converts BGRA to 4:2:0 as it
-  encodes, to BT.601 limited range (measured, driver 616.64). Textures must have the encoder's
-  exact size, with no mip levels, array or multisampling.
+  encodes, with the matrix and to the range `Config::color` names: set
+  `ColorDescription::BGRA_DESKTOP`. Without a label the picture size decides (BT.601 at 640x360,
+  BT.709 at 1024x576 and above; measured, driver 616.64) and the stream does not say which. A
+  picture smaller than its texture is named with `D3d11Texture::cropped`; slices of a texture array
+  are inputs too. No mip levels, no multisampling.
 - **The device must be on the NVIDIA GPU.** A laptop with two GPUs captures each screen on the GPU
   it is wired to. `with_d3d11` answers `Error::NotNvidia` for the other one: encode that screen from
   CPU memory with `Encoder::new`.
 - **Reuse textures.** The first frame in a texture registers it with the driver, and the encoder
-  remembers the last 16. `release_textures` lets go of them.
+  remembers the last 16; the slices of one array count as one. For a longer rotation raise the limit with
+  `set_registration_limit`; `input_stats` tells how often it registers. That is worth little: a registration
+  for every frame cost about 0.5% per frame here. `release_textures` lets go of them.
 - **Leave a texture alone until its packet is out.** Changing it earlier is not unsafe, but the
   change may show. If your capture API only lends its texture, copy it on the GPU into one from
   `D3d11Device::create_texture` with `D3d11Texture::copy_from`. Call `D3d11Device::flush` after it
@@ -254,8 +308,123 @@ fn stream(frames: &[Vec<u8>], asks: &[bool]) -> Result<(), rusty_nvenc::Error> {
 - `Frame::force_keyframe` makes that frame an IDR. `Config::INFINITE_GOP` with a low-latency
   tuning means there are no others (lookahead presets under high-quality tuning add
   keyframes at scene cuts).
-- `Encoder::reconfigure` takes a CBR or VBR setting and applies it from the next frame;
-  fields left `None` keep the values the encoder runs with.
+- `Encoder::reconfigure` takes any `RateControl` and applies it from the next frame. Fields
+  left `None` keep the values the encoder runs with; to lift a QP limit, set 0 or the codec's
+  largest QP. Only a change between constant quality and a bitrate, in either direction,
+  starts from the preset, as a new encoder does.
+
+### Constant quality, QP limits, lookahead and two passes
+
+```rust
+use rusty_nvenc::{Config, Lookahead, MultiPass, RateControl, TargetQuality};
+
+let mut quality = TargetQuality::new(26); // lower is better and larger
+quality.max_bitrate = Some(20_000_000); // hard scenes stop here
+quality.max_qp = Some((40, 40, 40)); // and never look worse than this
+let mut config = Config::hevc(1920, 1080);
+config.rate_control = RateControl::ConstantQuality(quality);
+config.lookahead = Some(Lookahead::new(16));
+config.multi_pass = Some(MultiPass::QuarterResolution);
+assert!(config.validate().is_ok());
+```
+
+- All of them are off unless set, and with the same setting the stream is byte-identical to
+  FFmpeg's `-cq`, `-qmin`, `-qmax`, `-rc-lookahead`, `-no-scenecut`, `-b_adapt` and
+  `-multipass`. One difference: with `-cq` FFmpeg ignores `-bufsize`, and this crate keeps to
+  `TargetQuality::vbv_buffer_size`.
+- What lookahead and two passes save depends on the clip: see
+  [Quality per bit](#quality-per-bit).
+- Lookahead holds back `depth` more frames. With Direct3D 11 textures of your own, or CUDA memory
+  read in place, have at least lookahead + output delay + 2 × B-frames + 1 of them, and reuse the one
+  that has been free the longest. With too few the stream can stop for good.
+- `Bitrate::min_qp` and `max_qp` do the same for CBR and VBR. AV1's QPs go to 255.
+- AV1 at a target quality of 22 or lower: the driver writes level 7.3, which AV1 does not
+  define, and libaom refuses the stream. Above 22 it picks a level by picture size, whose
+  bitrate limit can stop the target: at 1080p, targets 23 and 24 gave the same bytes. In both
+  cases set `config.av1.level`, for example `Some(13)` for level 5.1.
+
+### Ultra high quality, the temporal filter and lookahead levels
+
+```rust
+use rusty_nvenc::{Config, Lookahead, LookaheadLevel, Tuning};
+
+// The driver's own set for quality, HEVC and AV1:
+let mut best = Config::hevc(1920, 1080);
+best.tuning = Tuning::UltraHighQuality;
+assert_eq!(best.required_api().to_string(), "12.2");
+
+// Or one by one, for H.264 too:
+let mut config = Config::h264(1920, 1080);
+config.b_frames = Some(4); // the filter needs at least 4
+config.temporal_filter = Some(true);
+config.lookahead = Some(Lookahead::new(16));
+config.lookahead_level = Some(LookaheadLevel::Level1);
+assert_eq!(config.required_api().to_string(), "13.0");
+```
+
+- They are newer than NVENC API 12.1: HEVC needs 12.2 (driver 551.76 on Windows, 550.54.14 on Linux) for all
+  of them, H.264 and AV1 need 13.0 (driver 570) for the filter, and AV1 for the tuning. The encoder opens
+  its session at the version its configuration needs; an older driver ends in `Error::DriverTooOld`.
+- What you set yourself wins over the tuning. Its filter goes off with fewer than 4 B-frames, zero reorder
+  delay, intra refresh or intra-only.
+- They are for recording and transcoding: the tuning holds back tens of frames, and the encode is slower. How
+  much slower has not been measured here: `tools/nvenc/time_newer.sh` and `rate_clock.sh` do that.
+
+### Quality per bit
+
+How much bitrate each option saves at the same PSNR, against preset P4 with the high-quality tuning and
+VBR at 3, 6, 12 and 24 Mbit/s (BD-rate; negative is fewer bits). Four 1080p camera clips of 120 frames,
+RTX 4060 Laptop, driver 616.64, December 2026:
+
+| | crowd | pedestrians | town | trees | mean |
+|---|---|---|---|---|---|
+| HEVC, ultra high quality | -9% | -10% | -47% | -34% | **-25%** |
+| HEVC, temporal filter and 4 B-frames | -2% | -10% | -41% | -28% | **-20%** |
+| AV1, ultra high quality | -11% | -9% | -36% | -31% | **-22%** |
+| AV1, temporal filter and 4 B-frames | -1% | -1% | -33% | -20% | **-13%** |
+| H.264, temporal filter and 4 B-frames | -3% | -11% | -35% | -30% | **-20%** |
+| H.264, lookahead | -10% | -4% | -10% | -4% | **-7%** |
+| HEVC, lookahead | -9% | -4% | -8% | -4% | **-6%** |
+| AV1, lookahead | -9% | -3% | -2% | -1% | **-4%** |
+| H.264, two full passes | -6% | +2% | -6% | -3% | **-4%** |
+| HEVC, two full passes | -12% | -1% | -6% | -5% | **-6%** |
+| AV1, two full passes | -6% | +1% | -3% | +5% | -1%, no gain |
+
+Read the clips, not the mean: most of the filter's gain is on town and trees, which are noisy and move
+slowly, and on the crowd it is small. By VMAF the first five rows save more, 26 to 39% on average without
+the pedestrians, whose VMAF is near its limit at every rate. Lookahead and two passes save less by VMAF than the
+table shows, and on AV1 neither saves anything on average.
+
+The first five rows are this crate's streams. Those for lookahead and two passes were measured with FFmpeg's
+encoder. Its lookahead was set to 32, which is more than this crate takes (31 together with the B-frames); that both
+write the same bytes with lookahead was checked at depths 8, 16 and 28.
+
+### Lost frames without keyframes
+
+A receiver that lost a frame can go on without the bitrate spike of a keyframe, in two ways:
+
+- **Reference invalidation:** `Encoder::invalidate_from(frame_index)`, with the first frame that is gone. The next
+  frame is then predicted from a picture before the loss. `Config::reference_frames` says how many the encoder
+  keeps: with N it can go back N frames, with AV1 at most 4. If none is left, the next frame is a
+  keyframe. The same loss may be reported again and again.
+- **Intra refresh:** `Config::intra_refresh = Some(IntraRefresh::new(60, 30))` refreshes the picture a band at a time,
+  here over 30 of every 60 frames, and needs no message from the receiver. H.264 and HEVC.
+
+`examples/nvenc_lossy.rs` drops a frame on purpose and writes what the receiver would see.
+
+### Colour and HDR10
+
+`Config::color` writes the colour description into the stream (`ColorDescription`: primaries, transfer, matrix
+and range), and `Config::hdr` HDR10's mastering display and content light with every keyframe (HEVC
+and AV1). Without them the stream says nothing about its colours, as FFmpeg's for input that does not either.
+
+### Sharing the GPU with a game (Windows)
+
+`GpuProcessPriority::raise(GpuPriorityClass::High)` and `D3d11Device::set_gpu_thread_priority` ask Windows to schedule
+the encoder's GPU work before that of others. Both are off unless you call them. **On our machine neither changed
+the latency** (RTX 4060 Laptop, driver 616.64, a game-like load at 101 to 107 fps, 840 frames per arm, median
+milliseconds per frame): 3.24 and 3.26 without them, 3.29 with the thread priority, 3.26 with the process class, 3.24
+with both. Measure with `examples/nvenc_contention.rs` on yours before you use them.
 
 ## Capabilities
 
@@ -408,7 +577,7 @@ Every forced IDR landed on the frame asked for, with no keyframes that were not 
 and the stream cut at each one decoded on its own. The recipes are those above. VBR also
 needs FFmpeg's starting QPs (`Bitrate::initial_qp = Some((21, 26, 34))`). H.264 needs
 `-s12m_tc 0` on FFmpeg's side: the Windows builds turn on a time code by default, through a
-field newer than API 12.1. The hardware tests (45), the driver tests and the leak check pass
+field newer than API 12.1. The hardware tests of that release (45), the driver tests and the leak check pass
 natively as well.
 
 The leak check (`nvenc_leak`, 1,000 iterations each at 1280x720):
@@ -519,6 +688,21 @@ performance" power setting. Pinned frames are a latency feature, not a throughpu
 in flight a copy from ordinary memory returns once the driver has staged it, and pinned frames
 measured 1.05 to 1.09 times slower at P1 with delay 2.
 
+### Packet delay at a fixed frame rate (Windows)
+
+A caller that sends 60 frames a second at the default output delay, and collects its packets in three ways.
+Milliseconds from sending a frame to having its packet, p50 / p99; 1920x1080, RTX 4060 Laptop, driver 616.64, Windows
+11, release build, 2026-12-24, the ways alternating (`examples/nvenc_delay.rs`). The bytes are the same in all three:
+
+| | `receive_packet` | `receive_packet_now` | `receive_packet_within` |
+|---|---|---|---|
+| HEVC, no B-frames | 33.9 / 34.4 | 10.7 / 11.2 | **2.7 / 3.5** |
+| H.264, 2 B-frames | 67.4 / 134.4 | 27.4 / 44.4 | **21.2 / 40.3** |
+| AV1, 2 B-frames | 84.0 / 107.3 | 27.4 / 44.5 | **23.3 / 38.2** |
+
+An output delay of 0 gives the delay of the last column too. There the sending call waits for the picture (2.7 ms
+without B-frames); with `receive_packet_within` it returns after 0.6 ms, and the wait is in the receiving call.
+
 ### Textures against uploads (Windows)
 
 The same configuration at output delay 0 (HEVC 1080p60, CBR 20 Mbit/s, one-frame VBV, ULL, infinite
@@ -555,11 +739,12 @@ Every failure is a variant of `Error`; nothing panics on a driver or platform pr
 |---|---|
 | `Unsupported` | this build target cannot use NVENC |
 | `NoDriver`, `NoCuda` | the NVIDIA driver library is not installed |
-| `DriverTooOld { have, need }` | the driver's newest NVENC API is older than 12.1 |
+| `DriverTooOld { have, need }` | the driver's newest NVENC API is older than 12.1, or than an option of the configuration needs |
 | `MissingSymbol`, `IncompleteFunctionTable` | the library is not a usable NVENC driver |
 | `Driver { call, status, detail }` | a driver call failed; `detail` is the driver's own description |
 | `Cuda { call, code }` | a CUDA call failed |
 | `D3d11 { call, code }` | a Direct3D 11 or DXGI call failed |
+| `GpuPriority { call, status }` | Windows refused to read or change the GPU scheduling priority; encoding goes on as before |
 | `NotNvidia { vendor }` | the Direct3D 11 device is on another vendor's GPU |
 | `InvalidConfig`, `UnsupportedConfig` | the configuration is wrong anywhere, or beyond this GPU |
 | `InvalidFrame` | a plane is too small for the frame size, or its sample type is not the encoder's pixel format; nothing was sent |
@@ -571,6 +756,7 @@ Every failure is a variant of `Error`; nothing panics on a driver or platform pr
 |---|---|---|---|
 | `Driver` | yes | yes | a library handle and a function table that never changes after loading |
 | `CudaContext` | yes | yes | a CUDA context is made current per thread, and the CUDA driver API is thread-safe |
+| `CudaPicture` | yes | yes | a description of your memory that never changes, and its owner |
 | `D3d11Device`, `D3d11Texture` | yes | yes | counted references to free-threaded Direct3D objects |
 | `Session` | yes | no | the driver allows one call at a time per session, from any thread |
 | `Encoder` | yes | no | it owns a session and everything made from it |
@@ -608,6 +794,8 @@ GUID. Its output for Linux (clang) and Windows (MSVC) ships in `src/abi/layout/`
 of Rust macro calls, and `src/abi/layout.rs` turns each line into a `const` assertion. A wrong
 field type, a missing field or a mistyped GUID byte is a compile error.
 
+The same is done for the structs that changed in API 12.2 and 13.0, with the headers of those versions.
+
 This proof is the only layout check there is. The driver's own version check is not one: on
 the development machine it accepts a struct revision one higher or lower than the right one
 and encodes normally.
@@ -620,14 +808,14 @@ the plan and its findings in
 ## `unsafe`
 
 Talking to a driver is FFI, so this crate has `unsafe`. The crate root is
-`#![deny(unsafe_code)]`; five private modules allow it, each behind a safe public API and
-each block with a `// SAFETY:` comment:
+`#![deny(unsafe_code)]`; four private modules allow it (the table has two rows for `device`), each block
+with a `// SAFETY:` comment:
 
 | Module | Why |
 |---|---|
 | `loader` | `dlopen`/`dlsym` (Linux) or `LoadLibraryExW`/`GetProcAddress` (Windows), the two calls the driver exports, `Send`/`Sync` for `Driver` |
-| `device::cuda` | calls into the CUDA driver library, `Send`/`Sync` for `CudaContext` |
-| `device::d3d11` | calls through Direct3D 11 and DXGI interfaces, the two system functions that create a device, `Send`/`Sync` for the counted references (Windows) |
+| `device::cuda` | calls into the CUDA driver library, `Send`/`Sync` for `CudaContext` and `CudaPicture` |
+| `device::d3d11` and the rest of `device` | calls through Direct3D 11 and DXGI interfaces, the system functions that create a device and set GPU priorities, completion events, `Send`/`Sync` for the counted references (Windows) |
 | `session` | calls through the driver's function table, reading a locked bitstream, `Send` for `Session` |
 | `encoder` | the encoder's borrow of its own session, and `Send` for `Encoder` |
 
@@ -636,9 +824,10 @@ borrow their session, a mapping owns its surface, a submitted input lives in its
 buffer until the picture has been read, and a buffer the driver may still hold is released
 only after the driver has been flushed. `abi` is data only and has no `unsafe`.
 
-Three public functions are `unsafe`. `Driver::load_from` loads a library the caller names and so
-asks the caller to vouch for it; `Driver::load` is the safe form. `D3d11Device::from_raw` and
-`D3d11Texture::from_raw` take a pointer whose type nothing can check.
+Seven public functions are `unsafe`. `Driver::load_from` loads a library the caller names and so
+asks the caller to vouch for it; `Driver::load` is the safe form. The others take a raw handle or address
+that nothing can check: `D3d11Device::from_raw`, `D3d11Texture::from_raw` and `from_raw_slice`,
+`CudaContext::from_raw`, `CudaPicture::from_raw` and `CudaFrame::after_stream`.
 
 The library never sets a global allocator.
 
@@ -652,6 +841,10 @@ cargo test --release --features fault-injection -- --ignored --test-threads 1
 cargo run --release --example nvenc_probe -- --all
 cargo run --release --example nvenc_leak -- 1000
 ```
+
+The whole set needs an RTX 40 GPU (AV1), an FFmpeg with libaom (`hw_a`) and a driver with NVENC API 13.0 (570 or newer): the tests of the temporal
+filter and the ultra-high-quality tuning (`hw_e`, some of `hw_merged`) and the preset table (`--lib`) fail on an older one. The
+other hardware tests need no newer driver than the crate does.
 
 ## Licence
 

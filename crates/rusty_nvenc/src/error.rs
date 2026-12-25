@@ -111,12 +111,13 @@ pub enum Error {
         /// The missing export.
         symbol: &'static str,
     },
-    /// The installed driver's newest NVENC API is older than this crate
-    /// needs. Updating the NVIDIA driver fixes it.
+    /// The installed driver's newest NVENC API is older than 12.1, or than
+    /// the version an option asks for ([`crate::Config::required_api`]).
+    /// Updating the NVIDIA driver fixes it.
     DriverTooOld {
         /// Newest API version the installed driver supports.
         have: ApiVersion,
-        /// API version this crate needs.
+        /// API version that is needed.
         need: ApiVersion,
     },
     /// The driver returned a function table without an entry this crate
@@ -164,6 +165,18 @@ pub enum Error {
         call: &'static str,
         /// The `HRESULT` it returned.
         code: i32,
+    },
+    /// Windows refused to read or change the process's GPU scheduling
+    /// priority (`GpuProcessPriority`), or to say how the GPU is scheduled
+    /// (`D3d11Device::hardware_scheduling`). Nothing was changed, and
+    /// encoding is not affected.
+    GpuPriority {
+        /// The function that failed.
+        call: &'static str,
+        /// The `NTSTATUS` it returned: 0xC0000022 (access denied) and
+        /// 0xC0000061 (privilege not held) mean the process may not raise
+        /// its class.
+        status: i32,
     },
     /// A call on a `WatchedEncoder` did not return within its time limit. The
     /// encoder is only good for dropping.
@@ -237,11 +250,19 @@ impl fmt::Display for Error {
             Self::MissingSymbol { library, symbol } => {
                 write!(f, "{library} does not export {symbol}")
             }
-            Self::DriverTooOld { have, need } => write!(
-                f,
-                "NVIDIA driver too old: it supports NVENC API {have}, this needs {need} \
-                 (driver 531.61 or newer on Windows, 530.41.03 or newer on Linux)"
-            ),
+            Self::DriverTooOld { have, need } => {
+                write!(
+                    f,
+                    "NVIDIA driver too old: it supports NVENC API {have}, this needs {need} "
+                )?;
+                f.write_str(if *need <= ApiVersion::REQUIRED {
+                    "(driver 531.61 or newer on Windows, 530.41.03 or newer on Linux)"
+                } else if *need <= ApiVersion::V12_2 {
+                    "(driver 551.76 or newer on Windows, 550.54.14 or newer on Linux)"
+                } else {
+                    "(driver 570 or newer)"
+                })
+            }
             Self::IncompleteFunctionTable { function } => {
                 write!(f, "the NVENC driver did not provide {function}")
             }
@@ -266,6 +287,9 @@ impl fmt::Display for Error {
                 "the Direct3D 11 device is not on an NVIDIA GPU (PCI vendor {vendor:#06x})"
             ),
             Self::D3d11 { call, code } => write!(f, "{call} failed: HRESULT {code:#010x}"),
+            Self::GpuPriority { call, status } => {
+                write!(f, "{call} failed: NTSTATUS {status:#010x}")
+            }
             Self::InvalidConfig { reason } => write!(f, "invalid encoder configuration: {reason}"),
             Self::UnsupportedConfig { reason } => {
                 write!(f, "this GPU cannot encode that configuration: {reason}")
@@ -411,5 +435,15 @@ mod tests {
             text.contains("530.41.03") && text.contains("531.61"),
             "{text}"
         );
+        // A newer option needs a newer driver than the crate itself does.
+        let have = ApiVersion::REQUIRED;
+        for (need, driver) in [
+            (ApiVersion::V12_2, ["551.76", "550.54.14"]),
+            (ApiVersion::V13_0, ["13.0", "570"]),
+        ] {
+            let text = Error::DriverTooOld { have, need }.to_string();
+            assert!(driver.iter().all(|d| text.contains(d)), "{text}");
+            assert!(!text.contains("531.61"), "{text}");
+        }
     }
 }

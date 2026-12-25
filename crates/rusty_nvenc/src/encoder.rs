@@ -16,26 +16,42 @@
 //! receives.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::abi;
 use crate::caps::{BufferFormat, Profile};
 use crate::config::{Config, Frame, Packet, PictureType, PixelFormat, RateControl, Sample};
+use crate::input::{evict, InputStats, SourceKey};
 use crate::probe::{time, Stage};
+use crate::recovery::Losses;
 use crate::session::{BitstreamBuffer, InputSurface, Picture, Session};
+use crate::signalling::HdrUnits;
 use crate::timestamps::DecodeTimestamps;
-use crate::{CudaContext, Driver, Error, PinnedBuffer};
+use crate::{CudaContext, CudaWait, Driver, Error, PinnedBuffer};
+
+mod cuda_input;
 
 /// Input surfaces kept beyond what the driver can hold at once, so that a
 /// caller who collects packets a little late does not stall.
 const SPARE_SLOTS: usize = 3;
 
+/// Which picture [`Encoder::next_packet`] may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// One that is due: `Config::output_delay` newer ones have been started.
+    Due,
+    /// The oldest one started, waiting this long for it to be finished.
+    Oldest(Duration),
+}
+
 /// One input surface and the output buffer its frames are encoded into.
 struct Slot<'s> {
     /// The surface, while it is free for the next frame. While a frame is
     /// being encoded the surface lives inside `output`, mapped, until the
-    /// picture has been read. `None` with nothing in `output` means a driver
+    /// picture made from it has been read. `None` with nothing in `output` means a driver
     /// failure lost the surface; the slot is then never used again.
     idle: Option<InputSurface<'s>>,
     output: BitstreamBuffer<'s>,
@@ -102,15 +118,30 @@ pub struct Encoder {
     /// Packet buffers handed back with [`Encoder::recycle_packet`], reused
     /// (cleared) for the next packets instead of allocating.
     spare: Vec<Vec<u8>>,
+    /// Packets a resize collected and could not return, because it failed:
+    /// the next packets to be handed out.
+    kept: VecDeque<Packet>,
+    /// HDR metadata (`Config::hdr`) as it goes into each keyframe, and the
+    /// buffer the keyframe is put together in.
+    hdr: Option<(HdrUnits, Vec<u8>)>,
+    /// Whether the GPU can invalidate reference pictures; asked when it first
+    /// matters.
+    can_invalidate: Option<bool>,
+    codec: crate::Codec,
+    /// What has been invalidated since the last IDR.
+    losses: Losses,
     /// The pool. The `'static` is not real: every slot borrows `*session`.
     /// Declared before `session` and emptied first in `drop`.
     slots: Vec<Slot<'static>>,
-    /// How many slots there may be. The last [`SPARE_SLOTS`] are only made
-    /// when a caller turns out to need them.
+    /// How many slots may hold a picture whose packet is not out. The last
+    /// [`SPARE_SLOTS`] are only made when a caller turns out to need them.
     max_slots: usize,
-    /// Registered textures that are not being encoded, least recently used
-    /// first (Direct3D 11 only).
-    textures: Vec<InputSurface<'static>>,
+    /// Registered memory of the caller's (textures, CUDA pictures) that is not being
+    /// encoded, least recently used first.
+    registered: Vec<InputSurface<'static>>,
+    /// How many of the caller's objects stay registered between frames.
+    registration_limit: usize,
+    stats: InputStats,
     /// Textures of the encoder's own, for frames in CPU memory on a Direct3D
     /// 11 device, and the buffer a frame is gathered in for its upload.
     #[cfg(target_os = "windows")]
@@ -157,9 +188,13 @@ impl Encoder {
     /// ([`Error::Driver`], [`Error::Cuda`]).
     pub fn new(config: &Config) -> Result<Self, Error> {
         config.validate()?;
-        let driver = Arc::new(Driver::load()?);
-        let cuda = Arc::new(CudaContext::create(config.device)?);
-        Self::with_session(Session::open(driver, cuda)?, config)
+        let driver = load_driver(config)?;
+        let cuda = Arc::new(CudaContext::create_with(config.device, config.cuda_wait)?);
+        let device = crate::device::Device::Cuda(cuda);
+        Self::with_session(
+            Session::open_on(driver, device, config.required_api())?,
+            config,
+        )
     }
 
     /// Loads the driver, opens a session on the caller's Direct3D 11 device
@@ -189,58 +224,113 @@ impl Encoder {
         config.validate()?;
         // Before loading the driver: the answer is the same without one.
         device.require_nvidia()?;
-        let driver = Arc::new(Driver::load()?);
+        let driver = load_driver(config)?;
         Self::with_session(Session::open_d3d11(driver, device)?, config)
     }
 
     /// Starts the encoder on a session the caller opened, for example to
     /// share one driver and one CUDA context between several encoders.
-    /// `config.device` is not used.
+    /// `config.device` is not used, and the context keeps its own wait policy
+    /// ([`Config::cuda_wait`]). If the configuration needs a newer API
+    /// version than the session has ([`Config::required_api`]), the session is
+    /// closed and one of that version opened in its place.
     ///
     /// # Errors
     ///
-    /// As [`Encoder::new`], minus the loading errors.
+    /// As [`Encoder::new`], minus the loading errors; and
+    /// [`Error::InvalidConfig`] if `config.cuda_wait` asks for a policy the
+    /// session's context does not have.
     pub fn with_session(mut session: Session, config: &Config) -> Result<Self, Error> {
         config.validate()?;
+        check_wait(config.cuda_wait, session.cuda())?;
+        session = session.at_least(config.required_api())?;
         // AV1 is RTX 40 series and later: an older GPU does not list it, and
-        // asking for its capabilities would only end in a driver error.
+        // asking for its capabilities would only be refused.
         check_codec_listed(&session.codecs()?, config.codec)?;
-        let caps = session.capabilities(config.codec)?;
-        if !caps.supports_size(config.width, config.height) {
+        // Only what this configuration needs is asked for: each value and
+        // each half of a list is a driver call, and
+        // `Session::capabilities` makes 61.
+        let codec = config.codec;
+        let limits = session.some_capabilities(
+            codec,
+            &[
+                abi::NV_ENC_CAPS_WIDTH_MIN,
+                abi::NV_ENC_CAPS_HEIGHT_MIN,
+                abi::NV_ENC_CAPS_WIDTH_MAX,
+                abi::NV_ENC_CAPS_HEIGHT_MAX,
+            ],
+        );
+        if !limits.supports_size(config.width, config.height) {
             return Err(Error::UnsupportedConfig {
                 reason: "the frame size is outside what this GPU encodes for the codec",
             });
         }
-        if config
-            .b_frames
-            .is_some_and(|b| b > caps.max_b_frames_flat_gop())
-        {
-            return Err(Error::UnsupportedConfig {
-                reason: "more B-frames than this GPU supports for the codec",
-            });
+        if let Some(b) = config.b_frames.filter(|&b| b > 0) {
+            let caps = session.some_capabilities(codec, &[abi::NV_ENC_CAPS_NUM_MAX_BFRAMES]);
+            if b > caps.max_b_frames_flat_gop() {
+                return Err(Error::UnsupportedConfig {
+                    reason: "more B-frames than this GPU supports for the codec",
+                });
+            }
         }
         let profile = config.effective_profile();
-        if profile != Profile::Auto && !caps.profiles.contains(&profile) {
+        if profile != Profile::Auto && !session.profiles(codec)?.contains(&profile) {
             return Err(Error::UnsupportedConfig {
                 reason: "this GPU does not offer the profile for the codec",
             });
         }
-        if config.pixel_format == PixelFormat::Bgra8 && session.cuda().is_some() {
+        if config.pixel_format == PixelFormat::Yuv420p && session.cuda().is_none() {
             return Err(Error::UnsupportedConfig {
-                reason: "BGRA frames are taken as Direct3D 11 textures only",
+                reason: "Direct3D 11 has no planar 4:2:0 texture: use NV12, or `Encoder::new`",
+            });
+        }
+        if matches!(
+            config.pixel_format,
+            PixelFormat::Yuv420p | PixelFormat::Bgra8
+        ) && !session
+            .input_formats(codec)?
+            .contains(&BufferFormat(config.pixel_format.to_abi()))
+        {
+            return Err(Error::UnsupportedConfig {
+                reason: "this GPU does not take the pixel format for the codec",
             });
         }
         if config.stream_bit_depth() == 10 {
             let format = BufferFormat(abi::NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
-            let format_ok =
-                config.pixel_format != PixelFormat::P010 || caps.input_formats.contains(&format);
+            let caps = session.some_capabilities(codec, &[abi::NV_ENC_CAPS_SUPPORT_10BIT_ENCODE]);
+            let format_ok = config.pixel_format != PixelFormat::P010
+                || session.input_formats(codec)?.contains(&format);
             if !caps.supports_10bit() || !format_ok {
                 return Err(Error::UnsupportedConfig {
                     reason: "this GPU does not encode 10-bit for the codec",
                 });
             }
         }
-        session.initialize(config)?;
+        if config.intra_refresh.is_some() {
+            let caps = session.some_capabilities(codec, &[abi::NV_ENC_CAPS_SUPPORT_INTRA_REFRESH]);
+            crate::recovery::check_capabilities(config, &caps)?;
+        }
+        if config.completion_events {
+            let caps = session.some_capabilities(codec, &[abi::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT]);
+            if caps.get(abi::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT).unwrap_or(0) == 0 {
+                return Err(Error::UnsupportedConfig {
+                    reason: "this driver does not signal finished pictures (Windows only)",
+                });
+            }
+        }
+        if config.lookahead.is_some_and(|l| l.depth > 0) {
+            let caps = session.some_capabilities(codec, &[abi::NV_ENC_CAPS_SUPPORT_LOOKAHEAD]);
+            if !caps.supports_lookahead() {
+                return Err(Error::UnsupportedConfig {
+                    reason: "this GPU has no lookahead for the codec",
+                });
+            }
+        }
+        let newer = config.newer_capabilities();
+        if !newer.is_empty() {
+            config.supported_newer(&session.some_capabilities(codec, &newer))?;
+        }
+        session.initialize(config, &limits)?;
         let init = session.initialized()?;
         let output_delay = config.effective_output_delay() as usize;
         // One picture at a time (the low-latency shape): the upload can go
@@ -280,9 +370,18 @@ impl Encoder {
                 init.b_frames
             }),
             spare: Vec::new(),
+            kept: VecDeque::new(),
+            hdr: config
+                .hdr
+                .map(|hdr| (HdrUnits::new(config.codec, &hdr), Vec::new())),
+            can_invalidate: None,
+            codec,
+            losses: Losses::default(),
             slots: Vec::with_capacity(slot_count),
             max_slots: slot_count,
-            textures: Vec::new(),
+            registered: Vec::new(),
+            registration_limit: 16,
+            stats: InputStats::default(),
             #[cfg(target_os = "windows")]
             own: (Vec::new(), Vec::new()),
             session,
@@ -338,10 +437,12 @@ impl Encoder {
     /// A slot for the next frame: a free one, or a new one while there may be
     /// more.
     fn take_slot(&mut self) -> Result<usize, Error> {
+        if self.free_slots() == 0 {
+            return Err(Error::QueueFull);
+        }
         match self.free.pop() {
             Some(index) => Ok(index),
-            None if self.slots.len() < self.max_slots => self.make_slot(),
-            None => Err(Error::QueueFull),
+            None => self.make_slot(),
         }
     }
 
@@ -368,6 +469,16 @@ impl Encoder {
     #[must_use]
     pub fn b_frames(&self) -> u32 {
         self.b_frames
+    }
+
+    /// The number of frames the encoder looks ahead: the configuration's
+    /// ([`Config::lookahead`]), or the preset's, and two more for the temporal
+    /// filter. So many frames go in before the first packet can come out, on
+    /// top of the B-frames and the [`output_delay`](Encoder::output_delay).
+    #[must_use]
+    pub fn lookahead(&self) -> u32 {
+        // Set from a `u32` and never changed.
+        self.lookahead as u32
     }
 
     /// Bytes between rows of the GPU surfaces frames are uploaded to. The
@@ -409,18 +520,22 @@ impl Encoder {
     /// # }
     /// ```
     ///
+    /// For [`PixelFormat::Yuv420p`] and [`PixelFormat::Bgra8`] it is `u8`s
+    /// for one frame as [`HostFrame::from_packed`](crate::HostFrame::from_packed)
+    /// takes it.
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidFrame`]: `S` is not the encoder's sample type
-    ///   (`u8` for NV12, `u16` for P010).
+    ///   (`u16` for P010, `u8` for the others).
     /// - [`Error::Cuda`]: the allocation failed.
     pub fn alloc_pinned_frame<S: Sample>(&self) -> Result<PinnedBuffer<S>, Error> {
-        if S::FORMAT != self.pixel_format {
+        if (S::FORMAT == PixelFormat::P010) != (self.pixel_format == PixelFormat::P010) {
             return Err(Error::InvalidFrame {
                 reason: "the buffer's sample type is not the encoder's pixel format",
             });
         }
-        let samples = self.width as usize * self.height as usize * 3 / 2;
+        let samples = self.frame_bytes() as usize / size_of::<S>();
         self.session()
             .cuda()
             .ok_or(Error::InvalidCall {
@@ -433,7 +548,12 @@ impl Encoder {
     /// [`receive_packet`](Encoder::receive_packet) must make room.
     #[must_use]
     pub fn free_slots(&self) -> usize {
-        self.free.len() + (self.max_slots - self.slots.len())
+        // A slot whose packet is out and that only keeps its surface for a
+        // B-frame still to come does not count: one more is made if need be.
+        let waiting = |s: &&Slot<'_>| s.output.waits_for().is_some();
+        let kept = self.slots.iter().filter(waiting).count();
+        let busy = self.slots.len() - self.free.len() - kept;
+        self.max_slots.saturating_sub(busy)
     }
 
     /// The layout of the frames the encoder takes.
@@ -451,9 +571,22 @@ impl Encoder {
 
     /// Changes the rate control of the running encoder without a new
     /// session (`nvEncReconfigureEncoder`): a new bitrate, maximum bitrate,
-    /// VBV buffer size or constant QP takes effect from the next frame sent, with no
-    /// keyframe forced and nothing else changed. Typical use is live
-    /// adaptation in a streaming host.
+    /// VBV buffer size, QP limit, target quality or constant QP takes effect
+    /// from the next frame sent, with no keyframe forced and nothing else
+    /// changed. Typical use is live adaptation in a streaming host.
+    ///
+    /// Fields left `None` keep the values the encoder runs with. To lift a QP
+    /// limit, set it to 0 or to the codec's largest QP. Only a change between
+    /// a constant quality and a bitrate, in either direction, starts from the
+    /// preset, as a new encoder does. [`Config::multi_pass`](crate::Config::multi_pass)
+    /// stays; it pauses while a constant QP runs. Adaptive quantization
+    /// ([`Config::spatial_aq`](crate::Config::spatial_aq),
+    /// [`Config::temporal_aq`](crate::Config::temporal_aq)) stays set at a
+    /// constant QP too, where a new encoder refuses it.
+    ///
+    /// Raising a variable bitrate's average above the maximum the encoder runs
+    /// with, set the new maximum with it: this crate does not check the one
+    /// against the other here, and the driver decides.
     ///
     /// Frames already sent are encoded under the old settings.
     ///
@@ -461,7 +594,9 @@ impl Encoder {
     ///
     /// - [`Error::InvalidConfig`]: the new rate control fails the checks of
     ///   [`Config::validate`](crate::Config::validate).
-    /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
+    /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish), or while
+    ///   the encoder is still being emptied after one of its errors or
+    ///   [`resize`](Encoder::resize)'s.
     /// - [`Error::Driver`]: the driver refused it (for example a switch the
     ///   driver cannot make without a reset); the encoder keeps its old
     ///   settings and stays usable.
@@ -471,7 +606,7 @@ impl Encoder {
                 reason: "the encoder has been finished",
             });
         }
-        rate_control.validate()?;
+        rate_control.validate_for(self.max_qp)?;
         if let RateControl::ConstQp {
             intra,
             inter_p,
@@ -487,6 +622,99 @@ impl Encoder {
         self.session().reconfigure_rate_control(&rate_control)
     }
 
+    /// Tells the encoder that the receiver lost the frame with this
+    /// [`Packet::frame_index`]. The next frame is predicted from pictures
+    /// before it only, so the receiver can go on from there without a
+    /// keyframe. At a constant QP that frame is smaller than a keyframe; at a
+    /// constant bitrate it is about as large, but better in quality.
+    ///
+    /// The receiver throws away what it gets from the lost frame until the
+    /// next frame sent after this call. So the frames between the loss and
+    /// the news of it are gone too, and the encoder must still have a picture
+    /// from before: set [`Config::reference_frames`](crate::Config::reference_frames)
+    /// to more than the number of frames sent from the lost one up to this
+    /// call. For AV1 that is at most 3 frames, because the GPU keeps 4 AV1
+    /// pictures however many are asked for. If the encoder has none left, the
+    /// next frame is a keyframe, as if [`Frame::force_keyframe`] had been set.
+    ///
+    /// The same loss may be reported again and again, and late: a frame that
+    /// an earlier call covered, or that is older than the last keyframe,
+    /// changes nothing. So if the first frame after a call, or a keyframe, is
+    /// lost as well, report that frame by its own index. The encoder then goes
+    /// back to the same picture from before the first loss, which is further
+    /// away by now: count from the first lost frame.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame, Tuning};
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// # fn lost() -> Option<u32> { None }
+    /// # fn send(_: Option<rusty_nvenc::Packet>) {}
+    /// let mut config = Config::hevc(1280, 720);
+    /// config.tuning = Tuning::UltraLowLatency;
+    /// config.gop_length = Some(Config::INFINITE_GOP);
+    /// config.b_frames = Some(0);
+    /// config.reference_frames = Some(8);
+    /// let mut encoder = Encoder::new(&config)?;
+    /// for i in 0..600 {
+    ///     // What the receiver reported since the last frame.
+    ///     if let Some(frame_index) = lost() {
+    ///         encoder.invalidate_from(frame_index)?;
+    ///     }
+    ///     send(encoder.encode(&Frame::from_nv12(&nv12, 1280, 720, i)?)?);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidCall`]: no such frame has been sent, the stream has
+    ///   B-frames or lookahead, [`finish`](Encoder::finish) was called, or it
+    ///   or [`resize`](Encoder::resize) failed before the encoder was empty.
+    /// - [`Error::UnsupportedConfig`]: the GPU cannot do it for the codec.
+    /// - [`Error::Driver`]: the driver refused it.
+    ///
+    /// After an error, force a keyframe instead.
+    pub fn invalidate_from(&mut self, frame_index: u32) -> Result<(), Error> {
+        let invalid = |reason| Err(Error::InvalidCall { reason });
+        if self.finished {
+            return invalid("the encoder has been finished");
+        }
+        if self.b_frames > 0 || self.lookahead > 0 {
+            return invalid("references cannot be invalidated with B-frames or lookahead");
+        }
+        // Counted from the newest frame, because the index can wrap.
+        let age = self.frames_sent.wrapping_sub(frame_index);
+        if age == 0 || age > u32::MAX / 2 || u64::from(age) > self.submitted {
+            return invalid("no frame with this index has been sent");
+        }
+        let supported = match self.can_invalidate {
+            Some(known) => known,
+            None => {
+                let cap = abi::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION;
+                let caps = self.session().some_capabilities(self.codec, &[cap]);
+                *self
+                    .can_invalidate
+                    .insert(caps.supports_reference_invalidation())
+            }
+        };
+        if !supported {
+            return Err(Error::UnsupportedConfig {
+                reason: "this GPU cannot invalidate reference frames for the codec",
+            });
+        }
+        let lost = self.submitted - u64::from(age);
+        for frame in self.losses.to_invalidate(lost, self.submitted) {
+            // 1 to 16.
+            let back = (self.submitted - frame) as u32;
+            self.session()
+                .invalidate_frame(self.frames_sent.wrapping_sub(back))?;
+        }
+        self.losses.invalidated(lost, self.submitted);
+        Ok(())
+    }
+
     /// Changes the picture size without a new session: for a screen that
     /// changes resolution, or a stream that must get smaller when the network
     /// does. The next frame is an IDR with new parameter sets.
@@ -499,8 +727,14 @@ impl Encoder {
     ///
     /// - [`Error::InvalidConfig`]: zero, odd, or above the maximum size.
     /// - [`Error::InvalidCall`]: after [`finish`](Encoder::finish).
-    /// - [`Error::Driver`]: the driver refused it. Frames sent before were
-    ///   returned already; the encoder then still has its old size.
+    /// - [`Error::Driver`]: the driver refused it.
+    ///
+    /// After an error the encoder still has its old size and no packet is
+    /// lost: [`receive_packet`](Encoder::receive_packet) returns those of the
+    /// frames sent before. With [`Config::completion_events`] an error while
+    /// the encoder is being emptied (the device was lost) also means that it
+    /// takes no more frames until this call or [`finish`](Encoder::finish) has
+    /// succeeded: [`Error::InvalidCall`].
     pub fn resize(&mut self, width: u32, height: u32) -> Result<Vec<Packet>, Error> {
         if self.finished {
             return Err(Error::InvalidCall {
@@ -512,34 +746,65 @@ impl Encoder {
                 reason: "width and height must be even and non-zero",
             });
         }
-        // Everything the driver holds comes out first.
+        // Refused before anything is disturbed: the pictures in flight go on.
+        self.session().check_new_size(width, height)?;
         let mut packets = Vec::new();
-        if !self.pending.is_empty() || !self.ready.is_empty() {
-            self.session().end_of_stream()?;
-            self.ready
-                .extend(self.pending.drain(..).map(|(slot, _)| slot));
-            self.finished = true;
-            let drained = (|| {
-                while let Some(p) = self.receive_packet()? {
-                    packets.push(p);
-                }
-                Ok::<_, Error>(())
-            })();
-            self.finished = false;
-            drained?;
+        if let Err(e) = self.drain_and_reconfigure(width, height, &mut packets) {
+            // They are not returned now, so they come out next.
+            let count = u32::try_from(packets.len()).unwrap_or(u32::MAX);
+            self.packets_out = self.packets_out.wrapping_sub(count);
+            self.kept.extend(packets);
+            return Err(e);
         }
-        self.session().reconfigure_size(width, height)?;
         (self.width, self.height) = (width, height);
+        self.losses.keyframe(self.submitted);
         // Surfaces of the old size go; new ones are made as frames come.
-        #[cfg(target_os = "windows")]
-        self.textures.clear();
+        self.registered.clear();
         self.free.clear();
         self.slots.clear();
         for _ in 0..self.max_slots - SPARE_SLOTS {
-            let index = self.make_slot()?;
+            // The size has changed and the packets are out, so this call has
+            // succeeded. `take_slot` makes what is missing, and reports it if
+            // it still cannot.
+            let Ok(index) = self.make_slot() else { break };
             self.free.push(index);
         }
         Ok(packets)
+    }
+
+    /// Takes out everything the driver holds, then changes the size. On an
+    /// error `packets` has what came out until then.
+    fn drain_and_reconfigure(
+        &mut self,
+        width: u32,
+        height: u32,
+        packets: &mut Vec<Packet>,
+    ) -> Result<(), Error> {
+        if self.driver_holds_pictures() {
+            self.session().end_of_stream()?;
+            self.ready
+                .extend(self.pending.drain(..).map(|(slot, _)| slot));
+        }
+        self.finished = true;
+        let drained = (|| {
+            while let Some(p) = self.receive_packet()? {
+                packets.push(p);
+            }
+            Ok(())
+        })();
+        self.finished = false;
+        drained?;
+        debug_assert!(!self.driver_holds_pictures());
+        self.session().reconfigure_size(width, height)
+    }
+
+    /// Whether the driver may still hold a picture: one whose output has not
+    /// been read, with no end of stream since. That counts an output that
+    /// could not be read, which is in neither queue any more.
+    fn driver_holds_pictures(&self) -> bool {
+        let session = self.session();
+        session.flush_owed()
+            || session.unflushed() && self.slots.iter().any(|s| s.output.is_unread())
     }
 
     fn session(&self) -> &Session {
@@ -567,6 +832,8 @@ impl Encoder {
             return Err(Error::InvalidFrame {
                 reason: match self.pixel_format {
                     PixelFormat::P010 => "this encoder takes 10-bit (P010, u16) frames",
+                    PixelFormat::Yuv420p => "this encoder takes planar 4:2:0 `HostFrame`s",
+                    PixelFormat::Bgra8 => "this encoder takes BGRA textures or `HostFrame`s",
                     _ => "this encoder takes 8-bit (NV12, u8) frames",
                 },
             });
@@ -627,10 +894,96 @@ impl Encoder {
             frame_index: self.frames_sent,
             force_keyframe: frame.force_keyframe,
         };
-        let submitted = self.submit(index, frame, &picture);
+        let submitted = self.submit(index, |surface| surface.upload(frame), &picture);
+        if submitted.is_ok() {
+            self.stats.host_bytes += self.frame_bytes();
+        }
         // A surface that did not come back is one the driver may still use.
         let usable = self.slots[index].idle.is_some();
-        self.book(index, submitted, usable, frame.pts, frame.duration)
+        self.book(
+            index,
+            submitted,
+            usable,
+            &picture,
+            frame.pts,
+            frame.duration,
+        )
+    }
+
+    /// Hands one planar 4:2:0 or BGRA frame in CPU memory to the encoder.
+    /// As [`send_frame`](Encoder::send_frame) in every other way: the planes
+    /// are uploaded before this returns, and nothing borrows them afterwards.
+    ///
+    /// [`Config::pixel_format`] says which of the two the encoder takes. On
+    /// a Direct3D 11 device a BGRA frame goes through a texture of the
+    /// encoder's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_frame`](Encoder::send_frame); [`Error::InvalidFrame`] also
+    /// for a frame whose format is not the encoder's.
+    pub fn send_host_frame(&mut self, frame: &crate::HostFrame<'_>) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::InvalidCall {
+                reason: "the encoder was finished; it takes no more frames",
+            });
+        }
+        if frame.format() != self.pixel_format {
+            return Err(Error::InvalidFrame {
+                reason: "the frame's format is not the encoder's pixel format",
+            });
+        }
+        // Everything about the planes that can be wrong, before a surface is
+        // taken.
+        frame.copies(self.width, self.height, 0).map(drop)?;
+        #[cfg(target_os = "windows")]
+        if self.session().cuda().is_none() {
+            let texture = self.own_texture()?;
+            let gathered = &mut self.own.1;
+            gathered.clear();
+            frame.pack(self.width, self.height, gathered)?;
+            let row = self.width as usize * self.pixel_format.bytes_per_sample();
+            texture.write(gathered, row)?;
+            let mut tf = crate::TextureFrame::new(&texture, frame.pts);
+            tf.duration = frame.duration;
+            tf.force_keyframe = frame.force_keyframe;
+            self.send_texture(&tf)?;
+            self.stats.host_bytes += self.frame_bytes();
+            return Ok(());
+        }
+        let index = self.take_slot()?;
+        let picture = Picture {
+            frame_index: self.frames_sent,
+            force_keyframe: frame.force_keyframe,
+        };
+        let submitted = self.submit(index, |surface| surface.upload_host(frame), &picture);
+        if submitted.is_ok() {
+            self.stats.host_bytes += self.frame_bytes();
+        }
+        let usable = self.slots[index].idle.is_some();
+        self.book(
+            index,
+            submitted,
+            usable,
+            &picture,
+            frame.pts,
+            frame.duration,
+        )
+    }
+
+    /// Sends one frame and takes one packet if one is ready:
+    /// [`send_host_frame`](Encoder::send_host_frame), then
+    /// [`receive_packet`](Encoder::receive_packet).
+    ///
+    /// # Errors
+    ///
+    /// Those of the two calls.
+    pub fn encode_host_frame(
+        &mut self,
+        frame: &crate::HostFrame<'_>,
+    ) -> Result<Option<Packet>, Error> {
+        self.send_host_frame(frame)?;
+        self.receive_packet()
     }
 
     /// Hands one frame in a Direct3D 11 texture to the encoder, which reads
@@ -639,19 +992,33 @@ impl Encoder {
     /// The first frame in a texture registers it with the driver, and the
     /// encoder remembers the last [`Encoder::MAX_TEXTURES`] it has seen, so
     /// rotate through a few textures rather than making a new one per frame.
-    /// [`release_textures`](Encoder::release_textures) lets go of them.
+    /// The slices of a texture array count as one texture.
+    /// [`set_registration_limit`](Encoder::set_registration_limit) changes the
+    /// number, and [`release_textures`](Encoder::release_textures) lets go of
+    /// them.
     ///
     /// GPU work queued on the texture before this call is finished before the
     /// encoder reads it. Do not change the texture until its packet has been
     /// received: that is not unsafe, but the picture may show the change. With
     /// an output delay of 0 the packet comes from the same
-    /// [`encode_texture`](Encoder::encode_texture) call.
+    /// [`encode_texture`](Encoder::encode_texture) call, if there are neither
+    /// B-frames nor lookahead.
+    ///
+    /// Reuse the texture that has been free the longest, and have at least one
+    /// more than [`lookahead`](Encoder::lookahead),
+    /// [`output_delay`](Encoder::output_delay) and twice
+    /// [`b_frames`](Encoder::b_frames) together: a frame coded before earlier
+    /// ones keeps its texture after its own packet, for as many packets as
+    /// there are B-frames at most.
+    /// With fewer, all of them wait for a packet that cannot come before the
+    /// next frame, and the stream stops for good.
     ///
     /// # Errors
     ///
     /// - [`Error::QueueFull`]: as [`send_frame`](Encoder::send_frame).
-    /// - [`Error::InvalidFrame`]: the texture is not the encoder's size, pixel
-    ///   format and device.
+    /// - [`Error::InvalidFrame`]: the frame in the texture is not the encoder's
+    ///   size, pixel format and device. Of a larger texture, name the part to
+    ///   encode with [`D3d11Texture::cropped`](crate::D3d11Texture::cropped).
     /// - [`Error::InvalidCall`]: the encoder was not made with
     ///   [`Encoder::with_d3d11`], was finished, or is still encoding an earlier
     ///   frame in the same texture.
@@ -663,33 +1030,58 @@ impl Encoder {
                 reason: "the encoder was finished; it takes no more frames",
             });
         }
-        let key = frame.texture.as_raw();
-        if self.slots.iter().any(|s| s.output.texture() == Some(key)) {
-            return Err(Error::InvalidCall {
-                reason: "the texture is still being encoded: receive its packet first",
+        // Checked for every frame: a registered texture's own size and format
+        // never change, but what it is cropped to may.
+        if (frame.texture.width(), frame.texture.height()) != (self.width, self.height) {
+            return Err(Error::InvalidFrame {
+                reason: "the texture's size is not the encoder's frame size",
             });
         }
-        let known = self.textures.iter().position(|t| t.texture() == Some(key));
-        // A registered texture was checked when it was registered, and a
-        // texture's size and format never change.
-        let surface = match known {
-            Some(at) => self.textures.remove(at),
-            None => self.pool_session().register_texture(frame.texture)?,
+        let picture = (frame.pts, frame.duration, frame.force_keyframe);
+        self.send_in_place(frame.texture.key(), picture, Box::new(()), |session| {
+            session.register_texture(frame.texture)
+        })
+    }
+
+    /// Submits a picture in memory of the caller's, registered already or by
+    /// `register` now. `picture` is its timestamp, duration and whether it must
+    /// be a keyframe.
+    fn send_in_place(
+        &mut self,
+        key: SourceKey,
+        (pts, duration, force_keyframe): (u64, u64, bool),
+        lease: Box<dyn Send>,
+        register: impl FnOnce(&'static Session) -> Result<InputSurface<'static>, Error>,
+    ) -> Result<(), Error> {
+        if self.slots.iter().any(|s| s.output.source() == Some(key)) {
+            return Err(Error::InvalidCall {
+                reason: "the texture or picture is still being encoded: receive its packet first",
+            });
+        }
+        let known = self.registered.iter().position(|t| t.source() == Some(key));
+        let mut surface = match known {
+            Some(at) => self.registered.remove(at),
+            None => {
+                let surface = register(self.pool_session())?;
+                self.stats.registrations += 1;
+                surface
+            }
         };
         let index = match self.take_slot() {
             Ok(index) => index,
             Err(e) => {
-                self.keep_texture(surface);
+                self.keep_registered(surface);
                 return Err(e);
             }
         };
         let picture = Picture {
             frame_index: self.frames_sent,
-            force_keyframe: frame.force_keyframe,
+            force_keyframe,
         };
+        surface.hold(lease);
         let submitted = match surface.map() {
             Err((e, surface)) => {
-                self.keep_texture(surface);
+                self.keep_registered(surface);
                 Err(e)
             }
             Ok(mapped) => match self.slots[index].output.submit(mapped, &picture) {
@@ -697,19 +1089,18 @@ impl Encoder {
                 Err((e, mapped)) => {
                     // The driver refused the picture, so it holds nothing.
                     if let Some(surface) = mapped.unmap() {
-                        self.keep_texture(surface);
+                        self.keep_registered(surface);
                     }
                     Err(e)
                 }
             },
         };
-        self.book(index, submitted, true, frame.pts, frame.duration)
+        self.book(index, submitted, true, &picture, pts, duration)
     }
 
-    /// A frame in CPU memory, on a Direct3D 11 device: copied into one of the
-    /// encoder's own textures, which is then sent as any texture is.
+    /// One of the encoder's own textures that is not being encoded.
     #[cfg(target_os = "windows")]
-    fn send_through_texture<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
+    fn own_texture(&mut self) -> Result<crate::D3d11Texture, Error> {
         let crate::device::Device::D3d11(device) = self.pool_session().device() else {
             return Err(Error::InvalidCall {
                 reason: "this encoder has no Direct3D 11 device",
@@ -717,7 +1108,7 @@ impl Encoder {
         };
         // A texture not being encoded, or a new one while the queue may grow.
         let busy = |t: &crate::D3d11Texture, slots: &[Slot<'_>]| {
-            slots.iter().any(|s| s.output.texture() == Some(t.as_raw()))
+            slots.iter().any(|s| s.output.source() == Some(t.key()))
         };
         let (width, height) = (self.width, self.height);
         let free = self
@@ -737,18 +1128,27 @@ impl Encoder {
                 self.own.0.len() - 1
             }
         };
-        let (w, h) = (width as usize, height as usize);
+        Ok(self.own.0[at].clone())
+    }
+
+    /// A frame in CPU memory, on a Direct3D 11 device: copied into one of the
+    /// encoder's own textures, which is then sent as any texture is.
+    #[cfg(target_os = "windows")]
+    fn send_through_texture<S: Sample>(&mut self, frame: &Frame<'_, S>) -> Result<(), Error> {
+        let texture = self.own_texture()?;
+        let (w, h) = (self.width as usize, self.height as usize);
         let bytes = self.pixel_format.bytes_per_sample();
         // Most frames are one buffer already, luma rows then chroma rows at
         // one pitch (what `Frame::from_nv12` and `from_p010` make): the
         // texture is written straight from it, with no copy.
         if let Some(whole) = adjacent_planes(frame, h) {
-            let texture = self.own.0[at].clone();
             texture.write(whole, frame.y_stride * bytes)?;
             let mut tf = crate::TextureFrame::new(&texture, frame.pts);
             tf.duration = frame.duration;
             tf.force_keyframe = frame.force_keyframe;
-            return self.send_texture(&tf);
+            self.send_texture(&tf)?;
+            self.stats.host_bytes += self.frame_bytes();
+            return Ok(());
         }
         // Otherwise the rows are gathered into one buffer first.
         let gathered = &mut self.own.1;
@@ -771,32 +1171,86 @@ impl Encoder {
                 gathered.extend_from_slice(row);
             }
         }
-        let texture = self.own.0[at].clone();
         texture.write(&self.own.1, w * bytes)?;
         let mut tf = crate::TextureFrame::new(&texture, frame.pts);
         tf.duration = frame.duration;
         tf.force_keyframe = frame.force_keyframe;
-        self.send_texture(&tf)
+        self.send_texture(&tf)?;
+        self.stats.host_bytes += self.frame_bytes();
+        Ok(())
     }
 
-    /// How many textures an encoder remembers between frames.
+    /// How many textures an encoder remembers between frames, unless
+    /// [`set_registration_limit`](Encoder::set_registration_limit) changes it.
     #[cfg(target_os = "windows")]
     pub const MAX_TEXTURES: usize = 16;
 
-    /// Keeps a registered texture for its next frame.
-    #[cfg(target_os = "windows")]
-    fn keep_texture(&mut self, surface: InputSurface<'static>) {
-        if self.textures.len() == Self::MAX_TEXTURES {
-            self.textures.remove(0);
+    /// The bytes of one frame in CPU memory.
+    fn frame_bytes(&self) -> u64 {
+        self.pixel_format.frame_bytes(self.width, self.height)
+    }
+
+    /// Keeps a registered surface for its next frame.
+    fn keep_registered(&mut self, mut surface: InputSurface<'static>) {
+        surface.end_lease();
+        self.registered.push(surface);
+        self.trim_registered();
+    }
+
+    fn trim_registered(&mut self) {
+        while self.registered.len() > self.registration_limit {
+            let keys: Vec<_> = self.registered.iter().filter_map(|s| s.source()).collect();
+            let Some(at) = evict(&keys, self.registration_limit) else {
+                break;
+            };
+            self.registered.remove(at);
         }
-        self.textures.push(surface);
+    }
+
+    /// Sets how many textures (or pictures in CUDA memory, sent in place) the
+    /// encoder keeps registered between frames, not counting those being
+    /// encoded: 16 until this is called. The slices of a texture array count
+    /// as one.
+    ///
+    /// If your rotation has more separate textures than the limit, every
+    /// frame registers one again ([`InputStats::registrations`] tells): set
+    /// the size of the rotation here. It saves little, about 0.5% of the time
+    /// per frame where it was measured. Each registered texture stays
+    /// allocated.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidCall`] for 0.
+    pub fn set_registration_limit(&mut self, limit: usize) -> Result<(), Error> {
+        if limit == 0 {
+            return Err(Error::InvalidCall {
+                reason: "the registration limit must be at least 1",
+            });
+        }
+        self.registration_limit = limit;
+        self.trim_registered();
+        Ok(())
+    }
+
+    /// How the frames sent so far reached the GPU.
+    #[must_use]
+    pub fn input_stats(&self) -> InputStats {
+        self.stats
+    }
+
+    /// Lets go of every texture and CUDA picture that is not being encoded:
+    /// the driver forgets it, and the encoder drops its clone (and with the
+    /// last clone, the owner). Call it before memory without an owner is
+    /// freed.
+    pub fn release_inputs(&mut self) {
+        self.registered.clear();
     }
 
     /// Lets go of every texture that is not being encoded. Until then the
     /// encoder holds a reference to each, which keeps its memory allocated.
     #[cfg(target_os = "windows")]
     pub fn release_textures(&mut self) {
-        self.textures.clear();
+        self.registered.clear();
     }
 
     /// Sends one texture and takes one packet if one is ready:
@@ -822,6 +1276,7 @@ impl Encoder {
         index: usize,
         submitted: Result<bool, Error>,
         usable: bool,
+        picture: &Picture,
         pts: u64,
         duration: u64,
     ) -> Result<(), Error> {
@@ -832,13 +1287,16 @@ impl Encoder {
                 self.frames_sent = self.frames_sent.wrapping_add(1);
                 let number = self.submitted;
                 self.submitted += 1;
+                if picture.force_keyframe {
+                    self.losses.keyframe(number);
+                }
                 self.pending.push_back((index, number));
                 if output_ready {
                     // "Ready" covers the pictures the encoder has finished,
                     // in submission order. With lookahead (presets P6 and
                     // P7 turn it on) the newest `lookahead` frames have not
-                    // reached the encoder yet, so their outputs cannot be
-                    // locked: the driver answers NV_ENC_ERR_INVALID_PARAM.
+                    // reached the encoder yet, so their outputs are not there
+                    // to be read.
                     while let Some(&(slot, sent_as)) = self.pending.front() {
                         if sent_as + self.lookahead > number {
                             break;
@@ -858,12 +1316,14 @@ impl Encoder {
         }
     }
 
-    /// Uploads, maps and submits one frame through slot `index`. On failure
-    /// the slot's surface is back to idle unless the driver lost it.
-    fn submit<S: Sample>(
+    /// Maps and submits one frame through slot `index`, once `upload` has put
+    /// it in the slot's surface. Whatever `upload` queues on the encoder's
+    /// stream has finished when this returns. On failure the slot's surface is
+    /// back to idle unless the driver lost it.
+    fn submit(
         &mut self,
         index: usize,
-        frame: &Frame<'_, S>,
+        upload: impl FnOnce(&mut InputSurface<'static>) -> Result<(), Error>,
         picture: &Picture,
     ) -> Result<bool, Error> {
         let slot = &mut self.slots[index];
@@ -877,7 +1337,7 @@ impl Encoder {
         // own, as without it.
         let _current = surface.session().device().make_current().ok();
         let session = surface.session();
-        let uploaded = surface.upload(frame);
+        let uploaded = upload(&mut surface);
         let submitted = match uploaded {
             Err(e) => {
                 slot.idle = Some(surface);
@@ -923,22 +1383,134 @@ impl Encoder {
     ///
     /// [`Error::Driver`] or [`Error::Cuda`] if reading the output fails.
     pub fn receive_packet(&mut self) -> Result<Option<Packet>, Error> {
-        self.next_packet(|p, spare| Packet {
-            data: time(Stage::PacketCopy, || match spare.pop() {
-                Some(mut data) => {
-                    data.clear();
-                    data.extend_from_slice(p.data);
-                    data
-                }
-                None => p.data.to_vec(),
-            }),
-            pts: p.pts,
-            dts: p.dts,
-            duration: p.duration,
-            keyframe: p.keyframe,
-            picture_type: p.picture_type,
-            frame_index: p.frame_index,
-            average_qp: p.average_qp,
+        self.next_packet(Take::Due, own_packet)
+    }
+
+    /// Takes the oldest picture the encoder has started, without holding it
+    /// back for [`Config::output_delay`], and waits for it if the GPU has not
+    /// finished it.
+    ///
+    /// The output delay is there to keep a caller who sends frames as fast as
+    /// it can from waiting for the GPU. A caller paced by a camera or a screen
+    /// gains nothing from it: the GPU is done long before the next frame, and
+    /// the packet lies there for as many frames as the delay. Call this once a
+    /// frame has had time to encode and it hardly waits. To never wait longer
+    /// than you want to, see
+    /// [`receive_packet_within`](Encoder::receive_packet_within).
+    ///
+    /// The packets are the ones [`receive_packet`](Encoder::receive_packet)
+    /// returns, with the same bytes, order and timestamps, and the calls can
+    /// be mixed. `Ok(None)` means the driver has announced no picture: with
+    /// B-frames or lookahead it needs more frames first. With B-frames it is
+    /// also the answer while only one frame has been sent, because the first
+    /// decode timestamp depends on the second frame.
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame, Packet};
+    /// # fn wait_until_just_before_the_next_frame() {}
+    /// # fn send(_: Packet) {}
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// # let mut encoder = Encoder::new(&Config::h264(1280, 720))?;
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// # for i in 0..60 {
+    /// encoder.send_frame(&Frame::from_nv12(&nv12, 1280, 720, i)?)?;
+    /// wait_until_just_before_the_next_frame();
+    /// while let Some(packet) = encoder.receive_packet_now()? {
+    ///     send(packet);
+    /// }
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`receive_packet`](Encoder::receive_packet).
+    pub fn receive_packet_now(&mut self) -> Result<Option<Packet>, Error> {
+        self.next_packet(Take::Oldest(Duration::MAX), own_packet)
+    }
+
+    /// [`receive_packet_now`](Encoder::receive_packet_now), lending the packet
+    /// to `f` as [`receive_packet_with`](Encoder::receive_packet_with) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`receive_packet`](Encoder::receive_packet).
+    pub fn receive_packet_now_with<R>(
+        &mut self,
+        f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.next_packet(Take::Oldest(Duration::MAX), |p, _| f(p))
+    }
+
+    /// [`receive_packet_now`](Encoder::receive_packet_now) that waits for the
+    /// GPU for at most `limit`: `Ok(None)` if the picture is not finished by
+    /// then. `Duration::ZERO` only looks.
+    ///
+    /// It needs [`Config::completion_events`] (Windows): the driver wakes the
+    /// caller when the picture is done, so the packet goes out at that moment,
+    /// and a caller who waits until its next frame is due needs no polling
+    /// and is never late:
+    ///
+    /// ```no_run
+    /// # use rusty_nvenc::{Config, Encoder, Frame, Packet};
+    /// # use std::time::Duration;
+    /// # fn until_the_next_frame() -> Duration { Duration::ZERO }
+    /// # fn send(_: Packet) {}
+    /// # fn main() -> Result<(), rusty_nvenc::Error> {
+    /// # let nv12 = vec![128u8; 1280 * 720 * 3 / 2];
+    /// let mut config = Config::h264(1280, 720);
+    /// config.completion_events = true;
+    /// let mut encoder = Encoder::new(&config)?;
+    /// for i in 0..60 {
+    ///     encoder.send_frame(&Frame::from_nv12(&nv12, 1280, 720, i)?)?;
+    ///     while let Some(packet) = encoder.receive_packet_within(until_the_next_frame())? {
+    ///         send(packet);
+    ///     }
+    /// }
+    /// encoder.finish()?;
+    /// while let Some(packet) = encoder.receive_packet()? {
+    ///     send(packet);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// `Ok(None)` comes at once, whatever `limit` is, when no picture is
+    /// announced (all are out, or with B-frames the driver needs more frames),
+    /// and with B-frames also while only one frame has been sent.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidCall`] without [`Config::completion_events`], and those
+    /// of [`receive_packet`](Encoder::receive_packet).
+    pub fn receive_packet_within(&mut self, limit: Duration) -> Result<Option<Packet>, Error> {
+        self.need_events()?;
+        self.next_packet(Take::Oldest(limit), own_packet)
+    }
+
+    /// [`receive_packet_within`](Encoder::receive_packet_within), lending the
+    /// packet to `f` as [`receive_packet_with`](Encoder::receive_packet_with)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// As [`receive_packet_within`](Encoder::receive_packet_within).
+    pub fn receive_packet_within_with<R>(
+        &mut self,
+        limit: Duration,
+        f: impl FnOnce(crate::PacketRef<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.need_events()?;
+        self.next_packet(Take::Oldest(limit), |p, _| f(p))
+    }
+
+    fn need_events(&self) -> Result<(), Error> {
+        if self.session().initialized()?.events {
+            return Ok(());
+        }
+        Err(Error::InvalidCall {
+            reason: "waiting with a limit needs `Config::completion_events`",
         })
     }
 
@@ -952,7 +1524,8 @@ impl Encoder {
     /// a muxer's buffer): the caller's own write is then the only copy. The
     /// driver's buffer stays locked while `f` runs, and the input surface
     /// of that picture comes back for the next frame only when `f` returns,
-    /// so keep `f` short.
+    /// so keep `f` short. If `f` panics the packet counts as taken: the
+    /// surface comes back, and the encoder can be used further.
     ///
     /// ```no_run
     /// # use rusty_nvenc::{Config, Encoder, Frame};
@@ -982,19 +1555,34 @@ impl Encoder {
         &mut self,
         f: impl FnOnce(crate::PacketRef<'_>) -> R,
     ) -> Result<Option<R>, Error> {
-        self.next_packet(|p, _| f(p))
+        self.next_packet(Take::Due, |p, _| f(p))
     }
 
     fn next_packet<R>(
         &mut self,
+        take: Take,
         f: impl FnOnce(crate::PacketRef<'_>, &mut Vec<Vec<u8>>) -> R,
     ) -> Result<Option<R>, Error> {
+        if let Some(kept) = self.kept.pop_front() {
+            self.packets_out = self.packets_out.wrapping_add(1);
+            let p = crate::PacketRef {
+                data: &kept.data,
+                pts: kept.pts,
+                dts: kept.dts,
+                duration: kept.duration,
+                keyframe: kept.keyframe,
+                picture_type: kept.picture_type,
+                frame_index: kept.frame_index,
+                average_qp: kept.average_qp,
+            };
+            return Ok(Some(f(p, &mut self.spare)));
+        }
         // The newest announced pictures are the ones the GPU is still
         // encoding. Locking one of those blocks until it is done, and the
         // GPU then idles while the caller uploads the next frame; holding
         // `output_delay` of them back lets the two overlap. At the end of
         // the stream nothing newer is coming, so everything goes out.
-        if !self.finished && self.ready.len() <= self.output_delay {
+        if take == Take::Due && !self.finished && self.ready.len() <= self.output_delay {
             return Ok(None);
         }
         // With B-frames the first decode timestamps count back from the
@@ -1013,7 +1601,18 @@ impl Encoder {
         let in_flight = &mut self.in_flight;
         let spare = &mut self.spare;
         let timestamps = &mut self.timestamps;
-        let packet = slot.output.lock().and_then(|locked| {
+        let hdr = &mut self.hdr;
+        let losses = &mut self.losses;
+        let (sent, submitted) = (self.frames_sent, self.submitted);
+        let mut out = None;
+        let limit = match take {
+            Take::Due => Duration::MAX,
+            Take::Oldest(limit) => limit,
+        };
+        let packet = slot.output.lock(limit).and_then(|locked| {
+            let Some(locked) = locked else {
+                return Ok(None);
+            };
             // The driver echoes the frame index it was given as a timestamp.
             let position = in_flight
                 .iter()
@@ -1027,26 +1626,72 @@ impl Encoder {
                 });
             };
             let (frame_index, pts, duration) = in_flight.swap_remove(position);
+            out = Some(frame_index);
+            let keyframe = locked.picture_type == PictureType::Idr;
+            if keyframe {
+                losses.keyframe(submitted - u64::from(sent.wrapping_sub(frame_index)));
+            }
+            let data = match hdr {
+                Some((units, with_hdr)) if keyframe => {
+                    units.insert(locked.data(), with_hdr);
+                    &with_hdr[..]
+                }
+                _ => locked.data(),
+            };
             let p = crate::PacketRef {
-                data: locked.data(),
+                data,
                 pts,
                 dts: timestamps.next(),
                 duration,
-                keyframe: locked.picture_type == PictureType::Idr,
+                keyframe,
                 picture_type: locked.picture_type,
                 frame_index,
                 average_qp: locked.average_qp,
             };
-            Ok(f(p, spare))
+            // A panic of the caller's goes on below, once the picture's input
+            // has been given back.
+            Ok(Some(catch_unwind(AssertUnwindSafe(|| f(p, spare)))))
         });
-        // With the picture read, the surface comes back for the next frame.
-        // If the lock failed the driver may still hold it: it stays where
-        // it is, the slot stays out of use, and dropping the encoder
+        if let Ok(None) = packet {
+            // Still being encoded: it stays the oldest, and the driver's.
+            self.ready.push_front(index);
+            return Ok(None);
+        }
+        // If the lock failed the driver may still hold the surface: it stays
+        // where it is, the slot stays out of use, and dropping the encoder
         // flushes before releasing it.
+        self.release_input(index);
+        if let Some(frame) = out {
+            let waits = |s: &Slot<'_>| s.output.waits_for() == Some(frame);
+            if let Some(earlier) = self.slots.iter().position(waits) {
+                self.release_input(earlier);
+            }
+        }
+        let packet = packet?;
+        self.packets_out = self.packets_out.wrapping_add(1);
+        match packet {
+            Some(Err(panic)) => resume_unwind(panic),
+            Some(Ok(returned)) => Ok(Some(returned)),
+            None => Ok(None),
+        }
+    }
+
+    /// Takes the surface of a slot whose output has been read back for the
+    /// next frame, if the picture made from that surface is out too. With
+    /// B-frames it may not be: the output of the second frame's slot is the
+    /// P-frame after it, and the second frame is encoded after that. The slot
+    /// then keeps the surface, and the caller's lease on it, until it is.
+    fn release_input(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        let Some(frame) = slot.output.waits_for() else {
+            return;
+        };
+        if self.in_flight.iter().any(|f| f.0 == frame) {
+            return;
+        }
         match slot.output.take_input() {
-            #[cfg(target_os = "windows")]
-            Some(surface) if surface.texture().is_some() => {
-                self.keep_texture(surface);
+            Some(surface) if surface.source().is_some() => {
+                self.keep_registered(surface);
                 self.free.push(index);
             }
             Some(surface) => {
@@ -1055,9 +1700,6 @@ impl Encoder {
             }
             None => {}
         }
-        let packet = packet?;
-        self.packets_out = self.packets_out.wrapping_add(1);
-        Ok(Some(packet))
     }
 
     /// Hands a packet back once its bytes have been used, so that its buffer
@@ -1124,12 +1766,20 @@ impl Encoder {
     ///
     /// [`Error::Driver`] or [`Error::Cuda`] if the driver refuses the
     /// end-of-stream notice.
+    ///
+    /// The call takes as long as the driver takes for the frames it holds.
+    /// With [`Config::completion_events`] it also ends, with the device's
+    /// error, when the device turns out to be lost ([`Error::D3d11`] on a
+    /// Direct3D 11 device). Calling it again then goes on waiting; until it
+    /// succeeds the encoder takes no more frames.
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.finished {
             return Ok(());
         }
-        // With nothing sent there is nothing to flush.
-        if self.frames_sent != 0 {
+        // With nothing sent, or nothing since a `resize` emptied the encoder,
+        // there is nothing to flush.
+        let session = self.session();
+        if self.frames_sent != 0 && (session.unflushed() || session.flush_owed()) {
             self.session().end_of_stream()?;
         }
         self.finished = true;
@@ -1153,8 +1803,56 @@ impl Encoder {
     }
 }
 
-/// [`Error::UnsupportedConfig`] unless `codec` is among the codecs the GPU
-/// lists.
+/// The packet a caller owns: a copy of what the driver lends, in a buffer
+/// that was handed back if there is one.
+fn own_packet(p: crate::PacketRef<'_>, spare: &mut Vec<Vec<u8>>) -> Packet {
+    Packet {
+        data: time(Stage::PacketCopy, || match spare.pop() {
+            Some(mut data) => {
+                data.clear();
+                data.extend_from_slice(p.data);
+                data
+            }
+            None => p.data.to_vec(),
+        }),
+        pts: p.pts,
+        dts: p.dts,
+        duration: p.duration,
+        keyframe: p.keyframe,
+        picture_type: p.picture_type,
+        frame_index: p.frame_index,
+        average_qp: p.average_qp,
+    }
+}
+
+/// Loads the driver. One that is too old is told which API version `config`
+/// needs.
+fn load_driver(config: &Config) -> Result<Arc<Driver>, Error> {
+    match Driver::load() {
+        Ok(driver) => Ok(Arc::new(driver)),
+        Err(e) => Err(config.name_needed_api(e)),
+    }
+}
+
+/// A wait policy other than the default must be the one the session's context
+/// has: the context may be shared, so it is not changed.
+fn check_wait(wanted: CudaWait, cuda: Option<&Arc<CudaContext>>) -> Result<(), Error> {
+    if wanted == CudaWait::Auto {
+        return Ok(());
+    }
+    let Some(cuda) = cuda else {
+        return Err(Error::InvalidConfig {
+            reason: "the CUDA wait policy is set, and the encoder does not run on CUDA",
+        });
+    };
+    if cuda.wait_policy()? != wanted {
+        return Err(Error::InvalidConfig {
+            reason: "the session's CUDA context waits in another way: create it with that policy (CudaContext::create_with)",
+        });
+    }
+    Ok(())
+}
+
 /// The bytes of a frame whose chroma plane starts right where its luma rows
 /// end, at the same stride: the whole frame as one slice, or `None`.
 #[cfg(target_os = "windows")]
@@ -1182,6 +1880,8 @@ fn adjacent_planes<'a, S: Sample>(frame: &Frame<'a, S>, height: usize) -> Option
     Some(unsafe { core::slice::from_raw_parts(start.cast::<u8>(), total) })
 }
 
+/// [`Error::UnsupportedConfig`] unless `codec` is among the codecs the GPU
+/// lists.
 fn check_codec_listed(listed: &[crate::Codec], codec: crate::Codec) -> Result<(), Error> {
     if listed.contains(&codec) {
         Ok(())
@@ -1207,7 +1907,7 @@ impl Drop for Encoder {
         // of which calls into the session; then the session itself.
         self.session().flush_before_release();
         self.slots.clear();
-        self.textures.clear();
+        self.registered.clear();
         // SAFETY: the pointer came from `Box::leak` in `with_session` and
         // is turned back into a `Box` only here; every borrow of the
         // session was held by a slot, and the slots are gone.

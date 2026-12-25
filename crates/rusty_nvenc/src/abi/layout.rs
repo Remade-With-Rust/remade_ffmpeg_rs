@@ -14,6 +14,9 @@
 //! | `k!(NAME, value)` | another integer constant |
 //! | `e!(NAME, value)` | an enum constant |
 //! | `g!(NAME, ...)` | a GUID |
+//! | `n!(T, field, offset, size)` | a field a newer API version added (`newer.rs`) |
+//! | `z!(T, size, align)` | a struct a newer API version shortened |
+//! | `x!(T, ...)` | nothing: a place that moved and that the crate leaves zero |
 //!
 //! Each dump is included only on the target it was produced for. On any other
 //! target the layout lines expand to nothing (no proof exists there, and the
@@ -65,6 +68,10 @@ macro_rules! g {
     };
 }
 
+macro_rules! x {
+    ($($t:tt)*) => {};
+}
+
 // The layout macros come in two forms, chosen by target: real assertions where
 // a dump exists for the target, and nothing elsewhere.
 
@@ -99,13 +106,24 @@ mod proven {
             const _: () = assert!($T::$f.width() == $width);
         };
     }
-    pub(super) use {b, f, m, s};
+    macro_rules! n {
+        ($T:ident, $f:ident, $offset:expr, $size:expr) => {
+            const _: () = assert!($T::$f.offset() == $offset && $size == 4);
+        };
+    }
+    macro_rules! z {
+        ($T:ident, $size:expr, $align:expr) => {
+            const _: () = assert!($size <= core::mem::size_of::<$T>());
+            const _: () = assert!(core::mem::align_of::<$T>() == $align);
+        };
+    }
+    pub(super) use {b, f, m, n, s, z};
 }
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "windows", target_arch = "x86_64")
 ))]
-use proven::{b, f, m, s};
+use proven::{b, f, m, n, s, z};
 
 #[cfg(not(any(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -115,13 +133,13 @@ mod unproven {
     macro_rules! skip {
         ($($t:tt)*) => {};
     }
-    pub(super) use {skip as b, skip as f, skip as m, skip as s};
+    pub(super) use {skip as b, skip as f, skip as m, skip as n, skip as s, skip as z};
 }
 #[cfg(not(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "windows", target_arch = "x86_64")
 )))]
-use unproven::{b, f, m, s};
+use unproven::{b, f, m, n, s, z};
 
 // Windows has its own dump. Linux, and every target with no dump of its own
 // (constants only), reads the Linux one.
@@ -129,3 +147,33 @@ use unproven::{b, f, m, s};
 include!("layout/windows_x86_64.in");
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 include!("layout/linux_x86_64.in");
+
+/// The same structs, as API 12.2 lays them out (see `newer.rs`).
+mod v12_2 {
+    use super::*;
+    super::super::newer::names!(StructVersions::V12_2);
+    // Unused where there is no layout proof.
+    #[allow(unused_imports)]
+    use {
+        NV_ENC_INITIALIZE_PARAMS_R7 as NV_ENC_INITIALIZE_PARAMS,
+        NV_ENC_RECONFIGURE_PARAMS_R2 as NV_ENC_RECONFIGURE_PARAMS,
+    };
+    include!("layout/v12_2.in");
+    // Not in the dump, read from the header: revision 2.
+    v!(NV_ENC_EVENT_PARAMS_VER, 0x7202000c);
+}
+
+/// The same structs, as API 13.0 lays them out.
+mod v13_0 {
+    use super::*;
+    super::super::newer::names!(StructVersions::V13_0);
+    // Unused where there is no layout proof.
+    #[allow(unused_imports)]
+    use {
+        NV_ENC_INITIALIZE_PARAMS_R7 as NV_ENC_INITIALIZE_PARAMS,
+        NV_ENC_RECONFIGURE_PARAMS_R2 as NV_ENC_RECONFIGURE_PARAMS,
+    };
+    include!("layout/v13_0.in");
+    // Not in the dump, read from the header: revision 2.
+    v!(NV_ENC_EVENT_PARAMS_VER, 0x7002000d);
+}

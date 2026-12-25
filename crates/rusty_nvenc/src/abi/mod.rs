@@ -39,12 +39,14 @@ mod enums;
 mod functions;
 mod guids;
 mod layout;
+mod newer;
 mod structs;
 
 pub use cuda::*;
 pub use enums::*;
 pub use functions::*;
 pub use guids::*;
+pub use newer::*;
 pub use structs::*;
 
 /// Major version of the NVENC API these definitions describe.

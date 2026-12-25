@@ -67,6 +67,13 @@ for clip in "$CLIPS"/*.nv12; do
         cell "$base.p7" "$clip" "$w" "$h" PRESET=p7
         cell "$base.late" "$clip" "$w" "$h" BF=2 -- --late
         cell "$base.stride" "$clip" "$w" "$h" -- --stride-pad 40
+        cell "$base.color709" "$clip" "$w" "$h" \
+            "FF_EXTRA=-vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" -- --color 1,1,1,0
+        cell "$base.refs5" "$clip" "$w" "$h" PROFILE=high "FF_EXTRA=-dpb_size 5" -- --refs 5
+        # Intra refresh has no cell: rusty_h264 1.0.0, which gates 1 and 3
+        # decode with, does not decode such a stream exactly yet. Run it by
+        # hand and go by gate 2 (FFmpeg): FF_EXTRA="-intra-refresh 1" with
+        # --intra-refresh 30,29,0.
     fi
 done
 echo "$total cells: $((total - failed)) pass gates 1 to 4, $identical byte-identical to ffmpeg h264_nvenc"

@@ -237,7 +237,8 @@ does it.
 
 ## Known limits of this release
 
-- **Direct3D 11 is the only GPU-memory input.** Direct3D 12 textures are not taken.
+- **GPU-memory input is Direct3D 11 textures and CUDA device memory.** Direct3D 12 textures
+  are not taken.
 - **The driver must be in `System32`.** A bare library name is looked for there only, so a
   DLL planted next to the program or in the working directory is never loaded. A driver
   elsewhere can be loaded by path with the `unsafe` `Driver::load_from`.
@@ -250,13 +251,12 @@ does it.
   (and fails on it only with `--vbv-strict`); `nvenc_lowlat` prints the largest picture
   against the buffer.
 - **The first IDR after `reconfigure` is not forced**; ask for one with `force_keyframe` if
-  the client needs it. `reconfigure` takes CBR and VBR only, not constant QP, and the driver
-  may refuse a switch between modes.
+  the client needs it. `reconfigure` takes any `RateControl`, and the driver may refuse a
+  switch between modes.
 - Not here: 4:4:4, lossless, H.264 10-bit (the hardware has none), AV1 tiles above one,
-  hierarchical B-frames, adaptive quantization and lookahead knobs, HDR metadata, multi-GPU
-  selection beyond `Config::device` (a CUDA ordinal).
+  hierarchical B-frames, multi-GPU selection beyond `Config::device` (a CUDA ordinal).
 - Width and height must be even.
-- **With B-frames or lookahead the default output delay is 8** (2 when `b_frames = Some(0)`
+- **With B-frames or lookahead the default output delay is 4** (2 when `b_frames = Some(0)`
   on P1-P5). 0.4's default of 2 left the GPU waiting on native Windows: at 1080p, 1.2 to 1.3
   times FFmpeg's wall time, against 0.63 to 1.03 with 8. Bytes do not change.
   The low-latency tunings default to 0, which is right for per-frame latency, but it halves

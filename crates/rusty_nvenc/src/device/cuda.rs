@@ -25,11 +25,13 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::marker::PhantomData;
+use core::panic::{RefUnwindSafe, UnwindSafe};
 use core::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::abi::{self, CUdeviceptr, Zeroed, CUDA_MEMCPY2D};
-use crate::config::Sample;
+use crate::config::{CudaWait, Sample};
+use crate::device::cuda_picture::CudaPicture;
 use crate::loader::{Library, OpenError};
 use crate::probe::{time, Stage};
 use crate::Error;
@@ -42,6 +44,8 @@ type CuDevice = c_int;
 type CuContext = *mut c_void;
 /// `CUstream`.
 pub(crate) type CuStream = *mut c_void;
+/// `CUevent`.
+type CuEvent = *mut c_void;
 
 /// The CUDA driver library's name on Linux.
 #[cfg(not(target_os = "windows"))]
@@ -54,6 +58,7 @@ const LIBRARY: &CStr = c"nvcuda.dll";
 /// The CUDA driver entry points this module calls after creation.
 struct Api {
     device_get_name: unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult,
+    ctx_get_flags: unsafe extern "system" fn(*mut c_uint) -> CuResult,
     ctx_destroy: unsafe extern "system" fn(CuContext) -> CuResult,
     ctx_push: unsafe extern "system" fn(CuContext) -> CuResult,
     ctx_pop: unsafe extern "system" fn(*mut CuContext) -> CuResult,
@@ -67,10 +72,23 @@ struct Api {
     stream_create: unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult,
     stream_destroy: unsafe extern "system" fn(CuStream) -> CuResult,
     stream_synchronize: unsafe extern "system" fn(CuStream) -> CuResult,
+    stream_query: unsafe extern "system" fn(CuStream) -> CuResult,
     memcpy_2d_async: unsafe extern "system" fn(*const CUDA_MEMCPY2D, CuStream) -> CuResult,
 }
 
-/// A CUDA context on one GPU. Destroyed on drop.
+/// The entry points that order one stream after another. Looked up when they
+/// are first needed: only frames in CUDA memory use them.
+struct EventApi {
+    create: unsafe extern "system" fn(*mut CuEvent, c_uint) -> CuResult,
+    destroy: unsafe extern "system" fn(CuEvent) -> CuResult,
+    record: unsafe extern "system" fn(CuEvent, CuStream) -> CuResult,
+    synchronize: unsafe extern "system" fn(CuEvent) -> CuResult,
+    stream_wait: unsafe extern "system" fn(CuStream, CuEvent, c_uint) -> CuResult,
+}
+
+/// A CUDA context on one GPU: one of its own, destroyed on drop
+/// ([`create`](Self::create)), or the caller's, which it never destroys
+/// ([`from_raw`](Self::from_raw)).
 ///
 /// The context is never left current on a thread: it is pushed around each
 /// use and popped afterwards. It is `Send` and `Sync` (a CUDA context may be
@@ -79,14 +97,18 @@ struct Api {
 pub struct CudaContext {
     context: NonNull<c_void>,
     device: CuDevice,
+    /// What keeps a borrowed context alive; `None` for one that is ours to
+    /// destroy.
+    borrowed: Option<Box<dyn Send + Sync>>,
     api: Api,
     /// Keeps `libcuda` mapped. Declared last so it drops last: `api` points
     /// into it, and `Drop for CudaContext` runs before any field drops.
-    _library: Library,
+    library: Library,
 }
 
 // SAFETY: the fields are a context handle, a device ordinal, function
-// pointers into `libcuda` and the library handle. None is tied to the thread
+// pointers into `libcuda`, the library handle and an owner that is `Send +
+// Sync` itself. None is tied to the thread
 // that made it: the CUDA driver API may be called from any thread, a context
 // is made current per thread by push/pop (which every use here does, balanced,
 // through `CurrentGuard`), and `cuCtxDestroy` may run on any thread. `dlclose`
@@ -97,6 +119,10 @@ unsafe impl Send for CudaContext {}
 // current on, and used from, several threads at once. No `&self` method
 // mutates Rust-side state.
 unsafe impl Sync for CudaContext {}
+// A panic cannot leave a context half changed: it is handles that never
+// change, and an owner that is kept and dropped, never used.
+impl UnwindSafe for CudaContext {}
+impl RefUnwindSafe for CudaContext {}
 
 /// Looks up `name` in `lib`, or reports it missing.
 fn export(lib: &Library, name: &'static CStr, plain: &'static str) -> Result<*mut c_void, Error> {
@@ -134,6 +160,160 @@ fn check(call: &'static str, code: CuResult) -> Result<(), Error> {
     }
 }
 
+fn open_library() -> Result<Library, Error> {
+    Library::open(LIBRARY).map_err(|e| match e {
+        OpenError::Unsupported(reason) => Error::Unsupported { reason },
+        OpenError::Failed(detail) => Error::NoCuda {
+            library: LIBRARY.to_string_lossy().into_owned(),
+            detail,
+        },
+    })
+}
+
+/// Looks up the entry points of [`Api`].
+fn load_api(lib: &Library) -> Result<Api, Error> {
+    Ok(Api {
+        device_get_name: cuda_fn!(
+            lib,
+            c"cuDeviceGetName",
+            "cuDeviceGetName",
+            unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult
+        ),
+        ctx_get_flags: cuda_fn!(
+            lib,
+            c"cuCtxGetFlags",
+            "cuCtxGetFlags",
+            unsafe extern "system" fn(*mut c_uint) -> CuResult
+        ),
+        ctx_destroy: cuda_fn!(
+            lib,
+            c"cuCtxDestroy_v2",
+            "cuCtxDestroy_v2",
+            unsafe extern "system" fn(CuContext) -> CuResult
+        ),
+        ctx_push: cuda_fn!(
+            lib,
+            c"cuCtxPushCurrent_v2",
+            "cuCtxPushCurrent_v2",
+            unsafe extern "system" fn(CuContext) -> CuResult
+        ),
+        ctx_pop: cuda_fn!(
+            lib,
+            c"cuCtxPopCurrent_v2",
+            "cuCtxPopCurrent_v2",
+            unsafe extern "system" fn(*mut CuContext) -> CuResult
+        ),
+        mem_alloc_pitch: cuda_fn!(
+            lib,
+            c"cuMemAllocPitch_v2",
+            "cuMemAllocPitch_v2",
+            unsafe extern "system" fn(
+                *mut CUdeviceptr,
+                *mut usize,
+                usize,
+                usize,
+                c_uint,
+            ) -> CuResult
+        ),
+        mem_free: cuda_fn!(
+            lib,
+            c"cuMemFree_v2",
+            "cuMemFree_v2",
+            unsafe extern "system" fn(CUdeviceptr) -> CuResult
+        ),
+        memcpy_2d: cuda_fn!(
+            lib,
+            c"cuMemcpy2D_v2",
+            "cuMemcpy2D_v2",
+            unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult
+        ),
+        mem_get_info: cuda_fn!(
+            lib,
+            c"cuMemGetInfo_v2",
+            "cuMemGetInfo_v2",
+            unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult
+        ),
+        mem_host_alloc: cuda_fn!(
+            lib,
+            c"cuMemHostAlloc",
+            "cuMemHostAlloc",
+            unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult
+        ),
+        mem_free_host: cuda_fn!(
+            lib,
+            c"cuMemFreeHost",
+            "cuMemFreeHost",
+            unsafe extern "system" fn(*mut c_void) -> CuResult
+        ),
+        stream_create: cuda_fn!(
+            lib,
+            c"cuStreamCreate",
+            "cuStreamCreate",
+            unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult
+        ),
+        stream_destroy: cuda_fn!(
+            lib,
+            c"cuStreamDestroy_v2",
+            "cuStreamDestroy_v2",
+            unsafe extern "system" fn(CuStream) -> CuResult
+        ),
+        stream_synchronize: cuda_fn!(
+            lib,
+            c"cuStreamSynchronize",
+            "cuStreamSynchronize",
+            unsafe extern "system" fn(CuStream) -> CuResult
+        ),
+        stream_query: cuda_fn!(
+            lib,
+            c"cuStreamQuery",
+            "cuStreamQuery",
+            unsafe extern "system" fn(CuStream) -> CuResult
+        ),
+        memcpy_2d_async: cuda_fn!(
+            lib,
+            c"cuMemcpy2DAsync_v2",
+            "cuMemcpy2DAsync_v2",
+            unsafe extern "system" fn(*const CUDA_MEMCPY2D, CuStream) -> CuResult
+        ),
+    })
+}
+
+/// Looks up the entry points of [`EventApi`].
+fn load_events(lib: &Library) -> Result<EventApi, Error> {
+    Ok(EventApi {
+        create: cuda_fn!(
+            lib,
+            c"cuEventCreate",
+            "cuEventCreate",
+            unsafe extern "system" fn(*mut CuEvent, c_uint) -> CuResult
+        ),
+        destroy: cuda_fn!(
+            lib,
+            c"cuEventDestroy_v2",
+            "cuEventDestroy_v2",
+            unsafe extern "system" fn(CuEvent) -> CuResult
+        ),
+        record: cuda_fn!(
+            lib,
+            c"cuEventRecord",
+            "cuEventRecord",
+            unsafe extern "system" fn(CuEvent, CuStream) -> CuResult
+        ),
+        synchronize: cuda_fn!(
+            lib,
+            c"cuEventSynchronize",
+            "cuEventSynchronize",
+            unsafe extern "system" fn(CuEvent) -> CuResult
+        ),
+        stream_wait: cuda_fn!(
+            lib,
+            c"cuStreamWaitEvent",
+            "cuStreamWaitEvent",
+            unsafe extern "system" fn(CuStream, CuEvent, c_uint) -> CuResult
+        ),
+    })
+}
+
 impl CudaContext {
     /// Creates a context on the GPU with the given CUDA ordinal (0 is the
     /// first GPU).
@@ -145,13 +325,18 @@ impl CudaContext {
     /// - [`Error::MissingSymbol`]: it lacks a CUDA driver API function.
     /// - [`Error::Cuda`]: a CUDA call failed; `code` is the `CUresult`.
     pub fn create(ordinal: u32) -> Result<Self, Error> {
-        let lib = Library::open(LIBRARY).map_err(|e| match e {
-            OpenError::Unsupported(reason) => Error::Unsupported { reason },
-            OpenError::Failed(detail) => Error::NoCuda {
-                library: LIBRARY.to_string_lossy().into_owned(),
-                detail,
-            },
-        })?;
+        Self::create_with(ordinal, CudaWait::Auto)
+    }
+
+    /// [`CudaContext::create`] with a choice of what threads do while CUDA
+    /// makes them wait for the GPU. It holds for every session opened on the
+    /// context.
+    ///
+    /// # Errors
+    ///
+    /// As [`CudaContext::create`].
+    pub fn create_with(ordinal: u32, wait: CudaWait) -> Result<Self, Error> {
+        let lib = open_library()?;
 
         let init = cuda_fn!(
             &lib,
@@ -171,98 +356,7 @@ impl CudaContext {
             "cuCtxCreate_v2",
             unsafe extern "system" fn(*mut CuContext, c_uint, CuDevice) -> CuResult
         );
-        let api = Api {
-            device_get_name: cuda_fn!(
-                &lib,
-                c"cuDeviceGetName",
-                "cuDeviceGetName",
-                unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult
-            ),
-            ctx_destroy: cuda_fn!(
-                &lib,
-                c"cuCtxDestroy_v2",
-                "cuCtxDestroy_v2",
-                unsafe extern "system" fn(CuContext) -> CuResult
-            ),
-            ctx_push: cuda_fn!(
-                &lib,
-                c"cuCtxPushCurrent_v2",
-                "cuCtxPushCurrent_v2",
-                unsafe extern "system" fn(CuContext) -> CuResult
-            ),
-            ctx_pop: cuda_fn!(
-                &lib,
-                c"cuCtxPopCurrent_v2",
-                "cuCtxPopCurrent_v2",
-                unsafe extern "system" fn(*mut CuContext) -> CuResult
-            ),
-            mem_alloc_pitch: cuda_fn!(
-                &lib,
-                c"cuMemAllocPitch_v2",
-                "cuMemAllocPitch_v2",
-                unsafe extern "system" fn(
-                    *mut CUdeviceptr,
-                    *mut usize,
-                    usize,
-                    usize,
-                    c_uint,
-                ) -> CuResult
-            ),
-            mem_free: cuda_fn!(
-                &lib,
-                c"cuMemFree_v2",
-                "cuMemFree_v2",
-                unsafe extern "system" fn(CUdeviceptr) -> CuResult
-            ),
-            memcpy_2d: cuda_fn!(
-                &lib,
-                c"cuMemcpy2D_v2",
-                "cuMemcpy2D_v2",
-                unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CuResult
-            ),
-            mem_get_info: cuda_fn!(
-                &lib,
-                c"cuMemGetInfo_v2",
-                "cuMemGetInfo_v2",
-                unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult
-            ),
-            mem_host_alloc: cuda_fn!(
-                &lib,
-                c"cuMemHostAlloc",
-                "cuMemHostAlloc",
-                unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult
-            ),
-            mem_free_host: cuda_fn!(
-                &lib,
-                c"cuMemFreeHost",
-                "cuMemFreeHost",
-                unsafe extern "system" fn(*mut c_void) -> CuResult
-            ),
-            stream_create: cuda_fn!(
-                &lib,
-                c"cuStreamCreate",
-                "cuStreamCreate",
-                unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult
-            ),
-            stream_destroy: cuda_fn!(
-                &lib,
-                c"cuStreamDestroy_v2",
-                "cuStreamDestroy_v2",
-                unsafe extern "system" fn(CuStream) -> CuResult
-            ),
-            stream_synchronize: cuda_fn!(
-                &lib,
-                c"cuStreamSynchronize",
-                "cuStreamSynchronize",
-                unsafe extern "system" fn(CuStream) -> CuResult
-            ),
-            memcpy_2d_async: cuda_fn!(
-                &lib,
-                c"cuMemcpy2DAsync_v2",
-                "cuMemcpy2DAsync_v2",
-                unsafe extern "system" fn(*const CUDA_MEMCPY2D, CuStream) -> CuResult
-            ),
-        };
+        let api = load_api(&lib)?;
 
         // SAFETY: `cuInit(0)` takes the flags by value (0 is the only valid
         // value) and may be called more than once per process.
@@ -279,10 +373,10 @@ impl CudaContext {
 
         let mut context: CuContext = core::ptr::null_mut();
         // SAFETY: writes one `CUcontext` through a pointer to a live local;
-        // flags 0 is the default scheduling policy; `device` came from
-        // `cuDeviceGet`.
+        // the flags are one of `cuda.h`'s scheduling policies (0 is the
+        // default one); `device` came from `cuDeviceGet`.
         check("cuCtxCreate_v2", unsafe {
-            ctx_create(&mut context, 0, device)
+            ctx_create(&mut context, wait.to_flag(), device)
         })?;
         let context = NonNull::new(context).ok_or(Error::Cuda {
             call: "cuCtxCreate_v2",
@@ -292,8 +386,9 @@ impl CudaContext {
         let this = Self {
             context,
             device,
+            borrowed: None,
             api,
-            _library: lib,
+            library: lib,
         };
 
         // `cuCtxCreate` leaves the new context current on this thread. Pop
@@ -306,6 +401,67 @@ impl CudaContext {
             (this.api.ctx_pop)(&mut popped)
         })?;
         Ok(this)
+    }
+
+    /// Wraps a context that exists already: a decoder's, or the one a CUDA
+    /// program works in. Encoders on it
+    /// ([`Encoder::with_cuda`](crate::Encoder::with_cuda)) can take pictures in
+    /// its memory without a trip through the CPU.
+    ///
+    /// The context is never destroyed here, and never left current on a
+    /// thread. `owner` is anything that keeps it alive for as long as it lives,
+    /// such as an `Arc` of the decoder; it is dropped with this object, after
+    /// the last use of the context. Pass `()` to see to it yourself.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidCall`]: `context` is null.
+    /// - Those of [`create`](Self::create); [`Error::Cuda`] also if the driver
+    ///   does not take the context.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be null or a live `CUcontext`, and stay live until this
+    /// object is dropped. Encoders, pinned buffers and sessions made from it
+    /// hold it in an `Arc`, so that is when the last of them is gone.
+    pub unsafe fn from_raw(
+        context: *mut c_void,
+        owner: impl Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let context = NonNull::new(context).ok_or(Error::InvalidCall {
+            reason: "the CUDA context is null",
+        })?;
+        let lib = open_library()?;
+        let ctx_get_device = cuda_fn!(
+            &lib,
+            c"cuCtxGetDevice",
+            "cuCtxGetDevice",
+            unsafe extern "system" fn(*mut CuDevice) -> CuResult
+        );
+        let mut this = Self {
+            context,
+            device: 0,
+            borrowed: Some(Box::new(owner)),
+            api: load_api(&lib)?,
+            library: lib,
+        };
+        let mut device: CuDevice = 0;
+        {
+            let _current = this.make_current()?;
+            // SAFETY: writes one `CUdevice` through a pointer to a live local;
+            // a context is current (guard above).
+            check("cuCtxGetDevice", unsafe { ctx_get_device(&mut device) })?;
+        }
+        this.device = device;
+        Ok(this)
+    }
+
+    /// The `CUcontext`, valid while `self` lives. To make pictures the encoder
+    /// can take in it ([`CudaPicture`](crate::CudaPicture)), or to give it to a
+    /// decoder.
+    #[must_use]
+    pub fn as_raw(&self) -> *mut c_void {
+        self.as_ptr()
     }
 
     /// The GPU's name as CUDA reports it, such as
@@ -327,6 +483,44 @@ impl CudaContext {
         // and lives for the whole borrow.
         let name = unsafe { CStr::from_ptr(name.as_ptr()) };
         Ok(name.to_string_lossy().into_owned())
+    }
+
+    /// What threads do while CUDA makes them wait on this context, as the
+    /// driver reports it (`cuCtxGetFlags`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cuda`] if the driver call fails.
+    pub fn wait_policy(&self) -> Result<CudaWait, Error> {
+        let _current = self.make_current()?;
+        let mut flags: c_uint = 0;
+        // SAFETY: writes one `unsigned int` through a pointer to a live
+        // local; the context it asks about is current (guard above).
+        check("cuCtxGetFlags", unsafe {
+            (self.api.ctx_get_flags)(&mut flags)
+        })?;
+        CudaWait::from_flags(flags).ok_or(Error::Cuda {
+            call: "cuCtxGetFlags",
+            // CUDA_ERROR_UNKNOWN: a policy this crate does not know.
+            code: 999,
+        })
+    }
+
+    /// An error if the driver says that the context is broken. It asks for the
+    /// state of the default stream, which waits for nothing and fails on a
+    /// context that is gone or has had a fatal error. Whether it notices a GPU
+    /// that was removed or reset has not been tried.
+    pub(crate) fn check_alive(&self) -> Result<(), Error> {
+        /// `CUDA_ERROR_NOT_READY`: work is queued, nothing is wrong.
+        const NOT_READY: CuResult = 600;
+        let _current = self.make_current()?;
+        // SAFETY: the null handle is the default stream of the context that is
+        // current (guard above); the call only reads its state.
+        let code = unsafe { (self.api.stream_query)(core::ptr::null_mut()) };
+        if code == NOT_READY {
+            return Ok(());
+        }
+        check("cuStreamQuery", code)
     }
 
     /// Free and total memory on the GPU, in bytes, as the driver reports
@@ -369,7 +563,8 @@ impl CudaContext {
                 _not_send: PhantomData,
             });
         }
-        // SAFETY: `self.context` is a live context (destroyed only in `drop`).
+        // SAFETY: `self.context` is a live context: destroyed only in `drop`,
+        // or the caller's, who promised it (`from_raw`).
         let code = time(Stage::ContextPush, || unsafe {
             (self.api.ctx_push)(context)
         });
@@ -486,6 +681,74 @@ impl CudaContext {
             handle: Box::new(handle),
             cuda: Arc::clone(self),
         })
+    }
+}
+
+impl CudaContext {
+    /// Creates an event, to order one stream after another.
+    pub(crate) fn create_event(self: &Arc<Self>) -> Result<StreamEvent, Error> {
+        let api = load_events(&self.library)?;
+        let _current = self.make_current()?;
+        let mut handle: CuEvent = core::ptr::null_mut();
+        // SAFETY: writes one handle through a pointer to a live local; flag 2
+        // is CU_EVENT_DISABLE_TIMING; the context is current (guard above).
+        check("cuEventCreate", unsafe { (api.create)(&mut handle, 2) })?;
+        Ok(StreamEvent {
+            handle,
+            api,
+            cuda: Arc::clone(self),
+        })
+    }
+}
+
+/// A CUDA event of a [`CudaContext`]: a point in a stream. Destroyed on drop.
+/// (Not a Windows event, which the driver signals: that is `device::event`.)
+pub(crate) struct StreamEvent {
+    handle: CuEvent,
+    /// Valid while `cuda`, which holds the library, is.
+    api: EventApi,
+    cuda: Arc<CudaContext>,
+}
+
+impl StreamEvent {
+    /// Orders what comes next after the work queued so far on `producer`, a
+    /// stream of the caller's: what is queued on `next` from now on, or with
+    /// `None` whatever the calling thread does after this returns.
+    ///
+    /// `producer` is null (the default stream) or live, by the contract of
+    /// [`CudaFrame::after_stream`](crate::CudaFrame::after_stream), the only
+    /// place it can come from.
+    pub(crate) fn order(&self, producer: CuStream, next: Option<&Stream>) -> Result<(), Error> {
+        let _current = self.cuda.make_current()?;
+        // SAFETY: a live event, and a stream that is null or live (above),
+        // both of the context that is current. Recording again is allowed: a
+        // wait already queued keeps the point it was queued with.
+        check("cuEventRecord", unsafe {
+            (self.api.record)(self.handle, producer)
+        })?;
+        match next {
+            // SAFETY: a live stream and a live, recorded event of the current
+            // context; 0 is the only flag there is.
+            Some(stream) => check("cuStreamWaitEvent", unsafe {
+                (self.api.stream_wait)(stream.handle(), self.handle, 0)
+            }),
+            // SAFETY: a live, recorded event of the current context.
+            None => check("cuEventSynchronize", unsafe {
+                (self.api.synchronize)(self.handle)
+            }),
+        }
+    }
+}
+
+impl Drop for StreamEvent {
+    fn drop(&mut self) {
+        let _current = self.cuda.make_current();
+        // SAFETY: the handle came from `cuEventCreate` on this context, which
+        // `self.cuda` keeps alive, and is destroyed only here. CUDA frees an
+        // event still in use once it has completed.
+        unsafe {
+            (self.api.destroy)(self.handle);
+        }
     }
 }
 
@@ -606,8 +869,12 @@ impl<S: Sample> core::fmt::Debug for PinnedBuffer<S> {
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
+        // The caller's context is the caller's to destroy.
+        if self.borrowed.is_some() {
+            return;
+        }
         // SAFETY: `self.context` came from `cuCtxCreate_v2`, is destroyed
-        // only here, and `libcuda` is still mapped (`_library` drops after
+        // only here, and `libcuda` is still mapped (`library` drops after
         // this body). Nothing can still be using the context: every user
         // borrows it or holds it in an `Arc`. A failure cannot be reported
         // from `drop` and leaves nothing to clean up on our side.
@@ -755,6 +1022,58 @@ impl DeviceBuffer<'_> {
         check("cuMemcpy2D_v2", code)
     }
 
+    /// Copies one plane from host memory to the place in the buffer that
+    /// `plane` names, whose rows there need not be the buffer's own pitch
+    /// apart (planar chroma is at half of it).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidFrame`] if the plane is too short or does not fit the
+    /// buffer; [`Error::Cuda`] if the copy fails.
+    pub(crate) fn copy_plane_from_host(
+        &mut self,
+        plane: &crate::host_frame::PlaneCopy<'_>,
+        stream: Option<&Stream>,
+    ) -> Result<(), Error> {
+        let (width, rows) = (plane.row_bytes, plane.rows);
+        let fits = host_bytes_needed(plane.stride, width, rows)
+            .is_some_and(|needed| plane.data.len() >= needed)
+            && host_bytes_needed(plane.to_pitch, width, rows)
+                .and_then(|n| n.checked_add(plane.to_offset))
+                .is_some_and(|end| end <= self.pitch * self.rows);
+        if !fits {
+            return Err(Error::InvalidFrame {
+                reason: "a plane does not fit the encoder's input surface",
+            });
+        }
+        let mut copy = CUDA_MEMCPY2D::ZERO;
+        copy.srcMemoryType = abi::CU_MEMORYTYPE_HOST;
+        copy.srcHost = plane.data.as_ptr().cast();
+        copy.srcPitch = plane.stride;
+        copy.dstMemoryType = abi::CU_MEMORYTYPE_DEVICE;
+        copy.dstDevice = self.ptr + plane.to_offset as CUdeviceptr;
+        copy.dstPitch = plane.to_pitch;
+        copy.WidthInBytes = width;
+        copy.Height = rows;
+        let _current = self.cuda.make_current()?;
+        // SAFETY: `copy` has the layout `cuMemcpy2D` expects (proven in
+        // `abi::layout`). The driver reads `rows` rows of `width` bytes,
+        // `stride` apart, all inside `plane.data` (checked above), which
+        // stays borrowed for the call. It writes as many rows, `to_pitch`
+        // apart, from `to_offset`: the last byte is inside the
+        // `pitch * rows` bytes this buffer owns (checked above). The context
+        // that owns the buffer is current (guard above). With a stream the
+        // copy is queued; the caller synchronizes the stream before the
+        // plane stops being borrowed.
+        let code = time(Stage::Upload, || unsafe {
+            match stream {
+                Some(s) => (self.cuda.api.memcpy_2d_async)(&copy, s.handle()),
+                None => (self.cuda.api.memcpy_2d)(&copy),
+            }
+        });
+        check("cuMemcpy2D_v2", code)
+    }
+
     /// Copies a 4:2:0 picture whose two planes sit one after the other in
     /// host memory at one pitch (`uv` starts exactly `luma_rows` pitches
     /// after `y`) with ONE driver call: `luma_rows` rows from `y`, then
@@ -822,6 +1141,64 @@ impl DeviceBuffer<'_> {
             }
         });
         Some(check("cuMemcpy2D_v2", code))
+    }
+}
+
+impl DeviceBuffer<'_> {
+    /// Queues a copy of a picture in the caller's device memory into the
+    /// buffer, luma rows from row 0 and chroma rows right below them, on
+    /// `stream`: one driver call if the source is laid out like that too, two
+    /// if not. The caller synchronizes the stream before the picture may go,
+    /// also after an error (the first copy may be under way).
+    pub(crate) fn copy_picture(
+        &mut self,
+        picture: &CudaPicture,
+        stream: &Stream,
+    ) -> Result<(), Error> {
+        let row = picture.width() as usize * picture.format().bytes_per_sample();
+        let height = picture.height() as usize;
+        let rows = height + height / 2;
+        if picture.context() != self.cuda.as_ptr() || row > self.width_bytes || rows > self.rows {
+            return Err(Error::InvalidFrame {
+                reason: "the picture does not fit the encoder's input surface",
+            });
+        }
+        let one_piece = picture.rows_in_place() == Some(picture.height());
+        let planes: &[(CUdeviceptr, usize, usize)] = if one_piece {
+            &[(picture.luma(), 0, rows)]
+        } else {
+            &[
+                (picture.luma(), 0, height),
+                (picture.chroma(), height, height / 2),
+            ]
+        };
+        let _current = self.cuda.make_current()?;
+        for &(from, to_row, rows) in planes {
+            let mut copy = CUDA_MEMCPY2D::ZERO;
+            copy.srcMemoryType = abi::CU_MEMORYTYPE_DEVICE;
+            copy.srcDevice = from;
+            copy.srcPitch = picture.pitch() as usize;
+            copy.dstMemoryType = abi::CU_MEMORYTYPE_DEVICE;
+            copy.dstDevice = self.ptr;
+            copy.dstPitch = self.pitch;
+            copy.dstY = to_row;
+            copy.WidthInBytes = row;
+            copy.Height = rows;
+            // SAFETY: `copy` has the layout `cuMemcpy2DAsync` expects (proven
+            // in `abi::layout`). The source rows are allocated memory of this
+            // context for as long as `picture` exists (the contract of
+            // `CudaPicture::from_raw`; with `one_piece` the chroma rows follow
+            // the luma rows at the same pitch), each at least `row` bytes wide
+            // (checked there); the caller keeps the picture until the stream
+            // is synchronized. The destination rows exist and are wide enough
+            // (checked above). The context is current (guard above) and the
+            // stream is one of its own.
+            let code = time(Stage::Upload, || unsafe {
+                (self.cuda.api.memcpy_2d_async)(&copy, stream.handle())
+            });
+            check("cuMemcpy2DAsync_v2", code)?;
+        }
+        Ok(())
     }
 }
 

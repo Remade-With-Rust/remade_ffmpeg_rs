@@ -785,6 +785,33 @@ bits! { NV_ENC_LOCK_INPUT_BUFFER.bitfields {
 pub const NV_ENC_LOCK_INPUT_BUFFER_VER: u32 = struct_version(1);
 
 c_struct! {
+    /// `NV_ENC_EVENT_PARAMS`: input to `nvEncRegisterAsyncEvent` and
+    /// `nvEncUnregisterAsyncEvent`.
+    pub struct NV_ENC_EVENT_PARAMS {
+        pub version: u32,
+        pub reserved: u32,
+        pub completionEvent: *mut c_void,
+        pub reserved1: [u32; 254],
+        pub reserved2: [*mut c_void; 64],
+    }
+}
+/// `NV_ENC_EVENT_PARAMS_VER`.
+pub const NV_ENC_EVENT_PARAMS_VER: u32 = struct_version(1);
+// The C dumps list this struct by size and alignment only (`deferred
+// NV_ENC_EVENT_PARAMS 1544 8`, both systems). With these offsets there is no
+// room for padding, so the fields are where C puts them. In 12.1 `reserved1`
+// has 253 words and padding behind them; 12.2 made that a 254th word. (The
+// driver is 64-bit only; the crate also compiles where pointers are smaller.)
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NV_ENC_EVENT_PARAMS>() == 1544 && align_of::<NV_ENC_EVENT_PARAMS>() == 8);
+    assert!(offset_of!(NV_ENC_EVENT_PARAMS, completionEvent) == 8);
+    assert!(offset_of!(NV_ENC_EVENT_PARAMS, reserved1) == 16);
+    assert!(offset_of!(NV_ENC_EVENT_PARAMS, reserved2) == 16 + 254 * 4);
+};
+
+c_struct! {
     /// `NV_ENC_MAP_INPUT_RESOURCE`: input and output of `nvEncMapInputResource`.
     pub struct NV_ENC_MAP_INPUT_RESOURCE {
         pub version: u32,

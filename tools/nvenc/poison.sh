@@ -65,5 +65,13 @@ run "CUDA struct field usize->u32 (CUDA_MEMCPY2D.srcPitch)" $A/cuda.rs \
     's/^        pub srcPitch: usize,/        pub srcPitch: u32,/'
 run "CUDA constant (CU_MEMORYTYPE_DEVICE)" $A/cuda.rs \
     's/^pub const CU_MEMORYTYPE_DEVICE: u32 = 2;/pub const CU_MEMORYTYPE_DEVICE: u32 = 3;/'
+run "field cut out of a reserved array (NV_ENC_CONFIG_HEVC.tfLevel, API 12.2)" $A/newer.rs \
+    '/added! { NV_ENC_CONFIG_HEVC/,/^} }/s/tfLevel: 0,/tfLevel: 1,/'
+run "field of a newer struct u32->u64 (NV_ENC_INITIALIZE_PARAMS_R7.encodeWidth)" $A/newer.rs \
+    's/^        pub encodeWidth: u32,/        pub encodeWidth: u64,/'
+run "API 12.2 session with the 13.0 words (StructVersions::V12_2)" $A/newer.rs \
+    's/Self::newer(api_version(12, 2))/Self::newer(api_version(13, 0))/'
+run "dump line of API 13.0 (NV_ENC_RECONFIGURE_PARAMS.forceIDR)" $A/layout/v13_0.in \
+    's/^b!(NV_ENC_RECONFIGURE_PARAMS, forceIDR, 14465, 1);/b!(NV_ENC_RECONFIGURE_PARAMS, forceIDR, 14529, 1);/'
 echo "--- restored; clean build:"
 cargo check -p rusty_nvenc "${EXTRA[@]}" --message-format short 2>&1 | tail -1
