@@ -127,7 +127,7 @@ Every backend is pure Rust with no C/C++ FFI, and every container (de)muxer is o
 | PCM, G.711, MS/IMA ADPCM | ✅ | ✅ PCM | in-house |
 | PNG, JPEG, WebP | ✅ | ✅ | [`rusty_png`](https://crates.io/crates/rusty_png), [`rusty_jpeg`](https://crates.io/crates/rusty_jpeg), [`rusty_webp`](https://crates.io/crates/rusty_webp) |
 | GIF · JPEG XL | ✅ | ✅ GIF | `gif` · `jxl-oxide` |
-| H.264, HEVC, AV1 on NVIDIA GPUs (NVENC) | | ✅ | [`rusty_nvenc`](https://crates.io/crates/rusty_nvenc): Rust down to NVIDIA's driver; library only, not yet in the CLI |
+| H.264, HEVC, AV1 on NVIDIA GPUs (NVENC) | | ✅ | [`rusty_nvenc`](https://crates.io/crates/rusty_nvenc): Rust down to NVIDIA's driver; `-c:v hevc_nvenc` in the CLI, decoding with `-hwaccel cuda` |
 
 **Containers:**
 - **Demux and mux:** MP4/MOV (including fragmented read), Matroska/WebM, Ogg, WAV (RF64/BW64), FLAC, AVI, IVF, AVIF and the image formats.

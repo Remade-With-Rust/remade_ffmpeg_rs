@@ -14,6 +14,7 @@ pub use rff_codec as codec;
 pub use rff_core as core;
 pub use rff_format as format;
 
+pub mod nvidia;
 pub mod probe;
 pub mod targets;
 pub mod transcode;

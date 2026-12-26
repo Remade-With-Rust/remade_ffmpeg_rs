@@ -31,7 +31,7 @@ use rff_filter::{FilterChain, FilterComplex};
 use rff_format::{Chapter, Muxer, Stream, TrackReference};
 use rff_resample::Resampler;
 
-use crate::Engine;
+use crate::{nvidia, Engine};
 
 /// `RFF_PHASES=1`: wall time per phase of the transcode loop, on stderr at the
 /// end of [`run`] -- the outside-the-codec view (demux, decode, the conform
@@ -1463,11 +1463,10 @@ fn build_op(
     match requested {
         // Transcode: decode the input codec, re-encode to the requested one.
         Some(target) => {
-            let mut decoder = engine.codecs.find_decoder(stream.codec_id)?;
-            decoder.configure(&codec_params(stream))?;
-            let mut encoder = engine.codecs.find_encoder(target.codec)?;
-            encoder.configure(&target.options)?; // rate control: -crf / -preset / -b
-                                                 // Video filter graph (`-vf`); applies to video streams only.
+            let mut warnings = Vec::new();
+            let decoder = open_decoder(engine, stream, output, &mut warnings)?;
+            let mut encoder = open_encoder(engine, stream, output, target)?;
+            // Video filter graph (`-vf`); applies to video streams only.
             let mut filters = if stream.media_type == MediaType::Video {
                 FilterChain::parse(output.video_filters.as_deref().unwrap_or(""))?
             } else {
@@ -1674,7 +1673,7 @@ fn build_op(
                     pixels,
                     range_fix,
                     source_range,
-                    warnings: Vec::new(),
+                    warnings,
                     out_index,
                     max_video_frames: output.max_video_frames,
                     video_frames_sent: 0,
@@ -1717,6 +1716,56 @@ fn build_op(
             ))
         }
     }
+}
+
+/// The decoder for `stream`, configured: the registry's, unless the format
+/// options name one on the GPU for the input's video ([`nvidia::DECODER`]).
+fn open_decoder(
+    engine: &Engine,
+    stream: &Stream,
+    output: &OutputSpec,
+    warnings: &mut Vec<String>,
+) -> Result<Box<dyn Decoder>> {
+    if stream.media_type == MediaType::Video {
+        if let Some(name) = output.format_options.get(nvidia::DECODER) {
+            match nvidia::new_decoder(name, &codec_params(stream))? {
+                Ok(decoder) => return Ok(decoder),
+                Err(why) => warnings.push(why),
+            }
+        }
+    }
+    let mut decoder = engine.codecs.find_decoder(stream.codec_id)?;
+    decoder.configure(&codec_params(stream))?;
+    Ok(decoder)
+}
+
+/// The encoder for `target`, configured (`-crf`, `-preset`, `-b`): the
+/// registry's, unless its options name one on the GPU ([`nvidia::ENCODER`]).
+fn open_encoder(
+    engine: &Engine,
+    stream: &Stream,
+    output: &OutputSpec,
+    target: &StreamCodec,
+) -> Result<Box<dyn Encoder>> {
+    let Some(name) = target.options.get(nvidia::ENCODER) else {
+        let mut encoder = engine.codecs.find_encoder(target.codec)?;
+        encoder.configure(&target.options)?;
+        return Ok(encoder);
+    };
+    let mut encoder = nvidia::new_encoder(name, target.codec)?;
+    // Its rate control works per second, so it has to know the frame rate.
+    let mut options = target.options.clone();
+    match output.frame_rate {
+        Some((num, den)) => options.set(nvidia::FRAME_RATE, format!("{num}/{den}")),
+        None => {
+            let tb = stream.time_base;
+            if tb.num > 0 && tb.den > 0 {
+                options.set(nvidia::TIME_BASE, format!("{}/{}", tb.num, tb.den));
+            }
+        }
+    }
+    encoder.configure(&options)?;
+    Ok(encoder)
 }
 
 /// Decode the first video frame of the overlay input and convert it to 4:2:0,
