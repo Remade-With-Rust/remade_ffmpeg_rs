@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.50](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.49...rff-cli-v0.4.50) - 2026-12-26
+
+### Added
+
+- *(rff)* encode and decode on NVIDIA GPUs, by name
+
 ## [0.4.49](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rff-cli-v0.4.48...rff-cli-v0.4.49) - 2026-12-24
 
 ### Other

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.16](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.15...remade-ffmpeg-v0.9.16) - 2026-12-26
+
+### Added
+
+- *(rff)* encode and decode on NVIDIA GPUs, by name
+
+### Fixed
+
+- *(rff)* h264_nvenc states its reorder depth
+
 ## [0.9.14](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/remade-ffmpeg-v0.9.13...remade-ffmpeg-v0.9.14) - 2026-12-22
 
 ### Other
