@@ -198,6 +198,11 @@ impl Settings {
         c.spatial_aq = self.spatial_aq;
         c.temporal_aq = self.temporal_aq;
         c.device = self.device;
+        if codec == CodecId::H264 {
+            // Says how far pictures are reordered, as FFmpeg's encoder does. A
+            // player cannot tell from Matroska and would have to guess.
+            c.h264.bitstream_restriction = Some(true);
+        }
         Ok(c)
     }
 }
