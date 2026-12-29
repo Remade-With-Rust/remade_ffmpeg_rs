@@ -123,7 +123,7 @@ rusty_h265 = "1.0"
 # one is used (crates/rff/src/nvidia).
 rusty_nvenc = { path = "crates/rusty_nvenc", version = "0.8.0" }
 rusty_nvdec = { path = "crates/rusty_nvdec", version = "0.1.0" }
-rusty_flac = "0.6"
+rusty_flac = "0.7.1"
 rusty_mp3 = { path = "crates/rusty_mp3", version = "1.8.1" }
 rusty_aac = { path = "crates/rusty_aac", version = "2.3.1" }
 # exr: our own rusty_exr, pure-Rust OpenEXR decode + encode (wrapped by
