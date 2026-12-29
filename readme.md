@@ -26,57 +26,6 @@ Decode, encode, transcode, mux and probe audio, video and images, from the `ffmp
 
 Sister project: [FFAI](https://github.com/remade-with-rust/ffai), media for an AI-first world.
 
-## Install
-
-```sh
-cargo install rff-cli                           # rff + rffprobe
-cargo install rff-cli --features drop-in-names  # also ffmpeg + ffprobe
-cargo add remade-ffmpeg                         # the engine as a library
-```
-
-No NASM? `cargo install rff-cli --no-default-features` builds without it; AV1/AVIF encode is then about 3× slower and decode 1.5–3× slower (same output).
-
-The drop-in names are opt-in because they shadow a real FFmpeg on your `PATH`. Prebuilt archives with both name pairs are on [Releases](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/releases).
-
-## Quick start
-
-```sh
-rff -codecs                                          # what this build supports
-rffprobe input.mp4                                   # inspect a file
-rff -i input.wav -c:a aac -b:a 128k -y output.m4a    # WAV -> AAC in MP4
-rff -i input.wav -c:a flac -y output.flac            # lossless
-rff -i input.avif -c:v avif -y output.avif           # AV1 decode + re-encode
-```
-
-The engine also runs as an API-first HTTP server:
-
-```sh
-cargo run -p rff-server   # listens on 127.0.0.1:8080
-curl localhost:8080/v1/codecs
-```
-
-## Built for files that fight back
-
-Media decoders parse untrusted bytes at high speed, which is where memory-safety bugs live. Every codec here is compared with an outside reference, and every speed-up is checked against the code it replaces.
-
-| Codec | Conformance |
-|---|---|
-| **VP9** | all 314 vectors of libvpx's test list bit-exact; a sample runs in CI |
-| **HEVC** | 147 of 147 JCT-VC streams bit-exact |
-| **H.264** | 35 of 35 openh264 conformance streams bit-exact; our encoder's output decodes bit-exactly in FFmpeg at QP 0–51 |
-| **AV2** | 47 clips byte-identical to AOM's `avmdec` |
-| **AAC** | all 83 non-USAC ISO/IEC 14496-26 streams within 1 LSB of FFmpeg, checked in CI |
-| **MP3** | bit-exact against FFmpeg; Layers I and II within 1 LSB of the ISO vectors |
-
-| Protection | Evidence |
-|---|---|
-| **Hostile input** | No panics in 50,000 malformed VP9 streams per CI run, 117,120 mutated JPEG decodes or 2,100 mutated PNGs. AAC and MP3 are fuzzed nightly. |
-| **Damaged files** | Over 824 damaged audio files we recover at least as much audio as symphonia on every one, and more on 184. ArtCraft ran an independent check on 434 files ([#125](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/125)); its one shortfall is fixed. |
-| **Memory safety** | Safe Rust on the core path. The H.264 and HEVC cores are `#![forbid(unsafe_code)]`. SIMD kernels are isolated and tested against scalar code, and Miri runs on the AAC and MP3 libraries. |
-| **Supply chain** | `cargo-deny`, `cargo-audit` and `cargo-vet` in CI, with a CycloneDX SBOM per crate. |
-
-Faults reported by users are fixed with a regression test and before-and-after numbers; [#125](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/125) and [#129](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/129) are examples.
-
 ## Speed against FFmpeg
 
 Measured on one pinned core with interleaved runs, unless a row says otherwise. [docs/benchmarks.md](docs/benchmarks.md) has the methods.
@@ -132,6 +81,57 @@ Every backend is pure Rust with no C/C++ FFI, and every container (de)muxer is o
 **Containers:**
 - **Demux and mux:** MP4/MOV (including fragmented read), Matroska/WebM, Ogg, WAV (RF64/BW64), FLAC, AVI, IVF, AVIF and the image formats.
 - **Demux only:** AIFF/AIFF-C, CAF, and HEIF/HEIC still images (iPhone photos: grids, alpha, `clap`/`irot`/`imir`, Exif; [`rff-format-heif`](https://crates.io/crates/rff-format-heif)).
+
+## Install
+
+```sh
+cargo install rff-cli                           # rff + rffprobe
+cargo install rff-cli --features drop-in-names  # also ffmpeg + ffprobe
+cargo add remade-ffmpeg                         # the engine as a library
+```
+
+No NASM? `cargo install rff-cli --no-default-features` builds without it; AV1/AVIF encode is then about 3× slower and decode 1.5–3× slower (same output).
+
+The drop-in names are opt-in because they shadow a real FFmpeg on your `PATH`. Prebuilt archives with both name pairs are on [Releases](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/releases).
+
+## Quick start
+
+```sh
+rff -codecs                                          # what this build supports
+rffprobe input.mp4                                   # inspect a file
+rff -i input.wav -c:a aac -b:a 128k -y output.m4a    # WAV -> AAC in MP4
+rff -i input.wav -c:a flac -y output.flac            # lossless
+rff -i input.avif -c:v avif -y output.avif           # AV1 decode + re-encode
+```
+
+The engine also runs as an API-first HTTP server:
+
+```sh
+cargo run -p rff-server   # listens on 127.0.0.1:8080
+curl localhost:8080/v1/codecs
+```
+
+## Built for files that fight back
+
+Media decoders parse untrusted bytes at high speed, which is where memory-safety bugs live. Every codec here is compared with an outside reference, and every speed-up is checked against the code it replaces.
+
+| Codec | Conformance |
+|---|---|
+| **VP9** | all 314 vectors of libvpx's test list bit-exact; a sample runs in CI |
+| **HEVC** | 147 of 147 JCT-VC streams bit-exact |
+| **H.264** | 35 of 35 openh264 conformance streams bit-exact; our encoder's output decodes bit-exactly in FFmpeg at QP 0–51 |
+| **AV2** | 47 clips byte-identical to AOM's `avmdec` |
+| **AAC** | all 83 non-USAC ISO/IEC 14496-26 streams within 1 LSB of FFmpeg, checked in CI |
+| **MP3** | bit-exact against FFmpeg; Layers I and II within 1 LSB of the ISO vectors |
+
+| Protection | Evidence |
+|---|---|
+| **Hostile input** | No panics in 50,000 malformed VP9 streams per CI run, 117,120 mutated JPEG decodes or 2,100 mutated PNGs. AAC and MP3 are fuzzed nightly. |
+| **Damaged files** | Over 824 damaged audio files we recover at least as much audio as symphonia on every one, and more on 184. ArtCraft ran an independent check on 434 files ([#125](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/125)); its one shortfall is fixed. |
+| **Memory safety** | Safe Rust on the core path. The H.264 and HEVC cores are `#![forbid(unsafe_code)]`. SIMD kernels are isolated and tested against scalar code, and Miri runs on the AAC and MP3 libraries. |
+| **Supply chain** | `cargo-deny`, `cargo-audit` and `cargo-vet` in CI, with a CycloneDX SBOM per crate. |
+
+Faults reported by users are fixed with a regression test and before-and-after numbers; [#125](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/125) and [#129](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/issues/129) are examples.
 
 ## Architecture
 
