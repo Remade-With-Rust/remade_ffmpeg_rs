@@ -24,12 +24,13 @@
 use std::sync::OnceLock;
 
 use super::fft;
+use super::lanes::{Lanes, Plain};
 use crate::dmath::{self, Det};
 use crate::frame::SFB_LONG;
 use crate::tables;
 
 /// Samples one analysis covers.
-pub const WINDOW: usize = 1024;
+pub const WINDOW: usize = fft::SIZE;
 /// How far before its granule's first sample the analysis starts. The MDCT of a
 /// granule is centred on samples that came in well before it: the filterbank
 /// delays them by 240 and the lapped transform looks back a granule. Fitted;
@@ -373,7 +374,7 @@ pub fn listen(pcm: [&[f32]; 2], channels: usize, sample_rate: u32) -> Granule {
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
         return unsafe { judge_avx2(model, pcm, channels) };
     }
-    judge(model, pcm, channels)
+    judge::<Plain>(model, pcm, channels)
 }
 
 /// [`judge`] compiled for AVX2: the same operations in the same order, eight at a
@@ -384,25 +385,24 @@ pub fn listen(pcm: [&[f32]; 2], channels: usize, sample_rate: u32) -> Granule {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn judge_avx2(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
-    judge(model, pcm, channels)
+    judge::<super::lanes::Avx>(model, pcm, channels)
 }
 
 #[allow(clippy::inline_always)] // see `judge_avx2`
 #[inline(always)]
-fn judge(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
+fn judge<L: Lanes>(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
     // Two real signals in one complex transform, taken apart by symmetry.
-    let mut re = [0f32; WINDOW];
-    let mut im = [0f32; WINDOW];
+    let mut time = [[[0f32; 8]; WINDOW / 8]; 2];
     let window = hann();
-    for (i, w) in window.iter().enumerate() {
-        re[i] = pcm[0][i] * w;
-    }
-    if channels == 2 {
-        for (i, w) in window.iter().enumerate() {
-            im[i] = pcm[1][i] * w;
+    for (time, pcm) in time.iter_mut().zip(pcm).take(channels) {
+        for ((x, &pcm), &w) in time.as_flattened_mut().iter_mut().zip(pcm).zip(window) {
+            *x = pcm * w;
         }
     }
-    fft::fft_inline(&mut re, &mut im);
+    let mut re = [[0f32; 8]; WINDOW / 8];
+    let mut im = [[0f32; 8]; WINDOW / 8];
+    fft::fft_fixed::<L>([&time[0], &time[1]], &mut re, &mut im);
+    let (re, im) = (re.as_flattened(), im.as_flattened());
     // Bins from the end, so that each `k` finds its mirror at `k`.
     let mut mirror = [[0f32; BINS]; 2];
     for k in 0..BINS {
@@ -492,7 +492,7 @@ mod tests {
         ] {
             for (rate, channels) in [(44_100, 2), (8000, 2), (48_000, 1)] {
                 let model = Model::get(rate);
-                let plain = judge(model, [&a, &b], channels);
+                let plain = judge::<Plain>(model, [&a, &b], channels);
                 // SAFETY: gated on AVX2 above.
                 let wide = unsafe { judge_avx2(model, [&a, &b], channels) };
                 let bits = |g: &Granule| -> Vec<u32> {

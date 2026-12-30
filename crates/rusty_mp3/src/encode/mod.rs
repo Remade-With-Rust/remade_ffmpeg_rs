@@ -22,6 +22,7 @@ pub mod bitstream;
 pub mod fft;
 pub mod filterbank;
 pub mod huffman;
+mod lanes;
 pub mod lametag;
 mod masking;
 pub mod mdct;
