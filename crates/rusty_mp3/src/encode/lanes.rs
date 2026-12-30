@@ -14,6 +14,10 @@ pub trait Lanes: Copy {
     fn add(self, o: Self) -> Self;
     fn sub(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
+    /// The greater of each two, `o` if one is NaN.
+    fn max(self, o: Self) -> Self;
+    /// Last value first.
+    fn reversed(self) -> Self;
     /// Rows to columns.
     fn transpose(rows: [Self; 8]) -> [Self; 8];
 }
@@ -56,6 +60,18 @@ impl Lanes for Plain {
             *a *= b;
         }
         self
+    }
+    #[inline(always)]
+    fn max(mut self, o: Self) -> Self {
+        for (a, b) in self.0.iter_mut().zip(o.0) {
+            *a = if *a > b { *a } else { b };
+        }
+        self
+    }
+    #[inline(always)]
+    fn reversed(self) -> Self {
+        let [a, b, c, d, e, f, g, h] = self.0;
+        Self([h, g, f, e, d, c, b, a])
     }
     #[inline(always)]
     fn transpose(rows: [Self; 8]) -> [Self; 8] {
@@ -112,6 +128,20 @@ impl Lanes for Avx {
     fn mul(self, o: Self) -> Self {
         // SAFETY: see the `impl`.
         Self(unsafe { std::arch::x86_64::_mm256_mul_ps(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        // SAFETY: see the `impl`.
+        Self(unsafe { std::arch::x86_64::_mm256_max_ps(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn reversed(self) -> Self {
+        use std::arch::x86_64::{_mm256_permute2f128_ps, _mm256_permute_ps};
+        // SAFETY: see the `impl`.
+        Self(unsafe {
+            let swapped = _mm256_permute2f128_ps::<0x01>(self.0, self.0);
+            _mm256_permute_ps::<0x1B>(swapped)
+        })
     }
     #[inline(always)]
     fn transpose(x: [Self; 8]) -> [Self; 8] {

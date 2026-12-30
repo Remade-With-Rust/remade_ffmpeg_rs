@@ -388,40 +388,75 @@ unsafe fn judge_avx2(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granul
     judge::<super::lanes::Avx>(model, pcm, channels)
 }
 
+fn whole(x: &[f32]) -> &[f32; WINDOW] {
+    x.first_chunk().expect("a window")
+}
+
+/// The power of left, right, mid and side in each bin, of left alone for one
+/// channel, from the transform of left with right as its imaginary part.
+#[allow(clippy::inline_always)] // see `judge_avx2`
+#[inline(always)]
+fn split_powers<L: Lanes>(
+    re: &fft::Eights,
+    im: &fft::Eights,
+    channels: usize,
+    power: &mut [[f32; BINS]; 4],
+) {
+    let (re, im) = (whole(re.as_flattened()), whole(im.as_flattened()));
+    let half = L::all(0.5);
+    for i in 0..=WINDOW / 16 {
+        // Bin `k` and its mirror `WINDOW - k`: the eight from `WINDOW - k - 7` on,
+        // backwards. Bin 0 is its own.
+        let mirror = |x: &[f32; WINDOW]| {
+            if i == 0 {
+                let mut m = [x[0]; 8];
+                m[1..].copy_from_slice(&x[WINDOW - 7..]);
+                m[1..].reverse();
+                L::load(&m)
+            } else {
+                fft::eight::<L>(x, WINDOW - 7 - 8 * i).reversed()
+            }
+        };
+        let (a, b) = (fft::eight::<L>(re, 8 * i), fft::eight::<L>(im, 8 * i));
+        let (c, d) = (mirror(re), mirror(im));
+        // The last eight hold one bin.
+        let mut put = |to: usize, x: L| {
+            if let Some(to) = power[to][8 * i..].first_chunk_mut() {
+                x.store(to);
+            } else {
+                let mut last = [0f32; 8];
+                x.store(&mut last);
+                power[to][BINS - 1] = last[0];
+            }
+        };
+        let (lr, li) = (half.mul(a.add(c)), half.mul(b.sub(d)));
+        let left = lr.mul(lr).add(li.mul(li));
+        put(0, left);
+        if channels == 2 {
+            let (rr, ri) = (half.mul(b.add(d)), half.mul(c.sub(a)));
+            let right = rr.mul(rr).add(ri.mul(ri));
+            put(1, right);
+            let cross = lr.mul(rr).add(li.mul(ri));
+            let mean = half.mul(left.add(right));
+            put(2, mean.add(cross));
+            put(3, mean.sub(cross).max(L::all(0.0)));
+        }
+    }
+}
+
 #[allow(clippy::inline_always)] // see `judge_avx2`
 #[inline(always)]
 fn judge<L: Lanes>(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
     // Two real signals in one complex transform, taken apart by symmetry.
-    let mut time = [[[0f32; 8]; WINDOW / 8]; 2];
-    let window = hann();
-    for (time, pcm) in time.iter_mut().zip(pcm).take(channels) {
-        for ((x, &pcm), &w) in time.as_flattened_mut().iter_mut().zip(pcm).zip(window) {
-            *x = pcm * w;
-        }
-    }
+    let time = [
+        whole(pcm[0]),
+        if channels == 2 { whole(pcm[1]) } else { &[0.0; WINDOW] },
+    ];
     let mut re = [[0f32; 8]; WINDOW / 8];
     let mut im = [[0f32; 8]; WINDOW / 8];
-    fft::fft_fixed::<L>([&time[0], &time[1]], &mut re, &mut im);
-    let (re, im) = (re.as_flattened(), im.as_flattened());
-    // Bins from the end, so that each `k` finds its mirror at `k`.
-    let mut mirror = [[0f32; BINS]; 2];
-    for k in 0..BINS {
-        let m = (WINDOW - k) % WINDOW;
-        mirror[0][k] = re[m];
-        mirror[1][k] = im[m];
-    }
+    fft::fft_fixed::<L>(time, hann(), &mut re, &mut im);
     let mut power = [[0f32; BINS]; 4];
-    let [left, right, mid, side] = &mut power;
-    for k in 0..BINS {
-        let (a, b, c, d) = (re[k], im[k], mirror[0][k], mirror[1][k]);
-        let (lr, li) = (0.5 * (a + c), 0.5 * (b - d));
-        let (rr, ri) = (0.5 * (b + d), 0.5 * (c - a));
-        left[k] = lr * lr + li * li;
-        right[k] = rr * rr + ri * ri;
-        let cross = lr * rr + li * ri;
-        mid[k] = 0.5 * (left[k] + right[k]) + cross;
-        side[k] = (0.5 * (left[k] + right[k]) - cross).max(0.0);
-    }
+    split_powers::<L>(&re, &im, channels, &mut power);
     let hidden = |power: &[f32; BINS], thresholds: &[f32; SFB_LONG]| Hidden {
         thresholds: thresholds.map(|t| t * TO_MDCT),
         entropy: model.entropy(power, thresholds),

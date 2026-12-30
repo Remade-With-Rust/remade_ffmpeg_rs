@@ -219,8 +219,15 @@ fn plain<L: Lanes>(a: Pair<L>, b: Pair<L>) -> (Pair<L>, Pair<L>) {
     ((a.0.add(b.0), a.1.add(b.1)), (a.0.sub(b.0), a.1.sub(b.1)))
 }
 
+/// The eight values from `at` on.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+pub fn eight<L: Lanes>(x: &[f32; SIZE], at: usize) -> L {
+    L::load(x[at..at + 8].first_chunk().expect("eight values"))
+}
+
 /// Values by eights.
-type Eights = [[f32; 8]; SIZE / 8];
+pub type Eights = [[f32; 8]; SIZE / 8];
 
 /// The twiddles of [`Twiddles`] for [`SIZE`], by eights: those of the stage of
 /// length `len` start at `len / 2`. The first three stages have less than eight and
@@ -283,12 +290,17 @@ fn two_stages<L: Lanes, const H: usize>(re: &mut Eights, im: &mut Eights, tw: &F
     }
 }
 
-/// [`fft`] of [`SIZE`] values, for a caller compiled for the lanes `L` to take in. The
+/// [`fft`] of `from * window`, for a caller compiled for the lanes `L` to take in. The
 /// same operations on the same values, but for the products with a twiddle of
 /// exactly 1, which are left out: a result of zero may have the other sign.
 #[allow(clippy::inline_always)] // compiled for its caller's lanes
 #[inline(always)]
-pub fn fft_fixed<L: Lanes>(from: [&Eights; 2], re: &mut Eights, im: &mut Eights) {
+pub fn fft_fixed<L: Lanes>(
+    from: [&[f32; SIZE]; 2],
+    window: &[f32; SIZE],
+    re: &mut Eights,
+    im: &mut Eights,
+) {
     /// Three bits, reversed.
     const FLIP: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
     let tw = Fixed::get();
@@ -299,8 +311,9 @@ pub fn fft_fixed<L: Lanes>(from: [&Eights; 2], re: &mut Eights, im: &mut Eights)
     // are eight blocks, one a lane: no reordering beforehand.
     for q in 0..SIZE / 64 {
         let at = |j: usize| {
-            let i = SIZE / 64 * FLIP[j] + q;
-            (L::load(&from[0][i]), L::load(&from[1][i]))
+            let i = SIZE / 8 * FLIP[j] + 8 * q;
+            let w = eight::<L>(window, i);
+            (eight::<L>(from[0], i).mul(w), eight::<L>(from[1], i).mul(w))
         };
         let (a, b) = plain(at(0), at(1));
         let (c, d) = plain(at(2), at(3));
@@ -457,10 +470,17 @@ mod tests {
                 3 => from[0] = [[-0.0; 8]; SIZE / 8],
                 _ => {}
             }
+            let window: [f32; SIZE] = std::array::from_fn(|i| 1.0 - (i % 7) as f32 / 5.0);
             let (mut re, mut im) = (from[0], from[1]);
+            for x in [&mut re, &mut im] {
+                for (x, w) in x.as_flattened_mut().iter_mut().zip(&window) {
+                    *x *= w;
+                }
+            }
             fft(re.as_flattened_mut(), im.as_flattened_mut());
             let (mut r, mut i) = (from[1], from[0]);
-            fft_fixed::<L>([&from[0], &from[1]], &mut r, &mut i);
+            let from = [0, 1].map(|c| from[c].as_flattened().first_chunk().unwrap());
+            fft_fixed::<L>(from, &window, &mut r, &mut i);
             // `==`: zeros of either sign are alike.
             assert!(re == r && im == i, "{round}");
         }
