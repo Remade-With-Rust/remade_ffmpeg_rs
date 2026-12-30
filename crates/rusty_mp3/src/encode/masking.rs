@@ -44,6 +44,8 @@ const DZ: f64 = 0.25;
 const MOST_BANDS: usize = 128;
 /// The exponent excitations are added with.
 const ADD: f32 = 0.4;
+/// Decibels in a factor of two.
+const OCTAVE: f32 = 10.0 * std::f32::consts::LOG10_2;
 /// The level of a full-scale sine, dB SPL.
 const FULL_SCALE_DB: f32 = 96.0;
 /// The power spectrum's value for that sine.
@@ -63,24 +65,29 @@ pub struct Hidden {
     pub entropy: f32,
 }
 
-struct Band {
-    /// The bins its edges fall in, and how far into them.
-    edges: [(usize, f64); 2],
-    /// `24 + 230 / f` of the upward slope, dB per Bark.
-    slope: f32,
-    quiet: f32,
-    /// First and last bin of the stretch its flatness is taken over.
-    around: (usize, usize),
-    /// One over the bins in that stretch.
-    narrow: f64,
-    /// Least offset, dB.
-    least: f32,
-}
-
+/// Bark bands and where the bins and scalefactor bands lie in them, one array for
+/// each quantity so that eight bands are read at once. Entries past `count` are 0.
 struct Model {
-    bands: Vec<Band>,
-    /// Per scalefactor band, its masking bands with their share of one MDCT line.
-    lines: Vec<Vec<(usize, f32)>>,
+    count: usize,
+    /// The bin each band edge falls in, and how far into it.
+    edge: [u16; MOST_BANDS + 1],
+    into: [f64; MOST_BANDS + 1],
+    /// `24 + 230 / f` of the upward slope, dB per Bark.
+    slope: [f32; MOST_BANDS],
+    quiet: [f32; MOST_BANDS],
+    /// First bin of the stretch a band's flatness is taken over, and the one past
+    /// its last.
+    around: [[u16; 2]; MOST_BANDS],
+    /// One over the bins in that stretch.
+    narrow: [f64; MOST_BANDS],
+    /// Least offset, dB.
+    least: [f32; MOST_BANDS],
+    /// What a level tone in every band above adds up to in a band.
+    flat_above: [f32; MOST_BANDS],
+    /// The share of one MDCT line in a band.
+    share: [f32; MOST_BANDS],
+    /// Per scalefactor band, its first and last Bark band.
+    within: [[u16; 2]; SFB_LONG],
     /// Per scalefactor band, its bins.
     bins: [(usize, usize); SFB_LONG],
     width: [f32; SFB_LONG],
@@ -108,8 +115,11 @@ pub fn log2(x: f32) -> f32 {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn exp2(x: f32) -> f32 {
-    let x = x.clamp(-126.0, 126.0);
-    let whole = (x + 126.5) as i32 - 126;
+    let x = if x > -126.0 { x } else { -126.0 };
+    let x = if x < 126.0 { x } else { 126.0 };
+    // SAFETY: `x` is within -126 and 126, and not NaN, which the first comparison
+    // turns into -126. `as` would check for both again, in every lane.
+    let whole = unsafe { (x + 126.5).to_int_unchecked::<i32>() } - 126;
     let f = (x - whole as f32) * std::f32::consts::LN_2;
     let power =
         1.0 + f * (1.0 + f * (0.5 + f * (1.0 / 6.0 + f * (1.0 / 24.0 + f * (1.0 / 120.0)))));
@@ -154,51 +164,62 @@ impl Model {
             let at = (hz / bin + 0.5).min(BINS as f64 - 1e-6);
             (at as usize, at.fract())
         };
-        let bands = (0..count)
-            .map(|i| {
-                let z = (i as f64 + 0.5) * DZ;
-                let hz = hertz(z);
-                let khz = (hz / 1000.0).max(0.2);
-                let quiet = 3.64 * khz.dpowf(-0.8) - 6.5 * (-0.6 * (khz - 3.3).dpowf(2.0)).dexp()
-                    + 1e-3 * khz.dpowf(4.0);
-                let first = place(edge(i.saturating_sub(2))).0;
-                let last = place(edge((i + 3).min(count))).0;
-                let last = last.max(first + 4).min(BINS - 1);
-                Band {
-                    edges: [place(edge(i)), place(edge(i + 1))],
-                    slope: (24.0 + 230.0 / hz) as f32,
-                    quiet: (f64::from(FULL_SCALE)
-                        * 10f64.dpowf((quiet.min(90.0) - f64::from(FULL_SCALE_DB)) / 10.0))
-                        as f32,
-                    around: (first.min(last - 4), last),
-                    narrow: 1.0 / (last + 1 - first.min(last - 4)) as f64,
-                    least: (LOW_OFFSET
-                        * ((LOW_OFFSET_END - z) / (LOW_OFFSET_END - 2.0)).clamp(0.0, 1.0))
-                        as f32,
-                }
-            })
-            .collect();
+        let mut model = Self {
+            count,
+            edge: [0; MOST_BANDS + 1],
+            into: [0.0; MOST_BANDS + 1],
+            slope: [0.0; MOST_BANDS],
+            quiet: [0.0; MOST_BANDS],
+            around: [[0; 2]; MOST_BANDS],
+            narrow: [0.0; MOST_BANDS],
+            least: [0.0; MOST_BANDS],
+            flat_above: [0.0; MOST_BANDS],
+            share: [0.0; MOST_BANDS],
+            within: [[0; 2]; SFB_LONG],
+            bins: [(0, 0); SFB_LONG],
+            width: [0.0; SFB_LONG],
+        };
+        for i in 0..=count {
+            let (bin, into) = place(edge(i));
+            model.edge[i] = bin as u16;
+            model.into[i] = into;
+        }
+        for i in 0..count {
+            let z = (i as f64 + 0.5) * DZ;
+            let hz = hertz(z);
+            let khz = (hz / 1000.0).max(0.2);
+            let quiet = 3.64 * khz.dpowf(-0.8) - 6.5 * (-0.6 * (khz - 3.3).dpowf(2.0)).dexp()
+                + 1e-3 * khz.dpowf(4.0);
+            let first = place(edge(i.saturating_sub(2))).0;
+            let last = place(edge((i + 3).min(count))).0;
+            let last = last.max(first + 4).min(BINS - 1);
+            let first = first.min(last - 4);
+            model.slope[i] = (24.0 + 230.0 / hz) as f32;
+            model.quiet[i] = (f64::from(FULL_SCALE)
+                * 10f64.dpowf((quiet.min(90.0) - f64::from(FULL_SCALE_DB)) / 10.0))
+                as f32;
+            model.around[i] = [first as u16, last as u16 + 1];
+            model.narrow[i] = 1.0 / (last + 1 - first) as f64;
+            model.least[i] = (LOW_OFFSET
+                * ((LOW_OFFSET_END - z) / (LOW_OFFSET_END - 2.0)).clamp(0.0, 1.0))
+                as f32;
+            model.share[i] = (line / (edge(i + 1) - edge(i))) as f32;
+        }
+        let mut above = 0f32;
+        for flat in model.flat_above[..count].iter_mut().rev() {
+            *flat = above;
+            above = (above + 1.0) * down();
+        }
         let off = tables::sfb_long_offsets(sample_rate);
-        let lines = (0..SFB_LONG)
-            .map(|b| {
-                let at =
-                    |n: u16| ((bark((f64::from(n) + 0.5) * line) / DZ) as usize).min(count - 1);
-                (at(off[b])..=at(off[b + 1] - 1))
-                    .map(|i| (i, (line / (edge(i + 1) - edge(i))) as f32))
-                    .collect()
-            })
-            .collect();
-        let bins = std::array::from_fn(|b| {
+        for b in 0..SFB_LONG {
+            let at = |n: u16| ((bark((f64::from(n) + 0.5) * line) / DZ) as usize).min(count - 1);
+            model.within[b] = [at(off[b]) as u16, at(off[b + 1] - 1) as u16];
             let lo = (usize::from(off[b]) * 512 / 576).max(1);
             let hi = (usize::from(off[b + 1]) * 512).div_ceil(576).min(512);
-            (lo, hi.max(lo + 1))
-        });
-        Self {
-            bands,
-            lines,
-            bins,
-            width: std::array::from_fn(|b| f32::from(off[b + 1] - off[b])),
+            model.bins[b] = (lo, hi.max(lo + 1));
+            model.width[b] = f32::from(off[b + 1] - off[b]);
         }
+        model
     }
 
     /// The model for a sample rate, one per MPEG rate for the life of the
@@ -220,11 +241,11 @@ impl Model {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn thresholds(&self, power: &[f32; BINS]) -> [f32; SFB_LONG] {
-        /// Decibels in a factor of two.
-        const OCTAVE: f32 = 10.0 * std::f32::consts::LOG10_2;
         /// Excitation this far down adds nothing that counts.
         const FAINT: f32 = 1e-2;
-        let n = self.bands.len();
+        // Whole eights of bands: what is past the last is worked out and not used.
+        let n = self.count;
+        let whole = n.next_multiple_of(8).min(MOST_BANDS);
         // Sums up to each bin, for the flatness of any stretch.
         let mut logs = [0f32; BINS];
         for (l, &p) in logs.iter_mut().zip(power) {
@@ -236,21 +257,31 @@ impl Model {
             sum = [sum[0] + f64::from(p), sum[1] + f64::from(l)];
             *to = sum;
         }
-        // Per band: what it has, and around it the mean and the mean logarithm.
+        // The sum up to each edge; then, per band, what it has, and around it the mean
+        // and the mean logarithm.
+        let mut upto = [0f64; MOST_BANDS + 1];
+        for ((to, &k), &into) in upto.iter_mut().zip(&self.edge).zip(&self.into).take(n + 1) {
+            let k = usize::from(k);
+            *to = sums[k][0] + into * f64::from(power[k]);
+        }
+        let mut around = [[0f64; MOST_BANDS]; 2];
+        for (i, &[a, b]) in self.around[..n].iter().enumerate() {
+            let (a, b) = (sums[usize::from(a)], sums[usize::from(b)]);
+            around[0][i] = b[0] - a[0];
+            around[1][i] = b[1] - a[1];
+        }
         let mut octaves = [0f32; MOST_BANDS];
         let mut means = [0f32; MOST_BANDS];
         let mut mean_logs = [0f32; MOST_BANDS];
-        for (i, band) in self.bands.iter().enumerate() {
-            let upto = |(k, part): (usize, f64)| sums[k][0] + part * f64::from(power[k]);
-            octaves[i] = (upto(band.edges[1]) - upto(band.edges[0])).max(0.0) as f32 + 1e-9;
-            let (a, b) = band.around;
-            means[i] = ((sums[b + 1][0] - sums[a][0]) * band.narrow) as f32 + 1e-9;
-            mean_logs[i] = ((sums[b + 1][1] - sums[a][1]) * band.narrow) as f32;
+        for i in 0..whole {
+            octaves[i] = (upto[i + 1] - upto[i]).max(0.0) as f32 + 1e-9;
+            means[i] = (around[0][i] * self.narrow[i]) as f32 + 1e-9;
+            mean_logs[i] = (around[1][i] * self.narrow[i]) as f32;
         }
-        for x in &mut octaves[..n] {
+        for x in &mut octaves[..whole] {
             *x = log2(*x);
         }
-        for x in &mut means[..n] {
+        for x in &mut means[..whole] {
             *x = log2(*x);
         }
         // The exponents of what each sends out and of its upward slope, a masking
@@ -258,79 +289,85 @@ impl Model {
         let mut source = [0f32; MOST_BANDS];
         let mut up = [0f32; MOST_BANDS];
         let full_scale = dmath::log2f(FULL_SCALE);
-        for (i, band) in self.bands.iter().enumerate() {
+        for i in 0..whole {
             let flatness = OCTAVE * (mean_logs[i] - means[i]);
             let tonal = (flatness * (-1.0 / 30.0)).clamp(0.0, 1.0);
-            let offset = (tonal * 14.5 + (1.0 - tonal) * 5.5).max(band.least);
+            let offset = (tonal * 14.5 + (1.0 - tonal) * 5.5).max(self.least[i]);
             let level = OCTAVE * (octaves[i] - full_scale) + FULL_SCALE_DB;
-            let slope = (band.slope - 0.2 * level).max(4.0);
+            let slope = (self.slope[i] - 0.2 * level).max(4.0);
             source[i] = (octaves[i] - offset * (1.0 / OCTAVE)) * ADD;
             up[i] = -slope * (DZ as f32 * ADD / OCTAVE);
         }
-        let (source, up) = (&mut source[..n], &mut up[..n]);
-        for x in &mut *source {
+        for x in &mut source[..whole] {
             *x = exp2(*x);
         }
-        for x in &mut *up {
+        for x in &mut up[..whole] {
             *x = exp2(*x);
         }
         // Upwards every band has a slope of its own. One distance for all bands, then
         // the next: going band by band, each would read what the one before has just
         // written, half from one store and half from another, and wait for both.
-        let mut heard = [0f32; MOST_BANDS];
-        let mut flat = [0f32; MOST_BANDS];
+        let mut heard = [0f32; MOST_BANDS + 8];
+        let mut flat = [0f32; MOST_BANDS + 8];
         let mut left = [1f32; MOST_BANDS];
-        let (heard, flat) = (&mut heard[..n], &mut flat[..n]);
         for far in 0..n {
             let reach = n - far;
-            for ((h, f), ((l, s), u)) in heard[far..].iter_mut().zip(&mut flat[far..]).zip(
-                left[..reach]
-                    .iter_mut()
-                    .zip(&source[..reach])
-                    .zip(&up[..reach]),
-            ) {
-                *h += s * *l;
-                *f += *l;
-                *l *= u;
+            let eights = reach.div_ceil(8);
+            for ((((h, f), l), s), u) in heard[far..]
+                .chunks_exact_mut(8)
+                .zip(flat[far..].chunks_exact_mut(8))
+                .zip(left.chunks_exact_mut(8))
+                .zip(source.chunks_exact(8))
+                .zip(up.chunks_exact(8))
+                .take(eights)
+            {
+                for i in 0..8 {
+                    h[i] += s[i] * l[i];
+                    f[i] += l[i];
+                    l[i] *= u[i];
+                }
             }
             // Looking costs as much as a step does.
             if far % 4 != 3 {
                 continue;
             }
-            let most = left[..reach]
-                .iter()
-                .fold(0f32, |a, &l| if l > a { l } else { a });
-            if most < FAINT {
+            // Bands whose reach has run out do not count.
+            left[reach..].fill(0.0);
+            let mut most = [0f32; 8];
+            for l in left.chunks_exact(8).take(eights) {
+                for (most, &l) in most.iter_mut().zip(l) {
+                    *most = if l > *most { l } else { *most };
+                }
+            }
+            if most.iter().all(|&m| m < FAINT) {
                 break;
             }
         }
         // Downwards they share one, so what is heard of all above is a factor of
         // what is heard one band up.
-        let down = exp2(-27.0 * DZ as f32 * ADD / OCTAVE);
-        let (mut from_above, mut flat_above) = (0f32, 0f32);
-        for i in (0..n).rev() {
-            heard[i] += from_above;
-            flat[i] += flat_above;
-            from_above = (from_above + source[i]) * down;
-            flat_above = (flat_above + 1.0) * down;
+        let down = down();
+        let mut from_above = 0f32;
+        for (h, &s) in heard[..n].iter_mut().zip(&source[..n]).rev() {
+            *h += from_above;
+            from_above = (from_above + s) * down;
         }
         let mut masked = [0f32; MOST_BANDS];
-        let masked = &mut masked[..n];
-        for (m, (h, f)) in masked.iter_mut().zip(heard.iter().zip(flat.iter())) {
-            *m = exp2(log2(h / f) / ADD);
-        }
-        for (m, band) in masked.iter_mut().zip(&self.bands) {
-            *m = m.max(band.quiet);
+        for i in 0..whole {
+            let flat = flat[i] + self.flat_above[i];
+            // Past the last band there is nothing: 0 / 0.
+            masked[i] = exp2(log2(heard[i] / flat) / ADD).max(self.quiet[i]) * self.share[i];
         }
         // Noise is spread evenly over a band's lines, so its least masked part
         // decides.
-        std::array::from_fn(|b| {
-            let least = self.lines[b]
-                .iter()
-                .map(|&(i, share)| masked[i] * share)
-                .fold(f32::MAX, f32::min);
-            least * self.width[b]
-        })
+        let mut out = [0f32; SFB_LONG];
+        for ((out, &[first, last]), &width) in out.iter_mut().zip(&self.within).zip(&self.width) {
+            let mut least = f32::MAX;
+            for &m in &masked[usize::from(first)..=usize::from(last)] {
+                least = if m < least { m } else { least };
+            }
+            *out = least * width;
+        }
+        out
     }
 
     /// Bits the bands need to bring `power` down to `thresholds`, roughly.
@@ -347,6 +384,11 @@ impl Model {
             })
             .sum()
     }
+}
+
+/// How much of what a band sends out is left one band further down.
+fn down() -> f32 {
+    exp2(-27.0 * DZ as f32 * ADD / OCTAVE)
 }
 
 fn hann() -> &'static [f32; WINDOW] {
