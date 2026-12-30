@@ -14,8 +14,9 @@ are in [`docs/history.md`](docs/history.md).
 - **`Mp3Decoder::with_keep_timing`**: a damaged stream keeps its timeline. Every frame
   the stream takes gives its own length of audio, as silence when it cannot be
   decoded, so the audio after a damaged frame stays where it was. `Mp3Decoder::health`
-  reports how many frames were real and how many concealed. The default decode is
-  unchanged.
+  reports how many frames were real and how many concealed. A frame whose damaged
+  header claims too long a length ends where the next good frame starts. The default
+  decode is unchanged. From ishubham21 (#388).
 
 ## [1.8.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.0...rusty_mp3-v1.8.1) - 2026-12-24
 

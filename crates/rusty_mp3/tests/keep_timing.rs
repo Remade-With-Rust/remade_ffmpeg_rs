@@ -33,6 +33,10 @@ fn keep(bytes: &[u8]) -> (Vec<DecodedAudio>, DecodeHealth) {
     frames_of(Mp3Decoder::new().with_keep_timing(true), &[bytes])
 }
 
+fn counts(h: DecodeHealth) -> (u64, u64) {
+    (h.real_frames, h.concealed_frames)
+}
+
 fn samples(frames: &[DecodedAudio]) -> usize {
     frames
         .iter()
@@ -141,13 +145,7 @@ fn an_intact_stream_decodes_the_same_either_way() {
     assert_eq!(dropped.len(), starts.len());
     assert_eq!(fnv1a(&dropped), fnv1a(&kept));
     assert_eq!(dh, kh);
-    assert_eq!(
-        kh,
-        DecodeHealth {
-            real_frames: starts.len() as u64,
-            concealed_frames: 0
-        }
-    );
+    assert_eq!(counts(kh), (starts.len() as u64, 0));
 }
 
 /// The crate's wasm fixture, and where each frame starts: after its `ID3v2`
@@ -204,13 +202,7 @@ fn bit_flipped_fixture_is_pinned() {
     let hurt = bit_flipped(&mp3, &starts);
     let (kept, kh) = keep(&hurt);
     assert_eq!(kept.len(), starts.len());
-    assert_eq!(
-        kh,
-        DecodeHealth {
-            real_frames: starts.len() as u64 - 1,
-            concealed_frames: 1
-        }
-    );
+    assert_eq!(counts(kh), (starts.len() as u64 - 1, 1));
     assert_eq!(fnv1a(&kept), 0x8f16_2bf0_4d65_1384, "{:#x}", fnv1a(&kept));
 }
 
@@ -229,13 +221,7 @@ fn bodies_of_nothing_but_0xff_are_silence_and_no_real_frame() {
     assert_eq!(kept.len(), starts.len());
     assert_eq!(samples(&kept), starts.len() * SPF);
     assert!(kept.iter().all(silent));
-    assert_eq!(
-        kh,
-        DecodeHealth {
-            real_frames: 0,
-            concealed_frames: starts.len() as u64
-        }
-    );
+    assert_eq!(counts(kh), (0, starts.len() as u64));
 }
 
 #[test]
@@ -269,6 +255,76 @@ fn a_truncated_last_frame_keeps_its_place() {
     assert_eq!(dec.health(), kh);
 }
 
+/// Cut before its side information ends, the last frame holds no audio of its
+/// own: it keeps its place, and is not counted as real.
+#[test]
+fn a_last_frame_without_its_side_information_is_not_real() {
+    let (mp3, starts) = layer3_stream();
+    let last = *starts.last().unwrap();
+    let n = starts.len() as u64;
+    let side_info = 4 + 32; // MPEG-1 stereo, no CRC
+    for (left, want) in [
+        (4, (n - 1, 1)),
+        (20, (n - 1, 1)),
+        (side_info - 1, (n - 1, 1)),
+        (side_info, (n, 0)),
+    ] {
+        let (kept, kh) = keep(&mp3[..last + left]);
+        assert_eq!(kept.len(), starts.len(), "{left} bytes left");
+        assert_eq!(counts(kh), want, "{left} bytes left");
+    }
+}
+
+/// A damaged bitrate field makes a frame claim another length. Too long a one
+/// must not swallow the good frames after it, wherever in the stream it is.
+#[test]
+fn a_damaged_bitrate_field_moves_nothing() {
+    let (mp3, starts) = layer3_stream();
+    let clean = fnv1a(&decode(&mp3).0);
+    let size = |b: &[u8], at: usize| {
+        FrameHeader::parse([b[at], b[at + 1], b[at + 2], b[at + 3]])
+            .unwrap()
+            .frame_size()
+    };
+    for k in [10, 40, starts.len() - 4, starts.len() - 2] {
+        let at = starts[k];
+        for index in 1..=14u8 {
+            let mut hurt = mp3.clone();
+            hurt[at + 2] = hurt[at + 2] & 0x0F | index << 4;
+            if k == starts.len() - 2 && size(&hurt, at) < size(&mp3, at) {
+                // Bytes are left over before the last frame, so it is found by
+                // searching, and nothing after it can vouch for it.
+                continue;
+            }
+            let (kept, kh) = keep(&hurt);
+            let what = format!("frame {k}, bitrate index {index}");
+            assert_eq!(kept.len(), starts.len(), "{what}");
+            assert_eq!(samples(&kept), starts.len() * SPF, "{what}");
+            assert_eq!(kh.real_frames + kh.concealed_frames, starts.len() as u64);
+            if size(&hurt, at) >= size(&mp3, at) {
+                // Its own data is all there, so nothing at all is lost.
+                assert_eq!(fnv1a(&kept), clean, "{what}");
+            }
+            let chunks: Vec<&[u8]> = hurt.chunks(97).collect();
+            let (streamed, sh) = frames_of(Mp3Decoder::new().with_keep_timing(true), &chunks);
+            assert_eq!(fnv1a(&streamed), fnv1a(&kept), "{what}, in chunks");
+            assert_eq!(sh, kh, "{what}, in chunks");
+        }
+    }
+}
+
+/// Bytes lost from inside a frame bring the next one closer: the hurt frame
+/// ends where that one starts.
+#[test]
+fn bytes_lost_inside_a_frame_move_nothing() {
+    let (mp3, starts) = layer3_stream();
+    let at = starts[30] + 100;
+    let hurt = [&mp3[..at], &mp3[at + 200..]].concat();
+    let (kept, _) = keep(&hurt);
+    assert_eq!(kept.len(), starts.len());
+    assert_eq!(samples(&kept), starts.len() * SPF);
+}
+
 #[test]
 fn garbage_between_frames_moves_nothing() {
     let (mp3, starts) = layer3_stream();
@@ -281,13 +337,7 @@ fn garbage_between_frames_moves_nothing() {
     assert_eq!(kept.len(), starts.len());
     assert_eq!(samples(&kept), starts.len() * SPF);
     assert_eq!(fnv1a(&kept), fnv1a(&decode(&mp3).0));
-    assert_eq!(
-        kh,
-        DecodeHealth {
-            real_frames: starts.len() as u64,
-            concealed_frames: 0
-        }
-    );
+    assert_eq!(counts(kh), (starts.len() as u64, 0));
 }
 
 #[test]
@@ -308,11 +358,5 @@ fn refused_layer1_frames_give_silence_of_their_length() {
     let (kept, kh) = keep(&file);
     assert_eq!(samples(&kept), 4 * 384);
     assert!(kept.iter().all(silent));
-    assert_eq!(
-        kh,
-        DecodeHealth {
-            real_frames: 1,
-            concealed_frames: 3
-        }
-    );
+    assert_eq!(counts(kh), (1, 3));
 }
