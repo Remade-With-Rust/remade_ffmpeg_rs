@@ -180,6 +180,27 @@ struct Concealed {
     /// A frame of real audio has been emitted.
     real: bool,
     held: VecDeque<DecodedAudio>,
+    /// [`Mp3Decoder::with_keep_timing`]: nothing is held or dropped.
+    keep_timing: bool,
+    health: DecodeHealth,
+}
+
+/// What an [`Mp3Decoder`] has emitted so far ([`Mp3Decoder::health`]).
+///
+/// A frame counts once it is queued for
+/// [`next_frame`](Mp3Decoder::next_frame). `concealed_frames` are the frames
+/// of silence standing in for audio that could not be decoded: Layer III
+/// frames whose main data lies in a bit reservoir the decoder never saw
+/// ([`Mp3Decode::last_frame_concealed`]) and, with
+/// [`with_keep_timing`](Mp3Decoder::with_keep_timing), refused frames. A
+/// stream with `real_frames == 0` gave no audio at all.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeHealth {
+    /// Frames decoded from the stream's own data.
+    pub real_frames: u64,
+    /// Frames of silence in place of audio that could not be decoded.
+    pub concealed_frames: u64,
 }
 
 /// See [`Concealed`]: 511 / 57 < 9 frames, with margin.
@@ -189,18 +210,41 @@ impl Concealed {
     /// Queue `frame` on `queue` -- or hold it, when it is wholly concealed and
     /// no real audio has come yet. A real frame releases what is held first.
     fn emit(&mut self, queue: &mut VecDeque<DecodedAudio>, frame: DecodedAudio, concealed: bool) {
-        if concealed && !self.real {
+        if concealed && !self.real && !self.keep_timing {
             if self.held.len() == MAX_HELD {
                 self.held.pop_front();
             }
             self.held.push_back(frame);
             return;
         }
-        if !concealed {
+        if concealed {
+            self.health.concealed_frames += 1;
+        } else {
             self.real = true;
+            self.health.real_frames += 1;
+            self.health.concealed_frames += self.held.len() as u64;
             queue.append(&mut self.held);
         }
         queue.push_back(frame);
+    }
+
+    /// With `keep_timing`, a frame of silence where a refused frame was.
+    fn refused(
+        &mut self,
+        queue: &mut VecDeque<DecodedAudio>,
+        sample_rate: u32,
+        channels: usize,
+        samples_per_frame: usize,
+    ) {
+        if !self.keep_timing {
+            return;
+        }
+        let frame = DecodedAudio {
+            sample_rate,
+            channels: channels as u16,
+            samples: vec![0.0; samples_per_frame * channels],
+        };
+        self.emit(queue, frame, true);
     }
 }
 
@@ -388,6 +432,33 @@ fn layer3_walk(
     Some(true)
 }
 
+/// Where the Layer III frame `h` at `pos`, which continues its stream but is
+/// not followed by it at its claimed `size`, really ends: the length up to the
+/// first frame of the same stream inside it that the stream after it vouches
+/// for. A damaged bitrate field claims too long a frame, and so does a frame
+/// that lost bytes; taken whole, it would swallow the good frames after it.
+/// `size` itself when there is none. `None`: undecidable until more input
+/// arrives.
+fn frame_inside(buf: &[u8], pos: usize, h: &FrameHeader, size: usize, eof: bool) -> Option<usize> {
+    let main_start = 4 + if h.crc_protected { 2 } else { 0 } + h.side_info_len();
+    for len in main_start..size {
+        let at = pos + len;
+        let Some(n) = buf.get(at..).and_then(|b| next_layer3(h, b)) else {
+            continue;
+        };
+        if at + n.frame_size() > buf.len() {
+            if eof {
+                continue;
+            }
+            return None;
+        }
+        if layer3_vouched(buf, at, &n, n.frame_size(), eof, Place::Continuing)? {
+            return Some(len);
+        }
+    }
+    Some(size)
+}
+
 /// [`layer3_vouched`] for a Layer I/II frame found by searching (the first
 /// one, or after damage or junk), as `rff-format-mp3` frames it: up to
 /// [`MAX_SYNC_MATCHES`] headers of its stream after it, each where the frame
@@ -526,6 +597,56 @@ impl Mp3Decoder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep the stream's timeline when frames are damaged: every frame the
+    /// stream takes gives exactly its own length of audio. By default a frame
+    /// that cannot be decoded (invalid side information, a decode beyond
+    /// [`MAX_OUTPUT_AMPLITUDE`], a forbidden Layer I/II allocation) is
+    /// dropped, and so is silence for missing main data before the first
+    /// frame of real audio (see [`Mp3Decode::last_frame_concealed`]), which
+    /// shortens the output and moves all later audio earlier. With
+    /// `keep_timing`:
+    ///
+    /// * a refused frame gives silence of its own length and channel count;
+    /// * a frame whose header sits where the previous frame of its stream
+    ///   ended is taken, even when what follows it does not continue the
+    ///   stream (garbage, or a damaged header), and a Layer I/II frame after
+    ///   a refused one is not searched for afresh;
+    /// * when nothing continues the stream where a Layer III frame claims to
+    ///   end, but a frame inside it does, it ends there: its header is
+    ///   damaged, or bytes of it are lost;
+    /// * silence for missing main data is emitted where it falls, however
+    ///   long it runs, even when no real audio follows;
+    /// * at [`flush`](Self::flush), a last Layer III frame cut short by the
+    ///   end of the data, which continues the stream, is decoded with its
+    ///   missing bytes read as zeros (silence if it is refused). Cut before
+    ///   its side information ends, it counts as concealed.
+    ///
+    /// Bytes that are not a frame are still skipped and give no audio. The
+    /// bit reservoir is kept across a refused frame either way, so the frames
+    /// after it decode the same. Check [`health`](Self::health) to refuse a
+    /// stream that gave no real audio. Off by default. Call it before the
+    /// first push.
+    ///
+    /// ```
+    /// use rusty_mp3::Mp3Decoder;
+    ///
+    /// let mut dec = Mp3Decoder::new().with_keep_timing(true);
+    /// dec.push(&[0xFF; 64]);
+    /// dec.flush();
+    /// assert_eq!(dec.health().real_frames, 0);
+    /// ```
+    #[must_use]
+    pub fn with_keep_timing(mut self, keep_timing: bool) -> Self {
+        self.concealed.keep_timing = keep_timing;
+        self
+    }
+
+    /// How many frames of real and of concealed audio have been emitted.
+    #[must_use]
+    pub fn health(&self) -> DecodeHealth {
+        self.concealed.health
     }
 
     /// Feed more compressed bytes; any whole frames they complete are decoded
@@ -742,13 +863,21 @@ impl Mp3Decoder {
             // real frames.
             return Step::Skip;
         }
+        if refused {
+            self.concealed.refused(
+                &mut self.queue,
+                h.sample_rate,
+                h.channels(),
+                h.samples_per_frame(),
+            );
+        }
         if h.is_free_format() {
             self.free_size = Some(size - h.padding_bytes());
         }
         // A refused frame that sat where the stream put it is damage: its
         // bytes are consumed, and -- as minimp3 searches for sync afresh -- the
         // header after it must prove itself again.
-        self.contiguous = !refused;
+        self.contiguous = !refused || self.concealed.keep_timing;
         self.last_layer = match h.layer {
             layer12::Layer::I => 1,
             layer12::Layer::II => 2,
@@ -819,14 +948,11 @@ impl Mp3Decoder {
                 self.contiguous = false;
                 continue;
             };
-            let frame_size = header.frame_size();
+            let mut frame_size = header.frame_size();
             if frame_size < 4 {
                 pos += 1;
                 self.contiguous = false;
                 continue;
-            }
-            if pos + frame_size > self.buf.len() {
-                break; // incomplete frame — wait for more data
             }
             // The stream must vouch for the frame (`layer3_vouched`), exactly
             // as `rff-format-mp3` frames it: a header on its own is not one.
@@ -843,7 +969,30 @@ impl Mp3Decoder {
             } else {
                 Place::Searched
             };
-            match layer3_vouched(&self.buf, pos, &header, frame_size, self.eof, place) {
+            let keep = place == Place::Continuing && self.concealed.keep_timing;
+            let whole = pos + frame_size <= self.buf.len();
+            if !(whole || keep && self.eof) {
+                break; // incomplete frame — wait for more data
+            }
+            let mut vouched = if whole {
+                layer3_vouched(&self.buf, pos, &header, frame_size, self.eof, place)
+            } else {
+                Some(false)
+            };
+            if keep && vouched == Some(false) {
+                // Damage. The frame keeps its place whatever follows it, but
+                // must not take good frames with it (`frame_inside`).
+                vouched = match frame_inside(&self.buf, pos, &header, frame_size, self.eof) {
+                    Some(size) if whole || size < frame_size => {
+                        frame_size = size;
+                        Some(true)
+                    }
+                    // Undecidable yet, or cut short by the end of the data
+                    // (then `decode_cut_frame` takes it).
+                    _ => None,
+                };
+            }
+            match vouched {
                 None => break,
                 Some(false) => {
                     pos += 1;
@@ -881,17 +1030,16 @@ impl Mp3Decoder {
             let side_info = &self.buf[si_start..main_start];
             let main_data = &self.buf[main_start..pos + frame_size];
 
-            if self.dry_run.is_some() {
-                // Sync decisions only: the frame is taken either way.
-            } else if let Ok(pcm) = self.state.decode_frame(&header, side_info, main_data) {
-                let channels = header.channel_mode.channels().max(1);
-                let frame = DecodedAudio {
-                    sample_rate: header.sample_rate,
-                    channels: channels as u16,
-                    samples: pcm,
-                };
-                let concealed = self.state.last_frame_concealed();
-                self.concealed.emit(&mut self.queue, frame, concealed);
+            if self.dry_run.is_none() {
+                Self::decode_layer3(
+                    &mut self.state,
+                    &mut self.concealed,
+                    &mut self.queue,
+                    &header,
+                    side_info,
+                    main_data,
+                    false,
+                );
             }
             pos += frame_size;
             self.contiguous = true;
@@ -902,6 +1050,83 @@ impl Mp3Decoder {
             self.started = true;
         }
         self.buf.drain(0..pos);
+        if self.eof && self.concealed.keep_timing && self.dry_run.is_none() {
+            self.decode_cut_frame();
+        }
+    }
+
+    /// Decode one Layer III frame and queue its audio; a refused frame is
+    /// dropped, or with `keep_timing` gives silence. `lost`: count the frame as
+    /// concealed whatever it decodes to.
+    fn decode_layer3(
+        state: &mut Mp3Decode,
+        concealed: &mut Concealed,
+        queue: &mut VecDeque<DecodedAudio>,
+        header: &FrameHeader,
+        side_info: &[u8],
+        main_data: &[u8],
+        lost: bool,
+    ) {
+        let channels = header.channel_mode.channels().max(1);
+        match state.decode_frame(header, side_info, main_data) {
+            Ok(pcm) => {
+                let frame = DecodedAudio {
+                    sample_rate: header.sample_rate,
+                    channels: channels as u16,
+                    samples: pcm,
+                };
+                let hidden = lost || state.last_frame_concealed();
+                concealed.emit(queue, frame, hidden);
+            }
+            Err(_) => concealed.refused(
+                queue,
+                header.sample_rate,
+                channels,
+                header.version.samples_per_frame(),
+            ),
+        }
+    }
+
+    /// With `keep_timing`, at the end of the data: the Layer III frame left
+    /// in `buf`, cut short, when it sits where the previous frame of its
+    /// stream ended. Its missing bytes read as zeros. Without whole side
+    /// information none of its audio can be decoded: it is then concealed as a
+    /// frame whose main data is missing is, by an empty spectrum.
+    fn decode_cut_frame(&mut self) {
+        let Some(&hb) = self.buf.first_chunk::<4>() else {
+            return;
+        };
+        let Ok(header) = FrameHeader::parse(hb) else {
+            return;
+        };
+        let size = header.frame_size();
+        let continuing = self.contiguous
+            && self.last_layer == 3
+            && self.l3_stream == Some((header.version, header.sample_rate));
+        if !continuing || size <= self.buf.len() {
+            return;
+        }
+        let mut frame = std::mem::take(&mut self.buf);
+        let si_start = 4 + if header.crc_protected { 2 } else { 0 };
+        let main_start = si_start + header.side_info_len();
+        if main_start > size {
+            return;
+        }
+        let lost = frame.len() < main_start;
+        if lost {
+            frame.truncate(4);
+        }
+        frame.resize(size, 0);
+        Self::decode_layer3(
+            &mut self.state,
+            &mut self.concealed,
+            &mut self.queue,
+            &header,
+            &frame[si_start..main_start],
+            &frame[main_start..],
+            lost,
+        );
+        self.contiguous = false;
     }
 }
 
