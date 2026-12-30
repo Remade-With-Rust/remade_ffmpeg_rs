@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use super::fft;
 use crate::dmath::{self, Det};
 use crate::frame::SFB_LONG;
-use crate::lanes::{Lanes, Plain};
+use crate::lanes::{Here, Lanes};
 use crate::tables;
 
 /// Samples one analysis covers.
@@ -472,7 +472,7 @@ fn judge_here(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
         return unsafe { judge_avx2(model, pcm, channels) };
     }
-    judge::<Plain>(model, pcm, channels)
+    judge::<Here>(model, pcm, channels)
 }
 
 /// [`judge`] compiled for AVX2: the same operations in the same order, eight at a
@@ -631,7 +631,7 @@ mod tests {
         ] {
             for (rate, channels) in [(44_100, 2), (8000, 2), (48_000, 1)] {
                 let model = Model::get(rate);
-                let plain = judge::<Plain>(model, [&a, &b], channels);
+                let plain = judge::<crate::lanes::Plain>(model, [&a, &b], channels);
                 // SAFETY: gated on AVX2 above.
                 let wide = unsafe { judge_avx2(model, [&a, &b], channels) };
                 let bits = |g: &Granule| -> Vec<u32> {
@@ -716,7 +716,7 @@ mod tests {
                 x[at] = level;
                 let pcm = [&[0.0; WINDOW][..], &x];
                 let pcm = if channels == 1 { [&x[..], &x] } else { pcm };
-                let want = judge::<Plain>(Model::get(44_100), pcm, channels);
+                let want = judge::<crate::lanes::Plain>(Model::get(44_100), pcm, channels);
                 for _ in 0..2 {
                     let got = listen(pcm, channels, 44_100);
                     assert_eq!(

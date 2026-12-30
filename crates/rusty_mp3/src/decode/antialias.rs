@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
-use crate::lanes::{Lanes, Plain};
+use crate::lanes::{Here, Lanes};
 
 /// The eight alias-reduction `ci` coefficients (ISO 11172-3 Table B.9).
 const CI: [f32; 8] = [
@@ -68,7 +68,7 @@ fn butterflies(lines: &mut [f32; GRANULE_LINES], boundaries: usize) {
         // SAFETY: `use_simd()` means AVX here.
         return unsafe { butterflies_avx(lines, boundaries) };
     }
-    butterflies_on::<Plain>(lines, boundaries);
+    butterflies_on::<Here>(lines, boundaries);
 }
 
 /// [`butterflies_on`] in AVX registers.
