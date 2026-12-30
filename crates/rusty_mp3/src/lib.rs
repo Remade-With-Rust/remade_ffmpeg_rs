@@ -40,6 +40,7 @@ pub mod encode;
 pub mod error;
 pub mod frame;
 pub mod header;
+mod lanes;
 pub mod layer12;
 mod parallel;
 pub mod tables;

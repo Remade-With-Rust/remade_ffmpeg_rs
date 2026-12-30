@@ -24,9 +24,9 @@
 use std::sync::OnceLock;
 
 use super::fft;
-use super::lanes::{Lanes, Plain};
 use crate::dmath::{self, Det};
 use crate::frame::SFB_LONG;
+use crate::lanes::{Lanes, Plain};
 use crate::tables;
 
 /// Samples one analysis covers.
@@ -470,7 +470,7 @@ pub fn listen(pcm: [&[f32]; 2], channels: usize, sample_rate: u32) -> Granule {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn judge_avx2(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
-    judge::<super::lanes::Avx>(model, pcm, channels)
+    judge::<crate::lanes::Avx>(model, pcm, channels)
 }
 
 fn whole(x: &[f32]) -> &[f32; WINDOW] {
@@ -535,7 +535,11 @@ fn judge<L: Lanes>(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule 
     // Two real signals in one complex transform, taken apart by symmetry.
     let time = [
         whole(pcm[0]),
-        if channels == 2 { whole(pcm[1]) } else { &[0.0; WINDOW] },
+        if channels == 2 {
+            whole(pcm[1])
+        } else {
+            &[0.0; WINDOW]
+        },
     ];
     let mut re = [[0f32; 8]; WINDOW / 8];
     let mut im = [[0f32; 8]; WINDOW / 8];
@@ -556,7 +560,10 @@ fn judge<L: Lanes>(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule 
         for (both, right) in both.iter_mut().zip(right) {
             *both = both.min(right);
         }
-        out.sum_difference = [model.hidden(&power[2], &both), model.hidden(&power[3], &both)];
+        out.sum_difference = [
+            model.hidden(&power[2], &both),
+            model.hidden(&power[3], &both),
+        ];
     }
     out
 }

@@ -15,7 +15,9 @@ use std::mem::MaybeUninit;
 
 use crate::{Error, Result};
 
-use crate::frame::{GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBAND_LINES};
+use crate::frame::{
+    GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBANDS, SUBBAND_LINES,
+};
 use crate::header::FrameHeader;
 
 pub mod antialias;
@@ -284,6 +286,8 @@ pub struct TransformState {
     /// state: `hybrid_into` writes all 576 lines before synthesis reads them, so
     /// it is reused rather than returned as a fresh zeroed array per granule.
     time: [[f32; GRANULE_LINES]; 2],
+    /// What is known of the silent top of each `imdct_overlap` and `time`.
+    above: [imdct::Above; 2],
     /// The second channel's overlap, ring and head are the first's, which alone are
     /// kept up to date: both channels have had the same spectra for a while.
     twins: bool,
@@ -296,6 +300,7 @@ impl Default for TransformState {
             synth_fifo: [[0.0; 1024]; 2],
             synth_head: [0; 2],
             time: [[0.0; GRANULE_LINES]; 2],
+            above: Default::default(),
             twins: false,
         }
     }
@@ -323,6 +328,7 @@ impl TransformState {
             synth_fifo,
             synth_head: [h0, h1],
             time,
+            above,
             twins,
         } = self;
         // The same spectrum in both channels: one signal, played by both speakers.
@@ -336,20 +342,25 @@ impl TransformState {
                 && crate::alike(&synth_fifo[0], &synth_fifo[1]);
         } else if *twins && !same {
             imdct_overlap[1] = imdct_overlap[0];
+            time[1] = time[0];
+            above[1] = above[0];
             synth_fifo[1] = synth_fifo[0];
             *h1 = *h0;
             *twins = false;
         }
         for ch in 0..if *twins { 1 } else { channels } {
-            prof::time(&prof::ANTIALIAS, || {
-                antialias::reduce(&gi[ch], &mut spectrum.lines[ch]);
+            let live = prof::time(&prof::ANTIALIAS, || {
+                let lines = &mut spectrum.lines[ch];
+                antialias::reduce_live(&gi[ch], lines, live_subbands(lines))
             });
             prof::time(&prof::IMDCT, || {
                 imdct::hybrid_into(
                     &gi[ch],
                     &spectrum.lines[ch],
+                    live,
                     &mut imdct_overlap[ch],
                     &mut time[ch],
+                    &mut above[ch],
                 );
             });
         }
@@ -405,6 +416,13 @@ impl TransformState {
             unsafe { pcm.set_len(pcm.len() + GRANULE_LINES) };
         }
     }
+}
+
+/// The subband from which up every line is +0.0.
+fn live_subbands(lines: &[f32; GRANULE_LINES]) -> usize {
+    let silent = |sb: &&[f32]| sb.iter().fold(0, |any, x| any | x.to_bits()) == 0;
+    let subbands = lines.chunks_exact(SUBBAND_LINES);
+    SUBBANDS - subbands.rev().take_while(silent).count()
 }
 
 /// One granule handed from the entropy stage to the transform stage.
@@ -788,6 +806,7 @@ pub(crate) mod test_inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::BlockType;
 
     /// Streams that change channel count leave the two synthesis rings at
     /// different heads; the PCM must be what rings rotated back to 0 after every
@@ -807,6 +826,67 @@ mod tests {
                 st ^= st >> 17;
                 st ^= st << 5;
                 *x = (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            }
+            let mut want = vec![0f32; GRANULE_LINES * channels];
+            for ch in 0..channels {
+                let mut lines = spectrum.lines[ch];
+                antialias::reduce(&gi[ch], &mut lines);
+                let time = imdct::hybrid(&gi[ch], &lines, &mut overlap[ch]);
+                let pcm = synthesis::polyphase(&time, &mut fifo[ch]);
+                for (n, x) in pcm.into_iter().enumerate() {
+                    want[n * channels + ch] = x;
+                }
+            }
+            let mut got = Vec::new();
+            state.granule_to_pcm(&gi, &mut spectrum, channels, &mut got);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "granule {g}, {channels} channels");
+        }
+    }
+
+    /// Granules whose spectra end at every height, in every window and in one or two
+    /// channels, alike or not: skipping their silent tops must not show in the PCM.
+    #[test]
+    fn silent_tops_of_any_height_give_the_same_samples() {
+        let mut st = 0x2545_F491u32;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st
+        };
+        let mut state = TransformState::new();
+        let (mut overlap, mut fifo) = ([[0f32; GRANULE_LINES]; 2], [[0f32; 1024]; 2]);
+        for g in 0..if cfg!(miri) { 4 } else { 600 } {
+            let window = |r: u32| GranuleSideInfo {
+                window_switching: r & 4 != 0,
+                block_type: match r & 3 {
+                    _ if r & 4 == 0 => BlockType::Long,
+                    0 => BlockType::Start,
+                    1 => BlockType::Stop,
+                    _ => BlockType::Short,
+                },
+                mixed_block: r & 12 == 12,
+                ..Default::default()
+            };
+            let mut gi = [window(next() >> 8), window(next() >> 8)];
+            let channels = if next() >> 28 == 0 { 1 } else { 2 };
+            let mut spectrum = GranuleSpectrum::default();
+            for lines in &mut spectrum.lines[..channels] {
+                let r = next() >> 8;
+                let top = r as usize % if r & 1 == 0 { 600 } else { 60 };
+                for x in lines.iter_mut().take(if r & 14 == 0 { 0 } else { top }) {
+                    let r = next();
+                    *x = if r >> 30 == 0 {
+                        -0.0
+                    } else {
+                        (r >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                    };
+                }
+            }
+            if g / 16 % 3 == 1 {
+                gi[1] = gi[0].clone();
+                spectrum.lines[1] = spectrum.lines[0];
             }
             let mut want = vec![0f32; GRANULE_LINES * channels];
             for ch in 0..channels {

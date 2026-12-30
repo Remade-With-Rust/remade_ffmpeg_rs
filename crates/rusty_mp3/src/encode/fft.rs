@@ -4,8 +4,8 @@
 //! hotspot (`lab::bricks::accel` → SIMD), but the scalar path is the reference the
 //! SIMD twin will be checked against.
 
-use super::lanes::Lanes;
 use crate::dmath::Det;
+use crate::lanes::Lanes;
 use std::cell::RefCell;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
@@ -343,10 +343,7 @@ pub fn fft_fixed<L: Lanes>(
     let (ra, rb) = re.split_at_mut(half);
     let (ia, ib) = im.split_at_mut(half);
     for (k, ((ra, rb), (ia, ib))) in ra.iter_mut().zip(rb).zip(ia.iter_mut().zip(ib)).enumerate() {
-        let (a, b) = (
-            (L::load(ra), L::load(ia)),
-            (L::load(rb), L::load(ib)),
-        );
+        let (a, b) = ((L::load(ra), L::load(ia)), (L::load(rb), L::load(ib)));
         let (a, b) = turn(a, b, tw.at(half + k));
         a.0.store(ra);
         a.1.store(ia);
@@ -488,7 +485,7 @@ mod tests {
 
     #[test]
     fn fixed_matches_the_general_one_in_plain_lanes() {
-        fixed_matches_the_general_one::<super::super::lanes::Plain>();
+        fixed_matches_the_general_one::<crate::lanes::Plain>();
     }
 
     #[test]
@@ -496,7 +493,7 @@ mod tests {
     fn fixed_matches_the_general_one_in_avx() {
         #[target_feature(enable = "avx")]
         unsafe fn wide() {
-            fixed_matches_the_general_one::<super::super::lanes::Avx>();
+            fixed_matches_the_general_one::<crate::lanes::Avx>();
         }
         if !std::arch::is_x86_feature_detected!("avx") {
             eprintln!("no AVX on this host, gate skipped");

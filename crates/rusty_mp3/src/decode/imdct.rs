@@ -569,19 +569,42 @@ pub fn hybrid(
     overlap: &mut [f32; GRANULE_LINES],
 ) -> [f32; GRANULE_LINES] {
     let mut out = [0f32; GRANULE_LINES];
-    hybrid_into(gi, lines, overlap, &mut out);
+    hybrid_into(
+        gi,
+        lines,
+        SUBBANDS,
+        overlap,
+        &mut out,
+        &mut Above::default(),
+    );
     out
 }
 
-/// [`hybrid`] into a caller-owned buffer. Every one of the 576 outputs is
-/// written (each subband writes its 18), so `out` need not be zeroed: the
-/// decoder reuses one buffer per channel instead of zero-filling a fresh array
-/// every granule.
+/// What one channel's last granule left in the subbands above its spectrum, so the
+/// next need not write it again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Above {
+    /// `overlap` is +0.0 from this subband up.
+    tail: usize,
+    /// The highest subbands of `out`, this many, hold what silence after silence
+    /// gives: +0.0, but -0.0 in the odd samples of the odd subbands.
+    still: usize,
+}
+
+/// [`hybrid`] into a caller-owned buffer, for lines that are +0.0 from subband
+/// `live` up.
+///
+/// Every one of the 576 outputs is defined afterwards, whatever `out` held: it is
+/// written here, or `above` says that the last call left the same value there. So
+/// `out`, `overlap` and `above` belong together, and the decoder reuses all three
+/// from granule to granule.
 pub(crate) fn hybrid_into(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
 ) {
     // Resolved once per granule, not per subband.
     let simd = super::isa::use_simd();
@@ -610,9 +633,9 @@ pub(crate) fn hybrid_into(
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        return unsafe { hybrid_avx(gi, lines, overlap, out) };
+        return unsafe { hybrid_avx(gi, lines, live, overlap, out, above) };
     }
-    hybrid_impl(gi, lines, overlap, out, simd);
+    hybrid_impl(gi, lines, live, overlap, out, above, simd);
 }
 
 /// [`hybrid_impl`] compiled with AVX enabled, so the kernel calls inside inline.
@@ -624,10 +647,70 @@ pub(crate) fn hybrid_into(
 unsafe fn hybrid_avx(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
 ) {
-    hybrid_impl(gi, lines, overlap, out, true);
+    hybrid_impl(gi, lines, live, overlap, out, above, true);
+}
+
+/// The subbands from `live` up, whose lines are +0.0: the last granule's tail plus
+/// zero, and a tail of zero for the next. `hybrid_impl` says which zero: +0.0, but
+/// -0.0 in the second half of a long block, where only the sign of a zero in the tail
+/// can show it.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn quiet(
+    gi: &GranuleSideInfo,
+    live: usize,
+    overlap: &mut [f32; GRANULE_LINES],
+    out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
+) {
+    const LONG: [f32; SUBBAND_LINES] = {
+        let mut z = [0.0; SUBBAND_LINES];
+        let mut n = 9;
+        while n < SUBBAND_LINES {
+            z[n] = -0.0;
+            n += 1;
+        }
+        z
+    };
+    const FLIP: [[u32; SUBBAND_LINES]; 2] = {
+        let mut f = [[0; SUBBAND_LINES]; 2];
+        let mut n = 1;
+        while n < SUBBAND_LINES {
+            f[1][n] = 1 << 31;
+            n += 2;
+        }
+        f
+    };
+    let short = gi.window_switching && gi.block_type == BlockType::Short;
+    let first_short = if gi.mixed_block { 2 } else { 0 };
+    let written = above.tail.max(SUBBANDS - above.still);
+    let tails = overlap.chunks_exact_mut(SUBBAND_LINES);
+    let outs = out.chunks_exact_mut(SUBBAND_LINES);
+    for (sb, (tail, o)) in tails.zip(outs).enumerate().take(written).skip(live) {
+        let flip = &FLIP[sb & 1];
+        let zero = if short && sb >= first_short {
+            &[0.0; SUBBAND_LINES]
+        } else {
+            &LONG
+        };
+        let (Some(tail), Some(o)) = (
+            tail.first_chunk_mut::<SUBBAND_LINES>(),
+            o.first_chunk_mut::<SUBBAND_LINES>(),
+        ) else {
+            return;
+        };
+        for n in 0..SUBBAND_LINES {
+            o[n] = f32::from_bits((zero[n] + tail[n]).to_bits() ^ flip[n]);
+        }
+        *tail = [0.0; SUBBAND_LINES];
+    }
+    above.still = SUBBANDS - above.tail.max(live).min(SUBBANDS);
+    above.tail = live;
 }
 
 /// The hybrid IMDCT body; `simd` selects the kernel twin (callers pass a value
@@ -639,14 +722,17 @@ unsafe fn hybrid_avx(
 fn hybrid_impl(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
     simd: bool,
 ) {
     let t = kernels();
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
 
-    for sb in 0..SUBBANDS {
+    quiet(gi, live, overlap, out, above);
+    for sb in 0..live.min(SUBBANDS) {
         let base = sb * SUBBAND_LINES;
         let mut samp = [0f32; 36];
         // Mixed blocks keep the lowest two subbands long.
@@ -991,7 +1077,15 @@ mod tests {
                     // NaN-filled: `hybrid_into` relies on writing every line, so
                     // a line it skipped would surface here as a NaN mismatch.
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert_eq!(
@@ -1038,7 +1132,15 @@ mod tests {
                     let mut ov_b = ov_a;
                     let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| hostile(g, i));
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} granule {g}");
@@ -1086,7 +1188,15 @@ mod tests {
                     let mut ov_a = [-0.0; GRANULE_LINES];
                     let mut ov_b = ov_a;
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} n={n}");

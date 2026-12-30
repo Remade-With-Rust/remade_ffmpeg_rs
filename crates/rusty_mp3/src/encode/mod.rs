@@ -22,7 +22,6 @@ pub mod bitstream;
 pub mod fft;
 pub mod filterbank;
 pub mod huffman;
-mod lanes;
 pub mod lametag;
 mod masking;
 pub mod mdct;
@@ -972,11 +971,7 @@ impl Mp3Encode {
 
 /// One granule of one channel: its spectrum, what the hearing model says of it, and
 /// its block type.
-type Analyzed = (
-    [f32; GRANULE_LINES],
-    psychoacoustic::PsyResult,
-    BlockType,
-);
+type Analyzed = ([f32; GRANULE_LINES], psychoacoustic::PsyResult, BlockType);
 
 /// One frame's completed analysis (post-M/S, post-block-switch), ready to quantise.
 struct FrameAnalysis {

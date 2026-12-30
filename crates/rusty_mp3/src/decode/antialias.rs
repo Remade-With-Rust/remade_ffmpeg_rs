@@ -7,7 +7,8 @@
 
 use std::sync::OnceLock;
 
-use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
+use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES, SUBBANDS, SUBBAND_LINES};
+use crate::lanes::{Lanes, Plain};
 
 /// The eight alias-reduction `ci` coefficients (ISO 11172-3 Table B.9).
 const CI: [f32; 8] = [
@@ -31,6 +32,18 @@ fn weights() -> &'static ([f32; 8], [f32; 8]) {
 
 /// Apply the cross-subband alias-cancellation butterflies in place.
 pub fn reduce(gi: &GranuleSideInfo, lines: &mut [f32; GRANULE_LINES]) {
+    reduce_live(gi, lines, SUBBANDS);
+}
+
+/// [`reduce`] for a spectrum that is +0.0 from subband `live` up; gives the subband
+/// it is +0.0 from afterwards. Edges between two such subbands are left alone: the
+/// butterflies turn +0.0 into +0.0, `0 * cs - 0 * ca` and `0 * cs + 0 * ca` being
+/// `0 - (-0)` and `0 + (-0)` with `ca < 0 < cs`.
+pub(super) fn reduce_live(
+    gi: &GranuleSideInfo,
+    lines: &mut [f32; GRANULE_LINES],
+    live: usize,
+) -> usize {
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
     // Subband boundaries to butterfly: none for pure short, 1 for the long part
     // of a mixed block, all 31 for long blocks.
@@ -39,21 +52,51 @@ pub fn reduce(gi: &GranuleSideInfo, lines: &mut [f32; GRANULE_LINES]) {
     } else {
         31
     };
+    let boundaries = boundaries.min(live);
+    butterflies(lines, boundaries);
+    // The edge above the last live subband carries values across it.
+    if boundaries > 0 {
+        return live.max(boundaries + 1).min(SUBBANDS);
+    }
+    live
+}
+
+/// The butterflies at the first `boundaries` subband edges, by this CPU's kernel.
+fn butterflies(lines: &mut [f32; GRANULE_LINES], boundaries: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if super::isa::use_simd() {
+        // SAFETY: `use_simd()` means AVX here.
+        return unsafe { butterflies_avx(lines, boundaries) };
+    }
+    butterflies_on::<Plain>(lines, boundaries);
+}
+
+/// [`butterflies_on`] in AVX registers.
+///
+/// # Safety
+/// The CPU must have AVX.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn butterflies_avx(lines: &mut [f32; GRANULE_LINES], boundaries: usize) {
+    butterflies_on::<crate::lanes::Avx>(lines, boundaries);
+}
+
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn butterflies_on<L: Lanes>(lines: &mut [f32; GRANULE_LINES], boundaries: usize) {
     let (cs, ca) = weights();
-    for sb in 1..=boundaries {
-        let base = sb * 18;
-        // The butterfly touches `base-8 ..= base+7` and nothing else. Indexing
-        // `lines` directly costs four bounds checks per butterfly -- two reads and
-        // two writes -- because nothing proves `base + i < 576`; slicing the window
-        // once per subband makes every index below constant-bounded.
-        let w = &mut lines[base - 8..base + 8];
-        for i in 0..8 {
-            let (lower, upper) = (7 - i, 8 + i);
-            let a = w[lower];
-            let b = w[upper];
-            w[lower] = a * cs[i] - b * ca[i];
-            w[upper] = b * cs[i] + a * ca[i];
-        }
+    let (cs, ca) = (L::load(cs), L::load(ca));
+    for edge in lines[10..].chunks_mut(SUBBAND_LINES).take(boundaries) {
+        // The eight lines below the edge, nearest first, and the eight above.
+        let Some((below, above)) = edge.split_first_chunk_mut::<8>() else {
+            return;
+        };
+        let Some(above) = above.first_chunk_mut::<8>() else {
+            return;
+        };
+        let (a, b) = (L::load(below).reversed(), L::load(above));
+        a.mul(cs).sub(b.mul(ca)).reversed().store(below);
+        b.mul(cs).add(a.mul(ca)).store(above);
     }
 }
 
