@@ -1023,7 +1023,7 @@ pub fn polyphase_stereo(
 
 /// `x` as output storage. Callers only ever write samples through the result, so
 /// `x` stays initialised.
-fn as_uninit<const N: usize>(x: &mut [f32; N]) -> &mut [MaybeUninit<f32>; N] {
+pub(crate) fn as_uninit<const N: usize>(x: &mut [f32; N]) -> &mut [MaybeUninit<f32>; N] {
     // SAFETY: `MaybeUninit<f32>` has the layout of `f32`, and the borrow is the
     // caller's. The kernels below write `f32`s through it and nothing else, so no
     // element of `x` is ever left uninitialised.

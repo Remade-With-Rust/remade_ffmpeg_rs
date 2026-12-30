@@ -381,7 +381,7 @@ fn l1_unscale(n: u32, mant: u32, scale: u8) -> i32 {
 /// Requantize one sample of a grouped triple: `mant` in `0..steps` (a little
 /// above for an out-of-range codeword, as FFmpeg tolerates), `steps` 3, 5 or 9.
 /// FFmpeg's `l2_unscale_group`, in Q23.
-#[inline]
+#[cfg(test)]
 fn l2_unscale_group(steps: u32, mant: u32, scale: u8) -> i32 {
     let shift = u32::from(scale / 3); // 0..=21
                                       // `mant` < 16 and `steps / 2` <= 4: the difference fits easily.
@@ -519,9 +519,13 @@ fn select_table(bitrate_kbps: u32, channels: usize, sample_rate: u32, lsf: bool)
 
 // ---- the decoder ---------------------------------------------------------------
 
-/// Subband samples of one frame, `[channel][block][subband]` (Q23 integers
-/// already scaled by 2^-23): 12 blocks for Layer I, 36 for Layer II.
-type SbSamples = [[[f32; SUBBANDS]; 36]; 2];
+/// Subband samples of one Layer I frame, `[channel][block][subband]` (Q23 integers
+/// already scaled by 2^-23).
+type SbSamples = [[[f32; SUBBANDS]; 12]; 2];
+
+/// Subband samples of one Layer II frame, `[half][channel]`: each half is a granule of
+/// 18 blocks as the filterbank reads it, the 18 samples of a subband together.
+type Halves = [[[f32; GRANULE_LINES]; 2]; 2];
 
 /// Persistent Layer I/II decoder state: the per-channel synthesis FIFO.
 ///
@@ -530,6 +534,8 @@ type SbSamples = [[[f32; SUBBANDS]; 36]; 2];
 #[derive(Clone)]
 pub struct Layer12Decode {
     fifo: [[f32; 1024]; 2],
+    /// Where each ring's newest slot is.
+    head: [usize; 2],
     /// A frame has decoded (passed [`try_decode_frame`](Self::try_decode_frame)):
     /// this decoder is reading a real stream.
     decoded: bool,
@@ -539,6 +545,7 @@ impl Default for Layer12Decode {
     fn default() -> Self {
         Self {
             fifo: [[0.0; 1024]; 2],
+            head: [0; 2],
             decoded: false,
         }
     }
@@ -598,66 +605,29 @@ impl Layer12Decode {
         let payload = frame.get(start..).unwrap_or(&[]);
         let mut br = BitReader::new(payload);
         let channels = header.channels();
-        let mut sb: SbSamples = [[[0.0; SUBBANDS]; 36]; 2];
-        let valid = match header.layer {
-            Layer::I => read_layer1(&mut br, header, &mut sb),
+        let over = |br: &BitReader<'_>| br.bit_pos() > payload.len() * 8;
+        let pcm = match header.layer {
+            Layer::I => {
+                let mut sb: SbSamples = [[[0.0; SUBBANDS]; 12]; 2];
+                if !read_layer1(&mut br, header, &mut sb) {
+                    self.reset();
+                    return Err(Error::invalid("mpa frame: forbidden Layer I allocation"));
+                }
+                if over(&br) {
+                    return Err(self.too_short());
+                }
+                self.synthesize_blocks(&sb, header)
+            }
             Layer::II => {
                 let kbps = header.effective_bitrate_kbps(frame.len());
-                read_layer2(&mut br, header, kbps, &mut sb);
-                true
+                let mut time: Halves = [[[0.0; GRANULE_LINES]; 2]; 2];
+                read_layer2(&mut br, header, kbps, &mut time);
+                if over(&br) {
+                    return Err(self.too_short());
+                }
+                self.synthesize_halves(&time, channels)
             }
         };
-        if !valid {
-            self.reset();
-            return Err(Error::invalid("mpa frame: forbidden Layer I allocation"));
-        }
-        if br.bit_pos() > payload.len() * 8 {
-            self.reset();
-            return Err(Error::invalid(
-                "mpa frame: allocation asks for more bits than the frame holds",
-            ));
-        }
-        let mut pcm = vec![0f32; header.samples_per_frame() * channels];
-        match header.layer {
-            Layer::I => {
-                for ch in 0..channels {
-                    synthesis::polyphase_blocks(
-                        &sb[ch][..12],
-                        &mut self.fifo[ch],
-                        &mut pcm[ch..],
-                        channels,
-                    );
-                }
-            }
-            Layer::II => {
-                // Two 18-pass granules through the Layer III filterbank entries
-                // (and their SIMD kernels), subband-major as they expect.
-                for g in 0..2 {
-                    let mut time = [[0f32; GRANULE_LINES]; 2];
-                    for ch in 0..channels {
-                        for v in 0..SUBBAND_LINES {
-                            let block = &sb[ch][g * SUBBAND_LINES + v];
-                            for k in 0..SUBBANDS {
-                                time[ch][k * SUBBAND_LINES + v] = block[k];
-                            }
-                        }
-                    }
-                    let out = &mut pcm[g * GRANULE_LINES * channels..];
-                    if channels == 2 {
-                        let [t0, t1] = &time;
-                        let [f0, f1] = &mut self.fifo;
-                        if let Some(o) = out.first_chunk_mut::<{ 2 * GRANULE_LINES }>() {
-                            synthesis::polyphase_stereo([t0, t1], [f0, f1], o);
-                        }
-                    } else {
-                        let p = synthesis::polyphase(&time[0], &mut self.fifo[0]);
-                        if let Some(o) = out.first_chunk_mut::<GRANULE_LINES>() {
-                            *o = p;
-                        }
-                    }
-                }
-            }
-        }
         if !crate::within_output_bound(&pcm) {
             self.reset();
             return Err(Error::invalid(
@@ -668,11 +638,56 @@ impl Layer12Decode {
         Ok(pcm)
     }
 
+    fn too_short(&mut self) -> Error {
+        self.reset();
+        Error::invalid("mpa frame: allocation asks for more bits than the frame holds")
+    }
+
+    /// The PCM of a Layer I frame.
+    fn synthesize_blocks(&mut self, sb: &SbSamples, header: &Layer12Header) -> Vec<f32> {
+        let channels = header.channels();
+        let mut pcm = vec![0f32; header.samples_per_frame() * channels];
+        for ch in 0..channels {
+            // This entry's rings start at 0.
+            self.fifo[ch].rotate_left(std::mem::take(&mut self.head[ch]));
+            synthesis::polyphase_blocks(&sb[ch], &mut self.fifo[ch], &mut pcm[ch..], channels);
+        }
+        pcm
+    }
+
+    /// The PCM of a Layer II frame: two 18-pass granules through the Layer III
+    /// filterbank entries and their SIMD kernels.
+    fn synthesize_halves(&mut self, time: &Halves, channels: usize) -> Vec<f32> {
+        let mut pcm = vec![0f32; 2 * GRANULE_LINES * channels];
+        let ([f0, f1], [h0, h1]) = (&mut self.fifo, &mut self.head);
+        if channels == 2 && h0 != h1 {
+            // The stream was mono for a while: line the second ring up.
+            f1.rotate_left((*h1 + 1024 - *h0) & 1023);
+        }
+        for ([t0, t1], out) in time
+            .iter()
+            .zip(pcm.chunks_exact_mut(GRANULE_LINES * channels))
+        {
+            if let Some(out) = out.first_chunk_mut() {
+                let out = synthesis::as_uninit(out);
+                synthesis::polyphase_stereo_into([t0, t1], [&mut *f0, &mut *f1], *h0, out);
+            } else if let Some(out) = out.first_chunk_mut() {
+                synthesis::polyphase_into(t0, f0, *h0, synthesis::as_uninit(out));
+            }
+            *h0 = synthesis::head_after(*h0);
+        }
+        if channels == 2 {
+            *h1 = *h0;
+        }
+        pcm
+    }
+
     /// Clear the filterbank memory (after a refused frame, or a seek). Whether
     /// a frame has decoded yet ([`decode_frame`](Self::decode_frame)) is kept:
     /// it is still the same stream.
     pub fn reset(&mut self) {
         self.fifo = [[0.0; 1024]; 2];
+        self.head = [0; 2];
     }
 }
 
@@ -734,39 +749,144 @@ fn read_layer1(br: &mut BitReader<'_>, header: &Layer12Header, sb: &mut SbSample
     true
 }
 
-/// Read and requantize one Layer II sample triple of qindex `q` for the given
-/// scalefactors (one per channel that shares the codeword).
-fn read_triple(br: &mut BitReader<'_>, q: usize, scales: &[u8], out: &mut [[f32; 3]; 2]) {
-    let steps = QUANT_STEPS[q];
-    let bits = QUANT_BITS[q];
-    if bits < 0 {
-        // Grouped: one codeword, three base-`steps` digits, least significant
-        // first. An out-of-range codeword leaves a top digit >= steps, which is
-        // requantized as is (FFmpeg's division tables do the same).
-        let mut v = br.read(u32::from(bits.unsigned_abs()));
-        let mut mant = [0u32; 3];
-        mant[0] = v % steps;
-        v /= steps;
-        mant[1] = v % steps;
-        mant[2] = v / steps;
-        for (o, &s) in out.iter_mut().zip(scales) {
-            for m in 0..3 {
-                o[m] = l2_unscale_group(steps, mant[m], s) as f32 * FRAC_SCALE;
+/// How one subband's codewords are read and scaled for a third of a frame.
+#[derive(Clone, Copy, Default)]
+struct Field {
+    /// Where its samples begin in a half's lines.
+    at: usize,
+    /// The first channel it is for, and whether the second shares it.
+    ch: usize,
+    shared: bool,
+    /// Bits of three samples: one codeword if `levels` is not empty, or three.
+    width: u32,
+    /// Of a grouped codeword, the three levels for each value.
+    levels: &'static [[i8; 4]],
+    /// Of an ungrouped one, the bits of a sample, and the value that is level 0.
+    bits: u32,
+    zero: i32,
+    /// What a level counts for, per channel: see [`requantize`].
+    scale: [f64; 2],
+}
+
+/// The Q23 value of `level` at `scale`, as `l1_unscale` and `l2_unscale_group` give it.
+///
+/// They form `(level * mult + 2^(shift - 1)) >> shift`, which is the floor of
+/// `level * (mult / 2^shift) + 1/2`. Every step of that is exact in `f64`: `level` has
+/// at most 16 bits and `mult` 26, and the lowest bit is `2^-36`. Where `shift` is 0 the
+/// product is whole and the half falls away.
+#[allow(clippy::cast_possible_truncation)] // |the value| < 2^26
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn requantize(level: i32, scale: f64) -> f32 {
+    let x = f64::from(level) * scale + 0.5;
+    let cut = x as i32; // towards zero: one too high below it, unless whole
+    (cut - i32::from(f64::from(cut) > x)) as f32 * FRAC_SCALE
+}
+
+/// `mult / 2^shift` for [`requantize`].
+#[allow(clippy::cast_precision_loss)] // `mult` < 2^26
+fn per_level(mult: i64, shift: u32) -> f64 {
+    mult as f64 / (1u64 << shift) as f64
+}
+
+/// The levels of every grouped codeword of `BITS` bits: three base-`steps` digits,
+/// least significant first, about the middle one. An out-of-range codeword leaves a top
+/// digit >= steps, which is requantized as is (FFmpeg's division tables do the same).
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // digits below 16
+const fn grouped<const N: usize>(steps: usize) -> [[i8; 4]; N] {
+    let mut t = [[0; 4]; N];
+    let half = (steps / 2) as i8;
+    let mut v = 0;
+    while v < N {
+        t[v] = [
+            (v % steps) as i8 - half,
+            (v / steps % steps) as i8 - half,
+            (v / steps / steps) as i8 - half,
+            0,
+        ];
+        v += 1;
+    }
+    t
+}
+
+static GROUPED_3: [[i8; 4]; 32] = grouped(3);
+static GROUPED_5: [[i8; 4]; 128] = grouped(5);
+static GROUPED_9: [[i8; 4]; 1024] = grouped(9);
+
+impl Field {
+    /// For qindex `q`, the scalefactors in `scales` and the samples at `at`.
+    fn new(q: usize, scales: [u8; 2], at: usize, ch: usize, shared: bool) -> Self {
+        let bits = u32::from(QUANT_BITS[q].unsigned_abs());
+        let levels: &[[i8; 4]] = match (QUANT_BITS[q] < 0, QUANT_STEPS[q]) {
+            (false, _) => &[],
+            (_, 3) => &GROUPED_3,
+            (_, 5) => &GROUPED_5,
+            _ => &GROUPED_9,
+        };
+        let grouped = !levels.is_empty();
+        let scale = scales.map(|s| {
+            let (oct, third) = (u32::from(s / 3), usize::from(s % 3));
+            if grouped {
+                per_level(
+                    i64::from(L2_MULT[(QUANT_STEPS[q] >> 2) as usize][third]),
+                    oct,
+                )
+            } else {
+                per_level(L1_MULT[bits as usize - 2][third], oct + bits - 1)
             }
+        });
+        Self {
+            at,
+            ch,
+            shared,
+            width: if grouped { bits } else { 3 * bits },
+            levels,
+            bits,
+            zero: (1 << (bits - 1)) - 1,
+            scale,
         }
-    } else {
-        let bits = u32::from(bits.unsigned_abs());
-        for m in 0..3 {
-            let mant = br.read(bits);
-            for (o, &s) in out.iter_mut().zip(scales) {
-                o[m] = l1_unscale(bits - 1, mant, s) as f32 * FRAC_SCALE;
+    }
+
+    /// The three levels in the bits at the top of `word`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 16 bits at most
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn read(&self, word: u64) -> [i32; 3] {
+        let v = word >> (64 - self.width);
+        if let Some(&[a, b, c, _]) = self.levels.get(v as usize) {
+            return [i32::from(a), i32::from(b), i32::from(c)];
+        }
+        let mask = (1 << self.bits) - 1;
+        [2, 1, 0].map(|m| ((v >> (m * self.bits)) & mask) as i32 - self.zero)
+    }
+}
+
+/// The samples of a third of a frame: four times three for every field.
+fn read_third(
+    br: &mut BitReader<'_>,
+    fields: &[Field],
+    half: &mut [[f32; GRANULE_LINES]; 2],
+    v: usize,
+) {
+    for f in fields {
+        let levels = f.read(br.window());
+        br.skip(f.width);
+        for ch in f.ch..=f.ch + usize::from(f.shared) {
+            let Some(out) = half[ch & 1]
+                .get_mut(f.at + v..)
+                .and_then(|o| o.first_chunk_mut::<3>())
+            else {
+                return;
+            };
+            for (o, level) in out.iter_mut().zip(levels) {
+                *o = requantize(level, f.scale[ch & 1]);
             }
         }
     }
 }
 
 /// Layer II side information and samples (ISO/IEC 11172-3 2.4.1.6 / 2.4.3.3).
-fn read_layer2(br: &mut BitReader<'_>, header: &Layer12Header, kbps: u32, sb: &mut SbSamples) {
+fn read_layer2(br: &mut BitReader<'_>, header: &Layer12Header, kbps: u32, time: &mut Halves) {
     let channels = header.channels();
     let lsf = header.version != MpegVersion::V1;
     let table = &ALLOC_TABLES[select_table(kbps, channels, header.sample_rate, lsf)];
@@ -829,34 +949,25 @@ fn read_layer2(br: &mut BitReader<'_>, header: &Layer12Header, kbps: u32, sb: &m
         }
     }
     // Samples: 3 parts x 4 granules x 3 samples; subbands above sblimit stay 0.
+    let mut fields = [Field::default(); 2 * SUBBANDS];
     for part in 0..3 {
-        for gr in 0..4 {
-            let block = part * 12 + gr * 3;
-            for i in 0..sblimit {
-                let row = table.rows[i];
-                let mut tri = [[0f32; 3]; 2];
-                if i < bound {
-                    for ch in 0..channels {
-                        let b = usize::from(alloc[ch][i]);
-                        if let Some(&q) = b.checked_sub(1).and_then(|k| row.classes.get(k)) {
-                            let mut one = [[0f32; 3]; 2];
-                            read_triple(br, usize::from(q), &[scale[ch][i][part]], &mut one);
-                            tri[ch] = one[0];
-                        }
-                    }
-                } else {
-                    let b = usize::from(alloc[0][i]);
-                    if let Some(&q) = b.checked_sub(1).and_then(|k| row.classes.get(k)) {
-                        let scales = [scale[0][i][part], scale[1][i][part]];
-                        read_triple(br, usize::from(q), &scales, &mut tri);
-                    }
-                }
-                for ch in 0..channels {
-                    for m in 0..3 {
-                        sb[ch][block + m][i] = tri[ch][m];
-                    }
+        let mut n = 0;
+        for i in 0..sblimit {
+            let shared = i >= bound;
+            for ch in 0..if shared { 1 } else { channels } {
+                let b = usize::from(alloc[ch][i]);
+                let classes = table.rows[i].classes;
+                if let Some(&q) = b.checked_sub(1).and_then(|k| classes.get(k)) {
+                    let scales = [scale[0][i][part], scale[1][i][part]];
+                    fields[n] = Field::new(usize::from(q), scales, i * SUBBAND_LINES, ch, shared);
+                    n += 1;
                 }
             }
+        }
+        for gr in 0..4 {
+            let block = part * 12 + gr * 3;
+            let half = &mut time[block / SUBBAND_LINES];
+            read_third(br, &fields[..n], half, block % SUBBAND_LINES);
         }
     }
 }
@@ -913,6 +1024,45 @@ mod tests {
             assert_eq!(t.sblimit, want);
             for r in &t.rows[..t.sblimit] {
                 assert_eq!(r.classes.len(), (1 << r.nbal) - 1);
+            }
+        }
+    }
+
+    /// Every codeword of every class at every scalefactor, against the integer
+    /// arithmetic it stands for.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn fields_requantize_as_the_integer_forms_do() {
+        for q in 0..17 {
+            let bits = u32::from(QUANT_BITS[q].unsigned_abs());
+            let steps = QUANT_STEPS[q];
+            for s in (0..64u8).step_by(if cfg!(miri) { 31 } else { 1 }) {
+                let f = Field::new(q, [s, 63 - s], 0, 0, true);
+                let stride = if cfg!(miri) {
+                    997
+                } else {
+                    1 + (1 << bits) / 1024
+                };
+                for v in (0..1u32 << bits).step_by(stride) {
+                    let word = |v: u32| u64::from(v) << (64 - f.width);
+                    let (levels, want): (_, [[i32; 2]; 3]) = if f.levels.is_empty() {
+                        let level = f.read(word(v))[2];
+                        let want = [s, 63 - s].map(|s| l1_unscale(bits - 1, v, s));
+                        ([level; 3], [want; 3])
+                    } else {
+                        let digits = [v % steps, v / steps % steps, v / steps / steps];
+                        let want =
+                            digits.map(|d| [s, 63 - s].map(|s| l2_unscale_group(steps, d, s)));
+                        (f.read(word(v)), want)
+                    };
+                    for (level, want) in levels.into_iter().zip(want) {
+                        for (scale, want) in f.scale.into_iter().zip(want) {
+                            let got = requantize(level, scale);
+                            let want = want as f32 * FRAC_SCALE;
+                            assert_eq!(got.to_bits(), want.to_bits(), "q {q} s {s} v {v}");
+                        }
+                    }
+                }
             }
         }
     }
