@@ -25,6 +25,10 @@ geometric means over 23 streams and 29 encodes on an AVX2 machine. Output is
 byte-identical, on every target. No case got slower. Without AVX the same means are
 22% and 26%.
 
+On the clock, one core with AVX2: encoding music at 192 kbps is 1.17x as fast and
+decoding it 1.15x, encoding percussion 1.70x and applause 1.65x, decoding MP2 1.40x.
+Decoding a 320 kbps stream takes the same time as before.
+
 | AVX2, instructions against 1.8.1 | |
 |---|---|
 | encoding music at 44.1 and 48 kHz | -17% to -22% |
