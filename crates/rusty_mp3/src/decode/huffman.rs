@@ -736,7 +736,6 @@ fn decode_into<S: LineSink>(
     let sfb_long = tables::sfb_long_offsets(header.sample_rate);
     let bv2 = (gi.big_values as usize * 2).min(GRANULE_LINES);
     let (r1, r2) = region_bounds(gi, sfb_long, bv2, header.sample_rate);
-    let fast = fast_tables();
 
     // big_values: pairs, one table per region. The region bounds are all even
     // (scalefactor-band offsets), so stepping by two lands on each exactly, as
@@ -746,7 +745,7 @@ fn decode_into<S: LineSink>(
         let t = (gi.table_select[sel] as usize).min(PAIR_TABLES.len() - 1);
         decode_pairs(
             &mut r,
-            &fast.pairs[t],
+            fast_pair(t),
             PAIR_TABLES[t],
             out,
             &mut i,
@@ -756,11 +755,7 @@ fn decode_into<S: LineSink>(
     }
 
     // count1: quads until the part2_3 budget is spent.
-    let quad = if gi.count1table_select {
-        &fast.quad_b
-    } else {
-        &fast.quad_a
-    };
+    let quad = fast_quad(gi.count1table_select);
     let count1_start = i;
     while i + 3 < GRANULE_LINES && r.pos < part2_3_end {
         if r.avail < QUAD_BITS {
@@ -807,19 +802,19 @@ struct FastPair {
     bits: u32,
 }
 
-struct FastTables {
-    pairs: Vec<FastPair>,
-    quad_a: Box<[u16]>,
-    quad_b: Box<[u16]>,
+/// The decode table of pair table `t`, built when a stream first uses the book.
+/// 17 to 23 are 16, and 25 to 31 are 24, with other `linbits`, which an entry does
+/// not hold.
+fn fast_pair(t: usize) -> &'static FastPair {
+    static T: [OnceLock<FastPair>; 32] = [const { OnceLock::new() }; 32];
+    let t = if t < 16 { t } else { t & 24 };
+    T[t].get_or_init(|| build_pair(PAIR_TABLES[t]))
 }
 
-fn fast_tables() -> &'static FastTables {
-    static T: OnceLock<FastTables> = OnceLock::new();
-    T.get_or_init(|| FastTables {
-        pairs: PAIR_TABLES.iter().map(|t| build_pair(t)).collect(),
-        quad_a: build_quad(&QUAD_A),
-        quad_b: build_quad(&QUAD_B),
-    })
+/// The decode table of the quads, `b` or a.
+fn fast_quad(b: bool) -> &'static [u16; 1 << QUAD_BITS] {
+    static T: [OnceLock<Box<[u16; 1 << QUAD_BITS]>>; 2] = [const { OnceLock::new() }; 2];
+    T[usize::from(b)].get_or_init(|| build_quad(if b { &QUAD_B } else { &QUAD_A }))
 }
 
 /// Fill the `2^(bits - len)` slots whose top `len` bits are `prefix`.
@@ -892,8 +887,8 @@ fn build_pair(t: &PairTable) -> FastPair {
 // Quad indices are < 16 and values in {-1, 0, 1} (stored as 2-bit two's
 // complement), so every narrowing below is exact.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn build_quad(q: &QuadTable) -> Box<[u16]> {
-    let mut lut = vec![0u16; 1 << QUAD_BITS];
+fn build_quad(q: &QuadTable) -> Box<[u16; 1 << QUAD_BITS]> {
+    let mut lut = Box::new([0u16; 1 << QUAD_BITS]);
     for (idx, (&code, &len)) in q.book.codes.iter().zip(q.book.lens.iter()).enumerate() {
         let len = u32::from(len);
         let mags = [
@@ -909,10 +904,16 @@ fn build_quad(q: &QuadTable) -> Box<[u16]> {
             for (k, &vk) in v.iter().enumerate() {
                 e |= (vk as u16 & 3) << (4 + 2 * k);
             }
-            fill(&mut lut, QUAD_BITS, (u32::from(code) << s) | sb, len + s, e);
+            fill(
+                &mut *lut,
+                QUAD_BITS,
+                (u32::from(code) << s) | sb,
+                len + s,
+                e,
+            );
         }
     }
-    lut.into_boxed_slice()
+    lut
 }
 
 /// Decode pairs into `out[*i..end]` while the bit budget lasts.
@@ -1251,6 +1252,16 @@ mod tests {
         let bits = pack(&[(0b1, 1)]);
         let mut r = BitReader::new(&bits);
         assert_eq!(PAIR_TABLES[1].read(&mut r), (0, 0));
+    }
+
+    /// [`fast_pair`] gives books 16 to 31 two tables between them.
+    #[test]
+    fn books_of_a_family_have_one_table() {
+        for (t, table) in PAIR_TABLES.iter().enumerate() {
+            let (own, shared) = (build_pair(table), fast_pair(t));
+            assert_eq!(own.bits, shared.bits, "table {t}");
+            assert_eq!(own.lut, shared.lut, "table {t}");
+        }
     }
 
     #[test]
