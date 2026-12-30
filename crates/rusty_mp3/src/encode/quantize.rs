@@ -881,6 +881,7 @@ const fn sixteenths(from: i32, by: i32) -> [f64; 256] {
 }
 
 /// `level`, which is below `N`, in a form that shows the compiler it is.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
 #[inline(always)]
 const fn within<const N: usize>(level: usize) -> usize {
     if N.is_power_of_two() {
@@ -896,6 +897,7 @@ const fn within<const N: usize>(level: usize) -> usize {
 /// decoder's `scale`, in four sums side by side, so no addition waits for the one
 /// before. `levels` holds `level^(4/3)` for every level the lines come to at `step`.
 /// The scalar ORACLE for [`error_sum_avx`].
+#[allow(clippy::inline_always)] // the kernels' last lines, with their table
 #[inline(always)]
 fn error_sum_scalar<const N: usize>(
     freq: &[f32],

@@ -101,8 +101,7 @@ pub(crate) fn short_runs(
             n += 1;
         }
     };
-    let mut first_short = 0;
-    if gi.mixed_block {
+    let first_short = if gi.mixed_block {
         let long_end = if header.version == MpegVersion::V1 {
             8
         } else {
@@ -120,8 +119,10 @@ pub(crate) fn short_runs(
                 top: 0,
             });
         }
-        first_short = 3;
-    }
+        3
+    } else {
+        0
+    };
     let gains = gi.subblock_gain.map(|g| gain - 8 * i32::from(g));
     let off = tables::sfb_short_offsets(header.sample_rate);
     for sfb in first_short..13 {

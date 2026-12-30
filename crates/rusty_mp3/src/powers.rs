@@ -8,12 +8,12 @@ use std::sync::OnceLock;
 use crate::dmath::Det;
 
 /// One more than the largest level a stream can hold: 15 and 13 `linbits`.
-pub(crate) const LEVELS: usize = 8207;
+pub const LEVELS: usize = 8207;
 /// Levels in the table that is always built. The full one takes a million
 /// instructions, as much as decoding thirty frames, and few streams need it.
-pub(crate) const LOW: usize = 256;
+pub const LOW: usize = 256;
 /// Levels in the table for the loud streams that go past [`LOW`].
-pub(crate) const MID: usize = 2048;
+pub const MID: usize = 2048;
 
 /// `2^(k/16)`, the half as [`dpowf`](Det::dpowf) rounds it in every power but `2^0.5` itself.
 const SIXTEENTHS: [f64; 16] = [
@@ -37,7 +37,7 @@ const SIXTEENTHS: [f64; 16] = [
 
 /// `2^(n/16)` for `n` in `-16_352..16_384`, where the result is a normal number.
 #[inline]
-pub(crate) const fn exp2_16(n: i32) -> f64 {
+pub const fn exp2_16(n: i32) -> f64 {
     debug_assert!(n >= -16_352 && n < 16_384);
     let whole = f64::from_bits(((1023 + (n >> 4)) as u64) << 52);
     if n == 8 {
@@ -48,26 +48,27 @@ pub(crate) const fn exp2_16(n: i32) -> f64 {
 
 /// `level^(4/3)` for the levels below [`LOW`].
 #[inline]
-pub(crate) fn low() -> &'static [f64; LOW] {
+pub fn low() -> &'static [f64; LOW] {
     static T: OnceLock<[f64; LOW]> = OnceLock::new();
     T.get_or_init(|| std::array::from_fn(four_thirds))
 }
 
 /// `level^(4/3)` for the levels below [`MID`].
 #[inline]
-pub(crate) fn mid() -> &'static [f64; MID] {
+pub fn mid() -> &'static [f64; MID] {
     static T: OnceLock<Box<[f64; MID]>> = OnceLock::new();
     T.get_or_init(|| longer(low()))
 }
 
 /// `level^(4/3)` for every level.
 #[inline]
-pub(crate) fn all() -> &'static [f64; LEVELS] {
+pub fn all() -> &'static [f64; LEVELS] {
     static T: OnceLock<Box<[f64; LEVELS]>> = OnceLock::new();
     T.get_or_init(|| longer(mid()))
 }
 
 /// The table that goes on from `start`.
+#[allow(clippy::unnecessary_box_returns)] // up to 64 KB, kept for good
 fn longer<const N: usize>(start: &[f64]) -> Box<[f64; N]> {
     let mut all = start.to_vec();
     all.extend((start.len()..N).map(four_thirds));
@@ -76,7 +77,7 @@ fn longer<const N: usize>(start: &[f64]) -> Box<[f64; N]> {
 
 /// `level^(4/3)`, from `low` (the table of [`low`]) if it is there.
 #[inline]
-pub(crate) fn power(low: &[f64; LOW], level: u32) -> f64 {
+pub fn power(low: &[f64; LOW], level: u32) -> f64 {
     match low.get(level as usize) {
         Some(&p) => p,
         None => high(level as usize),

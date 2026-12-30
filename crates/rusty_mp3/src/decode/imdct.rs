@@ -75,12 +75,12 @@ fn kernels() -> &'static Kernels {
             [w[6], w[7], w[8], w[9], w[10], w[11], 0.0, 0.0],
         ];
         Kernels {
-            cos12_t,
-            win_short_t,
             cos36,
             cos12,
             win,
             win_short,
+            cos12_t,
+            win_short_t,
         }
     })
 }

@@ -856,7 +856,7 @@ mod tests {
                     1 => BlockType::Stop,
                     _ => BlockType::Short,
                 },
-                mixed_block: r & 12 == 12,
+                mixed_block: r & 0b1100 == 0b1100,
                 ..Default::default()
             };
             let mut gi = [window(next() >> 8), window(next() >> 8)];
@@ -865,7 +865,7 @@ mod tests {
             for lines in &mut spectrum.lines[..channels] {
                 let r = next() >> 8;
                 let top = r as usize % if r & 1 == 0 { 600 } else { 60 };
-                for x in lines.iter_mut().take(if r & 14 == 0 { 0 } else { top }) {
+                for x in lines.iter_mut().take(if r & 0b1110 == 0 { 0 } else { top }) {
                     let r = next();
                     *x = if r >> 30 == 0 {
                         -0.0

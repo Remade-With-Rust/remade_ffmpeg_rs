@@ -198,7 +198,7 @@ pub(crate) fn fft_inline(re: &mut [f32], im: &mut [f32]) {
 }
 
 /// Length of the transform the hearing model runs, twice a frame.
-pub const SIZE: usize = 1024;
+pub(super) const SIZE: usize = 1024;
 
 /// A complex value in every lane.
 type Pair<L> = (L, L);
@@ -222,12 +222,12 @@ fn plain<L: Lanes>(a: Pair<L>, b: Pair<L>) -> (Pair<L>, Pair<L>) {
 /// The eight values from `at` on.
 #[allow(clippy::inline_always)] // compiled for its caller's lanes
 #[inline(always)]
-pub fn eight<L: Lanes>(x: &[f32; SIZE], at: usize) -> L {
+pub(super) fn eight<L: Lanes>(x: &[f32; SIZE], at: usize) -> L {
     L::load(x[at..at + 8].first_chunk().expect("eight values"))
 }
 
 /// Values by eights.
-pub type Eights = [[f32; 8]; SIZE / 8];
+pub(super) type Eights = [[f32; 8]; SIZE / 8];
 
 /// The twiddles of [`Twiddles`] for [`SIZE`], by eights: those of the stage of
 /// length `len` start at `len / 2`. The first three stages have less than eight and
@@ -295,7 +295,7 @@ fn two_stages<L: Lanes, const H: usize>(re: &mut Eights, im: &mut Eights, tw: &F
 /// exactly 1, which are left out: a result of zero may have the other sign.
 #[allow(clippy::inline_always)] // compiled for its caller's lanes
 #[inline(always)]
-pub fn fft_fixed<L: Lanes>(
+pub(super) fn fft_fixed<L: Lanes>(
     from: [&[f32; SIZE]; 2],
     window: &[f32; SIZE],
     re: &mut Eights,
@@ -468,7 +468,7 @@ mod tests {
                 _ => {}
             }
             let window: [f32; SIZE] = std::array::from_fn(|i| 1.0 - (i % 7) as f32 / 5.0);
-            let (mut re, mut im) = (from[0], from[1]);
+            let [mut re, mut im] = from;
             for x in [&mut re, &mut im] {
                 for (x, w) in x.as_flattened_mut().iter_mut().zip(&window) {
                     *x *= w;
@@ -491,6 +491,9 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn fixed_matches_the_general_one_in_avx() {
+        /// # Safety
+        ///
+        /// The CPU must have AVX.
         #[target_feature(enable = "avx")]
         unsafe fn wide() {
             fixed_matches_the_general_one::<crate::lanes::Avx>();

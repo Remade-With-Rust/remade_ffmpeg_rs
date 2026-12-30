@@ -807,7 +807,7 @@ struct FastPair {
 /// not hold.
 fn fast_pair(t: usize) -> &'static FastPair {
     static T: [OnceLock<FastPair>; 32] = [const { OnceLock::new() }; 32];
-    let t = if t < 16 { t } else { t & 24 };
+    let t = if t < 16 { t } else { t & 0x18 };
     T[t].get_or_init(|| build_pair(PAIR_TABLES[t]))
 }
 

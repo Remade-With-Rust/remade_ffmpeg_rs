@@ -668,9 +668,11 @@ impl Layer12Decode {
             .iter()
             .zip(pcm.chunks_exact_mut(GRANULE_LINES * channels))
         {
-            if let Some(out) = out.first_chunk_mut() {
-                let out = synthesis::as_uninit(out);
-                synthesis::polyphase_stereo_into([t0, t1], [&mut *f0, &mut *f1], *h0, out);
+            if channels == 2 {
+                if let Some(out) = out.first_chunk_mut() {
+                    let out = synthesis::as_uninit(out);
+                    synthesis::polyphase_stereo_into([t0, t1], [&mut *f0, &mut *f1], *h0, out);
+                }
             } else if let Some(out) = out.first_chunk_mut() {
                 synthesis::polyphase_into(t0, f0, *h0, synthesis::as_uninit(out));
             }
@@ -936,7 +938,7 @@ unsafe fn read_twelfth_avx2(
             br.skip(f.width);
             let levels = if let Some(levels) = f.levels.get(word as usize) {
                 _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(
-                    levels.map(|x| x as u8),
+                    levels.map(|x| x.to_le_bytes()[0]),
                 ))))
             } else {
                 let all = _mm256_set1_epi64x(word as i64);
