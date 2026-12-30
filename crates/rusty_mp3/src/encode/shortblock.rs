@@ -49,20 +49,14 @@ pub fn reorder_subband_to_bitstream(
 
 /// Uniformly quantize bitstream-order short-block lines at `global_gain`
 /// (`subblock_gain = 0`, flat scalefactors), the forward of the decoder's short
-/// requantization with those fields zero. Uses the precomputed `|freq|^(3/4)`
-/// (A1): each gain probe is a multiply-and-round, no per-line `powf`.
+/// requantization with those fields zero.
 fn quantize_uniform(
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
     gain: i32,
 ) -> [i32; GRANULE_LINES] {
-    // step = scale_inv^(3/4), scale_inv = 2^(-0.25·(gain−210)).
-    let step = exp2_16(-3 * (gain - 210));
     let mut coeffs = [0i32; GRANULE_LINES];
-    for (i, &x) in freq.iter().enumerate() {
-        let mag = super::quantize::level_from(xrp[i] * step);
-        coeffs[i] = if x < 0.0 { -mag } else { mag };
-    }
+    quantize_run(freq, xrp, gain, 0, 0, GRANULE_LINES, &mut coeffs);
     coeffs
 }
 
@@ -75,30 +69,8 @@ pub fn quantize_short(
     freq_bitstream: &[f32; GRANULE_LINES],
     bit_budget: usize,
 ) -> QuantizedGranule {
-    let xrp = super::quantize::xrpow(freq_bitstream); // A1: hoist |freq|^(3/4)
-    let ok = |g: i32| {
-        let coeffs = quantize_uniform(freq_bitstream, &xrp, g);
-        coeffs.iter().all(|&c| c.abs() <= MAX_UNCLIPPED)
-            && super::huffman::cost_short(header, &coeffs) <= bit_budget
-    };
-    let (mut lo, mut hi) = (0i32, 255i32);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if ok(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let coeffs = quantize_uniform(freq_bitstream, &xrp, lo);
-    let (mut side, _) = super::huffman::select(header, &coeffs, BlockType::Short);
-    side.global_gain = lo as u8;
-    side.scalefac_compress = 0; // flat scalefactors → zero scalefactor bits
-    QuantizedGranule {
-        coeffs,
-        side,
-        scalefactors: [0; 39],
-    }
+    let xrp = super::quantize::xrpow(freq_bitstream);
+    super::quantize::flat(header, freq_bitstream, &xrp, bit_budget, BlockType::Short)
 }
 
 /// Largest short scalefactor for band `b` under the MPEG-1 table: `slen1 <= 4`
@@ -156,10 +128,7 @@ fn quantize_run(
     coeffs: &mut [i32; GRANULE_LINES],
 ) {
     let step = exp2_16(6 * i32::from(s) - 3 * (gain - 210));
-    for i in lo..hi {
-        let mag = super::quantize::level_from(xrp[i] * step);
-        coeffs[i] = if freq[i] < 0.0 { -mag } else { mag };
-    }
+    super::quantize::quantize_even(lo..hi, step, freq, xrp, coeffs);
 }
 
 /// Noise energy of one (band, window) run at `gain` with scalefactor `s`.
@@ -211,12 +180,12 @@ pub fn quantize_short_slack(
     long_thresholds: &[f32; crate::frame::SFB_LONG],
     signal_energy: f32,
 ) -> QuantizedGranule {
-    let mut q = quantize_short(header, freq_bitstream, bit_budget);
+    let xrp = super::quantize::xrpow(freq_bitstream);
+    let mut q = super::quantize::flat(header, freq_bitstream, &xrp, bit_budget, BlockType::Short);
     if !short_shape_enabled() || header.version != crate::header::MpegVersion::V1 {
         return q;
     }
     let gain = i32::from(q.side.global_gain);
-    let xrp = super::quantize::xrpow(freq_bitstream);
     let off = tables::sfb_short_offsets(header.sample_rate);
     let mdct_energy: f32 = freq_bitstream.iter().map(|x| x * x).sum();
     let domain = if signal_energy > 1e-20 && mdct_energy > 1e-20 {

@@ -655,17 +655,17 @@ fn huff_cost(
     super::huffman::select(header, coeffs, block_type)
 }
 
-/// Quantize lines `..upto` at one `step`, leaving `out` as it is past them.
-fn quantize_even(
-    upto: usize,
+/// Quantize `lines` at one `step`, leaving `out` as it is around them.
+pub(super) fn quantize_even(
+    lines: std::ops::Range<usize>,
     step: f64,
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
     out: &mut [i32; GRANULE_LINES],
 ) {
     // One band instead of twenty-two, for the same kernel.
-    let mut off = [upto as u16; 23];
-    off[0] = 0;
+    let mut off = [lines.end as u16; 23];
+    off[0] = lines.start as u16;
     quantize_bands(&off, &[step; 22], freq, xrp, out);
 }
 
@@ -697,7 +697,7 @@ fn inner_gain(
     while lo < hi {
         let mid = (lo + hi) / 2;
         if mid >= floor {
-            quantize_even(upto, GAINS.0[mid as usize], freq, xrp, probe);
+            quantize_even(0..upto, GAINS.0[mid as usize], freq, xrp, probe);
             let (side, bits) = huff_cost(header, probe, block_type);
             if bits <= huff_budget {
                 std::mem::swap(&mut probe, &mut best);
@@ -839,7 +839,7 @@ fn shaping_allowed(header: &FrameHeader) -> bool {
 }
 
 /// One gain for every band: the finest that fits.
-fn flat(
+pub(super) fn flat(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
@@ -1573,7 +1573,7 @@ fn code(
 
 /// Smallest gain whose flat-scalefactor quantization doesn't clip — the finest
 /// representable step for this spectrum.
-fn nonclip_floor(xrp: &[f64; GRANULE_LINES]) -> i32 {
+pub(super) fn nonclip_floor(xrp: &[f64; GRANULE_LINES]) -> i32 {
     // Levels rise with `|x|`, so the loudest line decides.
     unclipped_from(peak_of(xrp))
 }
