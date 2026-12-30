@@ -1,0 +1,308 @@
+//! [`Mp3Decoder::with_keep_timing`]: a damaged stream keeps its timeline.
+//! Every frame the stream takes gives exactly its own length of audio, real
+//! or silence, so the audio after a damaged frame stays where it was.
+//!
+//! Every stream here is built in the test.
+
+use rusty_mp3::header::FrameHeader;
+use rusty_mp3::layer12::Layer12Header;
+use rusty_mp3::{DecodeHealth, DecodedAudio, Mp3Decoder, Mp3Encoder, Mp3EncoderConfig};
+
+const SPF: usize = 1152;
+
+fn frames_of(mut dec: Mp3Decoder, chunks: &[&[u8]]) -> (Vec<DecodedAudio>, DecodeHealth) {
+    let mut out = Vec::new();
+    for chunk in chunks {
+        dec.push(chunk);
+        while let Ok(f) = dec.next_frame() {
+            out.push(f);
+        }
+    }
+    dec.flush();
+    while let Ok(f) = dec.next_frame() {
+        out.push(f);
+    }
+    (out, dec.health())
+}
+
+fn decode(bytes: &[u8]) -> (Vec<DecodedAudio>, DecodeHealth) {
+    frames_of(Mp3Decoder::new(), &[bytes])
+}
+
+fn keep(bytes: &[u8]) -> (Vec<DecodedAudio>, DecodeHealth) {
+    frames_of(Mp3Decoder::new().with_keep_timing(true), &[bytes])
+}
+
+fn samples(frames: &[DecodedAudio]) -> usize {
+    frames
+        .iter()
+        .map(|f| f.samples.len() / usize::from(f.channels))
+        .sum()
+}
+
+fn silent(f: &DecodedAudio) -> bool {
+    f.samples.iter().all(|&s| s == 0.0)
+}
+
+fn fnv1a(frames: &[DecodedAudio]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for s in frames.iter().flat_map(|f| &f.samples) {
+        for b in s.to_bits().to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Two seconds of 128 kbps stereo Layer III, and where each frame starts.
+fn layer3_stream() -> (Vec<u8>, Vec<usize>) {
+    let pcm: Vec<f32> = (0..2 * 44100)
+        .flat_map(|i| {
+            let click = if i % 4000 < 40 { 0.4 } else { 0.0 };
+            let l = 0.3 * (i as f32 * 0.05).sin() + click * (i as f32 * 1.3).sin();
+            [l, 0.25 * (i as f32 * 0.031).sin()]
+        })
+        .collect();
+    let mut enc = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 128,
+        vbr_quality: None,
+    });
+    enc.push_pcm_f32(&pcm, 2, 44100).unwrap();
+    enc.finish();
+    let mut mp3 = Vec::new();
+    while let Ok(p) = enc.next_packet() {
+        mp3.extend_from_slice(&p);
+    }
+    let (mut at, mut starts) = (0, Vec::new());
+    while at + 4 <= mp3.len() {
+        let h = FrameHeader::parse([mp3[at], mp3[at + 1], mp3[at + 2], mp3[at + 3]]).unwrap();
+        starts.push(at);
+        at += h.frame_size();
+    }
+    assert_eq!(at, mp3.len());
+    (mp3, starts)
+}
+
+/// `kept` is `dropped` with frames of silence put in: every frame of the
+/// default decode comes out of the timing-keeping one, in order, bit for bit.
+fn only_silence_added(dropped: &[DecodedAudio], kept: &[DecodedAudio]) -> bool {
+    let mut it = dropped.iter().peekable();
+    for f in kept {
+        match it.peek() {
+            Some(d) if d.samples == f.samples => {
+                it.next();
+            }
+            _ if silent(f) => {}
+            _ => return false,
+        }
+    }
+    it.next().is_none()
+}
+
+/// The xorshift stream the flips are drawn from: the same on every target.
+fn xorshift(state: &mut u32) -> u32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    *state
+}
+
+/// Bits flipped in the side information and main data of every fourth frame,
+/// never in a header.
+fn bit_flipped(mp3: &[u8], starts: &[usize]) -> Vec<u8> {
+    let mut hurt = mp3.to_vec();
+    let mut seed = 0x9E37_79B9;
+    for (k, &at) in starts.iter().enumerate().skip(3).step_by(4) {
+        let end = starts.get(k + 1).copied().unwrap_or(mp3.len());
+        for _ in 0..12 {
+            let i = at + 4 + xorshift(&mut seed) as usize % (end - at - 4);
+            hurt[i] ^= 1 << (xorshift(&mut seed) % 8);
+        }
+    }
+    hurt
+}
+
+#[test]
+fn an_intact_stream_decodes_the_same_either_way() {
+    let (mp3, starts) = layer3_stream();
+    let (dropped, dh) = decode(&mp3);
+    let (kept, kh) = keep(&mp3);
+    assert_eq!(dropped.len(), starts.len());
+    assert_eq!(fnv1a(&dropped), fnv1a(&kept));
+    assert_eq!(dh, kh);
+    assert_eq!(
+        kh,
+        DecodeHealth {
+            real_frames: starts.len() as u64,
+            concealed_frames: 0
+        }
+    );
+}
+
+/// The crate's wasm fixture, and where each frame starts: after its `ID3v2`
+/// tag, up to whatever follows the last frame.
+fn fixture() -> (Vec<u8>, Vec<usize>) {
+    let mp3 = include_bytes!("../examples/wasmcheck_fixture.mp3").to_vec();
+    let tag = mp3[6..10]
+        .iter()
+        .fold(0usize, |a, &x| (a << 7) | usize::from(x));
+    let (mut at, mut starts) = (10 + tag, Vec::new());
+    while let Some(h) = mp3
+        .get(at..at + 4)
+        .and_then(|b| FrameHeader::parse([b[0], b[1], b[2], b[3]]).ok())
+        .filter(|h| at + h.frame_size() <= mp3.len())
+    {
+        starts.push(at);
+        at += h.frame_size();
+    }
+    (mp3, starts)
+}
+
+#[test]
+fn bit_flipped_bodies_keep_every_frame() {
+    for (mp3, starts) in [layer3_stream(), fixture()] {
+        let end = starts.last().map(|&at| {
+            at + FrameHeader::parse([mp3[at], mp3[at + 1], mp3[at + 2], mp3[at + 3]])
+                .unwrap()
+                .frame_size()
+        });
+        let hurt = bit_flipped(&mp3[..end.unwrap()], &starts);
+        let (dropped, dh) = decode(&hurt);
+        let (kept, kh) = keep(&hurt);
+        let spf = kept[0].samples.len() / usize::from(kept[0].channels);
+        assert!(dropped.len() < starts.len(), "no frame was refused");
+        assert_eq!(kept.len(), starts.len());
+        assert_eq!(samples(&kept), starts.len() * spf);
+        assert!(kept
+            .iter()
+            .all(|f| (f.channels, f.sample_rate) == (kept[0].channels, kept[0].sample_rate)));
+        assert!(only_silence_added(&dropped, &kept));
+        assert_eq!(kh.real_frames, dh.real_frames);
+        assert_eq!(
+            kh.concealed_frames,
+            dh.concealed_frames + (starts.len() - dropped.len()) as u64
+        );
+        assert_eq!(kh.real_frames + kh.concealed_frames, starts.len() as u64);
+    }
+}
+
+/// The same samples on every target: the bit-flipped fixture, pinned.
+#[test]
+fn bit_flipped_fixture_is_pinned() {
+    let (mp3, starts) = fixture();
+    let hurt = bit_flipped(&mp3, &starts);
+    let (kept, kh) = keep(&hurt);
+    assert_eq!(kept.len(), starts.len());
+    assert_eq!(
+        kh,
+        DecodeHealth {
+            real_frames: starts.len() as u64 - 1,
+            concealed_frames: 1
+        }
+    );
+    assert_eq!(fnv1a(&kept), 0x8f16_2bf0_4d65_1384, "{:#x}", fnv1a(&kept));
+}
+
+#[test]
+fn bodies_of_nothing_but_0xff_are_silence_and_no_real_frame() {
+    let (mp3, starts) = layer3_stream();
+    let mut hurt = mp3.clone();
+    for (k, &at) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(mp3.len());
+        hurt[at + 4..end].fill(0xFF);
+    }
+    let (dropped, dh) = decode(&hurt);
+    assert!(dropped.is_empty());
+    assert_eq!(dh.real_frames, 0);
+    let (kept, kh) = keep(&hurt);
+    assert_eq!(kept.len(), starts.len());
+    assert_eq!(samples(&kept), starts.len() * SPF);
+    assert!(kept.iter().all(silent));
+    assert_eq!(
+        kh,
+        DecodeHealth {
+            real_frames: 0,
+            concealed_frames: starts.len() as u64
+        }
+    );
+}
+
+#[test]
+fn a_truncated_last_frame_keeps_its_place() {
+    let (mp3, starts) = layer3_stream();
+    let last = *starts.last().unwrap();
+    let cut = &mp3[..last + (mp3.len() - last) / 2];
+    let (dropped, _) = decode(cut);
+    assert_eq!(dropped.len(), starts.len() - 1);
+    let (kept, kh) = keep(cut);
+    assert_eq!(kept.len(), starts.len());
+    assert_eq!(samples(&kept), starts.len() * SPF);
+    assert_eq!(kh.real_frames + kh.concealed_frames, starts.len() as u64);
+    assert_eq!(fnv1a(&kept[..dropped.len()]), fnv1a(&dropped));
+    // Fed a few bytes at a time, and flushed twice, it decides the same.
+    let chunks: Vec<&[u8]> = cut.chunks(97).collect();
+    let mut dec = Mp3Decoder::new().with_keep_timing(true);
+    let mut streamed = Vec::new();
+    for chunk in &chunks {
+        dec.push(chunk);
+        while let Ok(f) = dec.next_frame() {
+            streamed.push(f);
+        }
+    }
+    dec.flush();
+    dec.flush();
+    while let Ok(f) = dec.next_frame() {
+        streamed.push(f);
+    }
+    assert_eq!(fnv1a(&streamed), fnv1a(&kept));
+    assert_eq!(dec.health(), kh);
+}
+
+#[test]
+fn garbage_between_frames_moves_nothing() {
+    let (mp3, starts) = layer3_stream();
+    let junk: Vec<u8> = (0..1000).map(|i| (i * 7 % 251) as u8 & 0x7F).collect();
+    let k = starts[30];
+    let hurt = [&mp3[..k], &junk, &mp3[k..]].concat();
+    let (dropped, _) = decode(&hurt);
+    assert_eq!(dropped.len(), starts.len() - 1);
+    let (kept, kh) = keep(&hurt);
+    assert_eq!(kept.len(), starts.len());
+    assert_eq!(samples(&kept), starts.len() * SPF);
+    assert_eq!(fnv1a(&kept), fnv1a(&decode(&mp3).0));
+    assert_eq!(
+        kh,
+        DecodeHealth {
+            real_frames: starts.len() as u64,
+            concealed_frames: 0
+        }
+    );
+}
+
+#[test]
+fn refused_layer1_frames_give_silence_of_their_length() {
+    let header = [0xFF, 0xFF, 0x18, 0xC0];
+    let size = Layer12Header::parse(header).unwrap().frame_size().unwrap();
+    let mut file = Vec::new();
+    for _ in 0..4 {
+        file.extend_from_slice(&header);
+        file.resize(file.len() + size - 4, 0);
+    }
+    let at = file.len() * 30 / 100;
+    for j in 0..16 {
+        file[at + j * 7] ^= 0x5A;
+    }
+    let (dropped, _) = decode(&file);
+    assert_eq!(dropped.len(), 1);
+    let (kept, kh) = keep(&file);
+    assert_eq!(samples(&kept), 4 * 384);
+    assert!(kept.iter().all(silent));
+    assert_eq!(
+        kh,
+        DecodeHealth {
+            real_frames: 1,
+            concealed_frames: 3
+        }
+    );
+}

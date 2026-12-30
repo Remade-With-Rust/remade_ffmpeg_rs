@@ -9,6 +9,14 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`Mp3Decoder::with_keep_timing`**: a damaged stream keeps its timeline. Every frame
+  the stream takes gives its own length of audio, as silence when it cannot be
+  decoded, so the audio after a damaged frame stays where it was. `Mp3Decoder::health`
+  reports how many frames were real and how many concealed. The default decode is
+  unchanged.
+
 ## [1.8.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.0...rusty_mp3-v1.8.1) - 2026-12-24
 
 Faster MP3 decoding on aarch64, and stronger tests. All of it is from ishubham21 (#373).
