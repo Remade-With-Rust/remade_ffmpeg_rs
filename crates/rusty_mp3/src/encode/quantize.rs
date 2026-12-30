@@ -729,6 +729,49 @@ pub(crate) fn loops_from(
     off_by: &mut i32,
     distance: Option<i32>,
 ) -> QuantizedGranule {
+    if crate::silent(freq) {
+        return silence(header, bit_budget, block_type, off_by, distance);
+    }
+    loops_over(header, freq, psy, bit_budget, block_type, off_by, distance)
+}
+
+/// What [`loops_over`] makes of a spectrum of zeros, without its searches: every gain
+/// fits and hides all, so [`flat`] takes the first and [`shape`] the last.
+fn silence(
+    header: &FrameHeader,
+    bit_budget: usize,
+    block_type: BlockType,
+    off_by: &mut i32,
+    distance: Option<i32>,
+) -> QuantizedGranule {
+    let shaped = shaping_allowed(header);
+    let mut granule = QuantizedGranule::default();
+    granule.side = huff_cost(header, &granule.coeffs, block_type).0;
+    granule.side.global_gain = if shaped { 255 } else { 0 };
+    granule.side.scalefac_compress = choose_compress(&[0; 22]).0;
+    super::huffman::resplit(header, &mut granule);
+    if shaped && distance.is_none() {
+        // The search guesses the nearest distance and goes down to it from its start,
+        // unless the first try meets the budget exactly.
+        *off_by = if bit_budget == 0 {
+            (*off_by).clamp(0, FARTHEST - NEAREST)
+        } else {
+            0
+        };
+    }
+    granule
+}
+
+/// [`loops_from`] for a spectrum with something in it.
+fn loops_over(
+    header: &FrameHeader,
+    freq: &[f32; GRANULE_LINES],
+    psy: &PsyResult,
+    bit_budget: usize,
+    block_type: BlockType,
+    off_by: &mut i32,
+    distance: Option<i32>,
+) -> QuantizedGranule {
     let xrp = xrpow(freq);
     let flat = || {
         let mut granule = flat(header, freq, &xrp, bit_budget, block_type);
@@ -1813,6 +1856,51 @@ mod q6_tests {
             copyright: false,
             original: true,
             emphasis: 0,
+        }
+    }
+
+    #[test]
+    fn silence_is_what_the_searches_make_of_it() {
+        let mut freq = [0f32; GRANULE_LINES];
+        freq[7] = -0.0;
+        for (version, sample_rate) in [
+            (crate::header::MpegVersion::V1, 44_100),
+            (crate::header::MpegVersion::V1, 32_000),
+            (crate::header::MpegVersion::V2, 24_000),
+        ] {
+            let header = FrameHeader {
+                version,
+                sample_rate,
+                ..hdr()
+            };
+            for block_type in [BlockType::Long, BlockType::Start, BlockType::Stop] {
+                for budget in [0, 1, 40, 700, 4095] {
+                    for off in [-300, -7, 0, 7, 90, 400] {
+                        for distance in [None, Some(-20), Some(60)] {
+                            for hidden in [1e-9, 1.0] {
+                                let psy = PsyResult {
+                                    block_type,
+                                    thresholds: [hidden; 22],
+                                    perceptual_entropy: 0.0,
+                                    signal_energy: 0.0,
+                                };
+                                let (mut a, mut b) = (off, off);
+                                let want = loops_over(
+                                    &header, &freq, &psy, budget, block_type, &mut a, distance,
+                                );
+                                let got = loops_from(
+                                    &header, &freq, &psy, budget, block_type, &mut b, distance,
+                                );
+                                let what = format!(
+                                    "{sample_rate} Hz {block_type:?} {budget} {off} {distance:?}"
+                                );
+                                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{what}");
+                                assert_eq!(a, b, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

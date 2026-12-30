@@ -751,6 +751,16 @@ impl Mp3Encode {
                     continue;
                 }
                 let gpcm = &raw[ch][gr * GRANULE_LINES..];
+                // Silence in and nothing left of what came before: silence out.
+                if gpcm
+                    .first_chunk::<GRANULE_LINES>()
+                    .is_some_and(|x| crate::silent(x))
+                    && crate::silent(&self.analysis_fifo[ch])
+                    && crate::silent(&self.mdct_overlap[ch])
+                {
+                    analyzed.push(([0.0; GRANULE_LINES], psy, bt));
+                    continue;
+                }
                 let sub = prof::time(&prof::FILTERBANK, || {
                     filterbank::analyze(gpcm, &mut self.analysis_fifo[ch])
                 });
