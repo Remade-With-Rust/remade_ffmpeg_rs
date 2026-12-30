@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use crate::bitio::BitReader;
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
+use crate::powers::{self, LOW};
 use crate::tables;
 
 use super::requantize::Run;
@@ -462,22 +463,16 @@ pub(crate) fn decode_dequant_coded(
 ) -> usize {
     // No up-front fill: `decode_into` writes every line below the rzero count it
     // returns (empty-book regions included), so only the tail is zeroed, after.
-    let pow2q = super::requantize::pow2_quarter_table();
     let gain = i32::from(gi.global_gain) - 210;
     let mut scales = [0f64; 22];
     for (b, s) in scales.iter_mut().enumerate() {
         let pre = i32::from(if gi.preflag { tables::PRETAB[b] } else { 0 });
-        *s = super::requantize::band_scale(
-            pow2q,
-            gain,
-            gi.scalefac_scale,
-            i32::from(sf.long[b]) + pre,
-        );
+        *s = super::requantize::band_scale(gain, gi.scalefac_scale, i32::from(sf.long[b]) + pre);
     }
     let off = tables::sfb_long_offsets(header.sample_rate);
     let mut sink = DeqSink {
         out,
-        pow: super::requantize::pow43_table(),
+        pow: powers::low(),
         small: small_powers(),
         scales,
         off,
@@ -544,7 +539,7 @@ static UNITS: [[f32; 4]; 256] = {
 fn small_powers() -> &'static [f64; 32] {
     static T: OnceLock<[f64; 32]> = OnceLock::new();
     T.get_or_init(|| {
-        let pow = super::requantize::pow43_table();
+        let pow = powers::low();
         std::array::from_fn(|v| if v < 16 { pow[v] } else { -pow[32 - v] })
     })
 }
@@ -558,7 +553,7 @@ fn pair_powers(small: &[f64; 32], e: u16) -> [f64; 2] {
 
 struct DeqSink<'a> {
     out: &'a mut [f32; GRANULE_LINES],
-    pow: &'static [f64],
+    pow: &'static [f64; LOW],
     small: &'static [f64; 32],
     scales: [f64; 22],
     off: &'static [u16; 23],
@@ -642,7 +637,7 @@ pub(crate) fn decode_dequant_short(
     let (runs, count) = super::requantize::short_runs(header, gi, sf);
     let mut sink = ShortSink {
         out,
-        pow: super::requantize::pow43_table(),
+        pow: powers::low(),
         small: small_powers(),
         runs: &runs,
         at: 0,
@@ -658,7 +653,7 @@ pub(crate) fn decode_dequant_short(
 /// Where a short block's values go: see [`decode_dequant_short`].
 struct ShortSink<'a> {
     out: &'a mut [f32; GRANULE_LINES],
-    pow: &'static [f64],
+    pow: &'static [f64; LOW],
     small: &'static [f64; 32],
     runs: &'a [Run; Run::MOST],
     /// The run of the last line written, which only ever moves up, and its number.
@@ -696,7 +691,7 @@ impl ShortSink<'_> {
 impl LineSink for ShortSink<'_> {
     #[inline]
     fn put(&mut self, i: usize, v: i32) {
-        let x = f64::from(v.signum()) * self.pow[v.unsigned_abs() as usize];
+        let x = f64::from(v.signum()) * powers::power(self.pow, v.unsigned_abs());
         self.set(i, x);
     }
     #[inline]

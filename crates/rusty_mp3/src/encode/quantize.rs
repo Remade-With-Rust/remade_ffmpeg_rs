@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
+use crate::powers::{self, exp2_16};
 
 use super::masking::{log2, sum_of};
 use super::psychoacoustic::PsyResult;
@@ -35,27 +36,12 @@ pub const MAX_LEVEL: i32 = 8206;
 /// `nint` recovers the intended level.
 pub const QUANT_BIAS: f64 = 0.0946;
 
-/// `level^(4/3)` for every level.
-fn requant_table() -> &'static [f64; MAX_LEVEL as usize + 1] {
-    static T: OnceLock<Box<[f64; MAX_LEVEL as usize + 1]>> = OnceLock::new();
-    T.get_or_init(|| {
-        let all: Vec<f64> = (0..=MAX_LEVEL)
-            .map(|i| f64::from(i).dpowf(4.0 / 3.0))
-            .collect();
-        all.try_into().expect("one entry a level")
-    })
-}
-
 /// `|level|^(4/3)`, table-backed for the `0..=MAX_LEVEL` magnitudes — the
 /// requantization power law (the same curve the decoder applies, factored out so
 /// the encoder's rate loop can predict what the decoder will reconstruct).
 #[must_use]
 pub fn requant_magnitude(level: i32) -> f64 {
-    let t = requant_table();
-    let a = level.unsigned_abs() as usize;
-    t.get(a)
-        .copied()
-        .unwrap_or_else(|| (a as f64).dpowf(4.0 / 3.0))
+    powers::power(powers::low(), level.unsigned_abs())
 }
 
 /// Forward-quantize a (positive) frequency-line magnitude to its integer level
@@ -224,28 +210,10 @@ impl Default for QuantizedGranule {
 /// still called libm `round` once per frequency line, which dominated the same
 /// loop; with that call gone the baseline moved, and a refutation expires when
 /// its baseline moves.
-fn sf_step_lut() -> &'static [f64; 256] {
-    static T: OnceLock<[f64; 256]> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut t = [0f64; 256];
-        for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.dpowf(0.75 * SF_MULT * s as f64);
-        }
-        t
-    })
-}
+static SF_STEP: [f64; 256] = sixteenths(0, 6);
 
-/// `2^(-SF_MULT · s)` — the requantization mirror of [`sf_step_lut`].
-fn sf_inv_lut() -> &'static [f64; 256] {
-    static T: OnceLock<[f64; 256]> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut t = [0f64; 256];
-        for (s, v) in t.iter_mut().enumerate() {
-            *v = 2f64.dpowf(-SF_MULT * s as f64);
-        }
-        t
-    })
-}
+/// `2^(-SF_MULT · s)` — the requantization mirror of [`SF_STEP`].
+static SF_INV: [f64; 256] = sixteenths(0, -8);
 
 /// Largest non-clipping quantized level. Above this the value would saturate at
 /// `MAX_LEVEL`, losing precision — so a gain that produces it is *too fine*.
@@ -324,10 +292,7 @@ fn quantize_into(
     out: &mut [i32; GRANULE_LINES],
 ) {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    let base = -0.25 * f64::from(gain - 210);
-    // One `exp2` for the granule; the per-band factor is a table lookup.
-    let step_base = 2f64.dpowf(0.75 * base);
-    let sf_step = sf_step_lut();
+    let step_base = exp2_16(-3 * (gain - 210));
     // Band 21 is uncoded, i.e. always scalefactor 0. Expressing that as
     // `if b < 21 { sf[b] } else { 0 }` puts two compares and a branch INSIDE the
     // band loop for a condition true 21 times out of 22; zeroing the entry once
@@ -339,18 +304,7 @@ fn quantize_into(
         let s = sfx[b];
         // step = scale_inv^(3/4): the per-band factor applied to the precomputed
         // |freq|^(3/4), instead of re-powering |freq|·scale_inv per line.
-        //
-        // Prometheus `perf002` (PRUNED 2026-07-08): factoring this into
-        // `2^(0.75·base)·LUT[sf]` (per-band `powf`→LUT) was byte-identical but NOT
-        // measurably faster (delta within run-to-run noise). Unlike xrpow's
-        // `powf(0.75)` (arbitrary exponent → a real libm call → 8×), `2f64.dpowf(y)`
-        // is base-2 and LLVM already lowers it to a fast `exp2` — so a LUT saves
-        // nothing. Reverted; recorded in the Prometheus ledger.
-        // VERIFIED 2026-07-08 at the asm level: rewriting these four base-2
-        // `2f64.dpowf(x)` sites as explicit `x.exp2()` left the emitted call
-        // counts identical (exp2=15/pow=10/powf=4 both ways) — the compiler
-        // already does it, so `powf→exp2` is a genuine no-op. Don't re-try it.
-        steps[b] = step_base * sf_step[s as usize];
+        steps[b] = step_base * SF_STEP[s as usize];
     }
     let simd = crate::decode::isa::use_simd();
     if simd {
@@ -586,9 +540,8 @@ fn quantize_band_in_place(
     coeffs: &mut [i32; GRANULE_LINES],
 ) {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    let base = -0.25 * f64::from(gain - 210);
-    let s = f64::from(if b < 21 { sf_b } else { 0 });
-    let step = 2f64.dpowf(0.75 * (base + SF_MULT * s));
+    let s = i32::from(if b < 21 { sf_b } else { 0 });
+    let step = exp2_16(6 * s - 3 * (gain - 210));
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     for i in lo..hi {
         let mag = level_from(xrp[i] * step);
@@ -607,7 +560,7 @@ fn band_noise_one(
     b: usize,
 ) -> f32 {
     let off = crate::tables::sfb_long_offsets(header.sample_rate);
-    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210)) * sf_inv_lut()[sf_b as usize];
+    let scale = exp2_16(4 * (gain - 210)) * SF_INV[sf_b as usize];
     let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
     let mut e = 0f64;
     for i in lo..hi {
@@ -631,10 +584,9 @@ fn band_noise(
     let mut noise = [0f32; 21];
     // Same factoring as `quantize_with_sf`: the granule term is one `exp2`, the
     // per-band term is a table lookup on the integer scalefactor.
-    let scale_base = 2f64.dpowf(0.25 * f64::from(gain - 210));
-    let sf_inv = sf_inv_lut();
+    let scale_base = exp2_16(4 * (gain - 210));
     for (b, n) in noise.iter_mut().enumerate() {
-        let scale = scale_base * sf_inv[sf[b] as usize];
+        let scale = scale_base * SF_INV[sf[b] as usize];
         let (lo, hi) = (off[b] as usize, (off[b + 1] as usize).min(GRANULE_LINES));
         let mut e = 0f64;
         for i in lo..hi {
@@ -857,30 +809,46 @@ fn flat(
 
 /// `2^(-3/16 (g - 210))`, the quantizer's factor on `|x|^(3/4)`, and
 /// `2^(1/4 (g - 210))`, the decoder's on `level^(4/3)`, for every gain.
-fn gain_tables() -> &'static ([f64; 256], [f64; 256]) {
-    static T: OnceLock<([f64; 256], [f64; 256])> = OnceLock::new();
-    T.get_or_init(|| {
-        let at = |g: usize| 0.25 * (g as f64 - 210.0);
-        (
-            std::array::from_fn(|g| 2f64.dpowf(-0.75 * at(g))),
-            std::array::from_fn(|g| 2f64.dpowf(at(g))),
-        )
-    })
+static GAINS: ([f64; 256], [f64; 256]) = (sixteenths(3 * 210, -3), sixteenths(-4 * 210, 4));
+
+/// `2^((from + by * i) / 16)` for every `i`.
+const fn sixteenths(from: i32, by: i32) -> [f64; 256] {
+    let mut t = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = exp2_16(from + by * i as i32);
+        i += 1;
+    }
+    t
+}
+
+/// `level`, which is below `N`, in a form that shows the compiler it is.
+#[inline(always)]
+const fn within<const N: usize>(level: usize) -> usize {
+    if N.is_power_of_two() {
+        level & (N - 1)
+    } else if level < N {
+        level
+    } else {
+        N - 1
+    }
 }
 
 /// The squared error of quantizing lines with the encoder's factor `step` and the
 /// decoder's `scale`, in four sums side by side, so no addition waits for the one
-/// before. The scalar ORACLE for [`error_sum_avx`].
-fn error_sum_scalar(
+/// before. `levels` holds `level^(4/3)` for every level the lines come to at `step`.
+/// The scalar ORACLE for [`error_sum_avx`].
+#[inline(always)]
+fn error_sum_scalar<const N: usize>(
     freq: &[f32],
     xrp: &[f64],
     step: f64,
     scale: f64,
-    levels: &[f64; MAX_LEVEL as usize + 1],
+    levels: &[f64; N],
 ) -> f64 {
     let error = |x: f32, p: f64| {
         let level = level_from(p * step) as usize;
-        let d = f64::from(x.abs()) - levels[level.min(MAX_LEVEL as usize)] * scale;
+        let d = f64::from(x.abs()) - levels[within::<N>(level)] * scale;
         d * d
     };
     let mut sums = [0f64; 4];
@@ -904,12 +872,12 @@ fn error_sum_scalar(
 /// AVX must be available. All loads are from `chunks_exact(4)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
-unsafe fn error_sum_avx(
+unsafe fn error_sum_avx<const N: usize>(
     freq: &[f32],
     xrp: &[f64],
     step: f64,
     scale: f64,
-    levels: &[f64; MAX_LEVEL as usize + 1],
+    levels: &[f64; N],
 ) -> f64 {
     use std::arch::x86_64::*;
     let vstep = _mm256_set1_pd(step);
@@ -930,8 +898,7 @@ unsafe fn error_sum_avx(
         let m = _mm256_sub_pd(_mm256_mul_pd(p, vstep), bias);
         let c = _mm256_min_pd(_mm256_max_pd(m, zero), max);
         let level = _mm256_cvttpd_epi32(_mm256_add_pd(c, half));
-        // Between 0 and MAX_LEVEL by the clamp; `min` is for the compiler.
-        let at = |i: i32| levels[(i as u32).min(MAX_LEVEL as u32) as usize];
+        let at = |i: i32| levels[within::<N>(i as u32 as usize)];
         let value = _mm256_set_pd(
             at(_mm_extract_epi32::<3>(level)),
             at(_mm_extract_epi32::<2>(level)),
@@ -955,12 +922,12 @@ unsafe fn error_sum_avx(
 /// # Safety
 /// NEON is baseline on AArch64. All loads are from `chunks_exact(4)`.
 #[cfg(target_arch = "aarch64")]
-unsafe fn error_sum_neon(
+unsafe fn error_sum_neon<const N: usize>(
     freq: &[f32],
     xrp: &[f64],
     step: f64,
     scale: f64,
-    levels: &[f64; MAX_LEVEL as usize + 1],
+    levels: &[f64; N],
 ) -> f64 {
     use std::arch::aarch64::*;
     let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
@@ -979,7 +946,7 @@ unsafe fn error_sum_neon(
             let m = vsubq_f64(vmulq_f64(p, vstep), bias);
             vcvtq_s64_f64(vaddq_f64(vminq_f64(vmaxq_f64(m, zero), max), half))
         };
-        let at = |i: i64| levels[(i as usize).min(MAX_LEVEL as usize)];
+        let at = |i: i64| levels[within::<N>(i as usize)];
         let value = |l: int64x2_t| {
             let v = vdupq_n_f64(at(vgetq_lane_s64::<0>(l)));
             vsetq_lane_f64::<1>(at(vgetq_lane_s64::<1>(l)), v)
@@ -1014,12 +981,12 @@ unsafe fn error_sum_neon(
 /// # Safety
 /// `simd128` is a compile-time feature here. All loads are from `chunks_exact(4)`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn error_sum_wasm(
+unsafe fn error_sum_wasm<const N: usize>(
     freq: &[f32],
     xrp: &[f64],
     step: f64,
     scale: f64,
-    levels: &[f64; MAX_LEVEL as usize + 1],
+    levels: &[f64; N],
 ) -> f64 {
     use std::arch::wasm32::*;
     let (x4, p4) = (freq.chunks_exact(4), xrp.chunks_exact(4));
@@ -1031,7 +998,7 @@ unsafe fn error_sum_wasm(
         f64x2_splat(f64::from(MAX_LEVEL)),
         f64x2_splat(0.5),
     );
-    let at = |i: i32| levels[(i as usize).min(MAX_LEVEL as usize)];
+    let at = |i: i32| levels[within::<N>(i as usize)];
     let value = |p: v128| {
         let m = f64x2_sub(f64x2_mul(p, vstep), bias);
         let l = i32x4_trunc_sat_f64x2_zero(f64x2_add(f64x2_min(f64x2_max(m, zero), max), half));
@@ -1071,12 +1038,12 @@ unsafe fn error_sum_wasm(
 
 /// [`error_sum_scalar`] by this CPU's kernel.
 #[inline]
-fn error_sum(
+fn error_sum<const N: usize>(
     freq: &[f32],
     xrp: &[f64],
     step: f64,
     scale: f64,
-    levels: &[f64; MAX_LEVEL as usize + 1],
+    levels: &[f64; N],
 ) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if crate::decode::isa::use_simd() {
@@ -1101,11 +1068,12 @@ fn error_sum(
 /// `4/3 * 2^(3/16 gain) * x^(1/4)`.
 const RISE: f32 = 0.375;
 
-/// The lookup tables [`Noise`] reads, fetched once a granule.
+/// What the bands of a granule share: its largest `|x|^(3/4)` and the table for the
+/// levels of all but the loudest and finest.
 #[derive(Clone, Copy)]
-struct Tables {
-    gains: &'static ([f64; 256], [f64; 256]),
-    levels: &'static [f64; MAX_LEVEL as usize + 1],
+struct Shared {
+    peak: f64,
+    low: &'static [f64; powers::LOW],
 }
 
 /// The noise one band makes, measured at a few gains and worked out between them.
@@ -1116,29 +1084,38 @@ struct Tables {
 struct Noise<'a> {
     freq: &'a [f32],
     xrp: &'a [f64],
-    tables: Tables,
+    shared: Shared,
     /// Gains measured, lowest first, and `log2` of the noise there.
     known: [(i32, f32); 16],
     count: usize,
 }
 
 impl<'a> Noise<'a> {
-    fn new(freq: &'a [f32], xrp: &'a [f64], tables: Tables) -> Self {
+    fn new(freq: &'a [f32], xrp: &'a [f64], shared: Shared) -> Self {
         Self {
             freq,
             xrp,
-            tables,
+            shared,
             known: [(0, 0.0); 16],
             count: 0,
         }
     }
 
     /// `log2` of the noise at `gain`, by quantizing there.
+    #[inline]
     fn measure(&self, gain: i32) -> f32 {
-        let Tables { gains, levels } = self.tables;
         let g = gain.clamp(0, 255) as usize;
-        let (step, scale) = (gains.0[g], gains.1[g]);
-        let sum = error_sum(self.freq, self.xrp, step, scale, levels);
+        let (step, scale) = (GAINS.0[g], GAINS.1[g]);
+        let Shared { peak, low } = self.shared;
+        // Rounding adds less than one.
+        let top = peak * step + 1.0;
+        let sum = if top < powers::LOW as f64 {
+            error_sum(self.freq, self.xrp, step, scale, low)
+        } else if top < powers::MID as f64 {
+            error_sum(self.freq, self.xrp, step, scale, powers::mid())
+        } else {
+            error_sum(self.freq, self.xrp, step, scale, powers::all())
+        };
         log2(sum as f32 + 1e-30)
     }
 
@@ -1245,15 +1222,16 @@ fn shape(
     let whole = energy.map(|e| log2(e + 1e-30));
     let target: [f32; 21] =
         std::array::from_fn(|b| BY_MASK * log2(hidden[b].max(1e-30)) + (1.0 - BY_MASK) * whole[b]);
-    let tables = Tables {
-        gains: gain_tables(),
-        levels: requant_table(),
+    let peak = peak_of(xrp);
+    let shared = Shared {
+        peak,
+        low: powers::low(),
     };
     let mut noise: [Noise; 21] = std::array::from_fn(|b| {
         let lines = usize::from(off[b])..usize::from(off[b + 1]).min(GRANULE_LINES);
-        Noise::new(&freq[lines.clone()], &xrp[lines], tables)
+        Noise::new(&freq[lines.clone()], &xrp[lines], shared)
     });
-    let floor = nonclip_floor(xrp);
+    let floor = unclipped_from(peak);
 
     // Bits for a distance before anything is quantized: half a bit a line for every
     // power of two its band has over its noise, and something for the sign and the
@@ -1539,14 +1517,23 @@ fn code(
 /// representable step for this spectrum.
 fn nonclip_floor(xrp: &[f64; GRANULE_LINES]) -> i32 {
     // Levels rise with `|x|`, so the loudest line decides.
+    unclipped_from(peak_of(xrp))
+}
+
+/// The largest of `xrp`.
+fn peak_of(xrp: &[f64; GRANULE_LINES]) -> f64 {
     let mut peaks = [0f64; 8];
     for chunk in xrp.chunks_exact(8) {
         for (peak, &x) in peaks.iter_mut().zip(chunk) {
             *peak = if x > *peak { x } else { *peak };
         }
     }
-    let peak = peaks.into_iter().fold(0.0, f64::max);
-    let steps = &gain_tables().0;
+    peaks.into_iter().fold(0.0, f64::max)
+}
+
+/// [`nonclip_floor`] of a spectrum whose largest `|x|^(3/4)` is `peak`.
+fn unclipped_from(peak: f64) -> i32 {
+    let steps = &GAINS.0;
     let clips = |s: &f64| level_from(peak * s) > MAX_UNCLIPPED;
     steps.partition_point(clips).min(255) as i32
 }
@@ -1997,12 +1984,12 @@ mod n4_tests {
         let xrp = xrpow(&freq);
         for len in 0..80 {
             for g in (0..256).step_by(5) {
-                let (step, scale) = (gain_tables().0[g], gain_tables().1[g]);
+                let (step, scale) = (GAINS.0[g], GAINS.1[g]);
                 let from = len * 3;
                 let (x, p) = (&freq[from..from + len], &xrp[from..from + len]);
-                let plain = error_sum_scalar(x, p, step, scale, requant_table());
+                let plain = error_sum_scalar(x, p, step, scale, powers::all());
                 // SAFETY: gated on AVX above.
-                let wide = unsafe { error_sum_avx(x, p, step, scale, requant_table()) };
+                let wide = unsafe { error_sum_avx(x, p, step, scale, powers::all()) };
                 assert_eq!(plain.to_bits(), wide.to_bits(), "{len} lines at gain {g}");
             }
         }
@@ -2035,12 +2022,12 @@ mod n4_tests {
         let xrp = xrpow(&freq);
         for len in 0..80 {
             for g in (0..256).step_by(5) {
-                let (step, scale) = (gain_tables().0[g], gain_tables().1[g]);
+                let (step, scale) = (GAINS.0[g], GAINS.1[g]);
                 let from = len * 3;
                 let (x, p) = (&freq[from..from + len], &xrp[from..from + len]);
-                let plain = error_sum_scalar(x, p, step, scale, requant_table());
+                let plain = error_sum_scalar(x, p, step, scale, powers::all());
                 // SAFETY: this arch's SIMD is a compile-time baseline.
-                let wide = unsafe { error_sum_vector(x, p, step, scale, requant_table()) };
+                let wide = unsafe { error_sum_vector(x, p, step, scale, powers::all()) };
                 assert_eq!(plain.to_bits(), wide.to_bits(), "{len} lines at gain {g}");
             }
         }
@@ -2068,11 +2055,11 @@ mod n4_tests {
             for len in [0, 1, 2, 3, 4, 5, 7, 8, 13, 31, 64, 191, 418, 575, 576] {
                 let from = r() as usize % (GRANULE_LINES - len + 1);
                 let g = (r() % 256) as usize;
-                let (step, scale) = (gain_tables().0[g], gain_tables().1[g]);
+                let (step, scale) = (GAINS.0[g], GAINS.1[g]);
                 let (x, p) = (&freq[from..from + len], &xrp[from..from + len]);
-                let plain = error_sum_scalar(x, p, step, scale, requant_table());
+                let plain = error_sum_scalar(x, p, step, scale, powers::all());
                 // SAFETY: this arch's SIMD is a compile-time baseline.
-                let wide = unsafe { error_sum_vector(x, p, step, scale, requant_table()) };
+                let wide = unsafe { error_sum_vector(x, p, step, scale, powers::all()) };
                 assert!(
                     plain.to_bits() == wide.to_bits() || (plain.is_nan() && wide.is_nan()),
                     "trial {trial}: {len} lines at gain {g}: {plain:e} vs {wide:e}"
@@ -2317,7 +2304,7 @@ mod sf_range_tests {
             let mut freq = [0f32; GRANULE_LINES];
             freq[40] = -peak;
             let xrp = xrpow(&freq);
-            let clips = |g: i32| level_from(xrp[40] * gain_tables().0[g as usize]) > MAX_UNCLIPPED;
+            let clips = |g: i32| level_from(xrp[40] * GAINS.0[g as usize]) > MAX_UNCLIPPED;
             let floor = nonclip_floor(&xrp);
             assert!(!clips(floor) && (floor == 0 || clips(floor - 1)), "{peak}");
         }

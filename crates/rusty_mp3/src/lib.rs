@@ -43,6 +43,7 @@ pub mod header;
 mod lanes;
 pub mod layer12;
 mod parallel;
+mod powers;
 pub mod tables;
 
 /// MP3 encoder experiment harness — brick tracking, corpus, metrics, variant
