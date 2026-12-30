@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.3...rusty_webp-v0.5.4) - 2026-12-30
+
+### Other
+
+- *(supply-chain)* publisher records for thiserror 2.0.27, syn 3.0.12, proc-macro2 1.0.113 ([#389](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/389))
+
 ## [0.5.3](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_webp-v0.5.2...rusty_webp-v0.5.3) - 2026-12-24
 
 ### Other

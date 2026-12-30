@@ -9,6 +9,13 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.8.2](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.1...rusty_mp3-v1.8.2) - 2026-12-30
+
+### Other
+
+- *(rusty_mp3)* encode with 37% and decode with 35% fewer instructions, same output ([#391](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/391))
+- opt-in timing-preserving error mode for Mp3Decoder ([#388](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/388))
+
 ### Added
 
 - **`Mp3Decoder::with_keep_timing`**: a damaged stream keeps its timeline. Every frame
