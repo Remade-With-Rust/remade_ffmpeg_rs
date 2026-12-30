@@ -1,6 +1,7 @@
 # `unsafe` in rusty_mp3
 
-**Last audited**: 2026-12-24 (AVX2 copies of table selection and the split search; full
+**Last audited**: 2026-12-30 (eight lanes for the masking model and the alias butterflies,
+short-block and Layer II kernels; full
 audit 2026-10-04, use-protection-please H-16). **Policy**: `unsafe` exists only for
 explicit SIMD intrinsics, for safe code compiled a second time for a wider instruction
 set, and for the output buffers those kernels fill (the second class, below). No FFI, no raw allocation, no `transmute`, no `static mut`, no manual
@@ -45,8 +46,13 @@ The two obligations, and how each is discharged:
 | `src/lib.rs` | `within_output_bound_avx` (no intrinsics: the safe loop compiled for AVX) | a slice, iterated | the same source as the scalar path |
 | `src/encode/filterbank.rs` | `fold_avx/_neon/_simd`, `matrix_avx/_neon/_simd` | `c, fifo: [f32; 512]`, `matrix_t: [[f32; 32]; 32]`, `y: [f32; 64]` folded to `[f32; 32]` | `fold_simd_matches_scalar` (every legal `head`), `matrix_simd_matches_scalar` |
 | `src/encode/quantize.rs` | `quantize_lines_avx/_neon/_simd` | `freq: [f32; 576]`, `xrp: [f64; 576]`, `out: [i32; 576]`, `off: [u16; 23]`, `steps: [f64; 22]` | `quantize_lines_simd_matches_scalar` (rounding seams, saturation, `-0.0`) |
-| `src/encode/quantize.rs` | `error_sum_avx` | `freq`, `xrp` by `chunks_exact(4)`, `levels: [f64; 8207]` by checked index | `error_sum_avx_matches_scalar` |
-| `src/encode/masking.rs` | `judge_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_change_nothing` |
+| `src/encode/quantize.rs` | `error_sum_avx` | `freq`, `xrp` by `chunks_exact(4)`, `levels: [f64; N]` by checked index | `error_sum_avx_matches_scalar` |
+| `src/lanes.rs` | `Avx` (x86_64), and `Two<Four>` over SSE, NEON and wasm `simd128`, each its target's baseline, so no detection | loads and stores of whole `[f32; 8]` and `[f32; 4]` by reference; the rest is arithmetic. `Avx` is named only in `judge_avx2`, `butterflies_avx` and tests that ask for AVX | `the_registers_here_do_what_plain_does`, `fixed_matches_the_general_one_in_avx`, `wider_lanes_change_nothing` |
+| `src/encode/masking.rs` | `judge_avx2` (the safe code compiled for AVX2, over `lanes::Avx`) | slices and arrays, bounds-checked | `wider_lanes_change_nothing` |
+| `src/encode/masking.rs` | `exp2`: one `to_int_unchecked`, so the loop around it vectorizes | the argument is clamped to a range that fits an `i32` on the line before | the thresholds' tests |
+| `src/decode/antialias.rs` | `butterflies_avx` (the safe code compiled for AVX, over `lanes::Avx`) | `lines: [f32; 576]`, bounds-checked | the decode tests, bit for bit against the scalar reference |
+| `src/decode/imdct.rs` | `short_subband_avx` | `lines, overlap, out: [f32; 18]`, `cos12_t: [[f32; 8]; 6]`, `win_short_t: [[f32; 8]; 2]` | `hybrid_matches_reference_bitwise`, `hybrid_matches_reference_hostile` |
+| `src/layer12.rs` | `read_twelfth_avx2` | four `i8` from an `[i8; 4]`, multipliers from fixed arrays, three floats into `[f32; 3]` | `twelfths_match_in_avx2` |
 | `src/encode/huffman.rs` | `select_avx2`, `resplit_avx2`, `select_split_avx2` (no intrinsics of their own: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `wider_lanes_choose_the_same_tables` |
 | `src/encode/huffman.rs` | `rows_avx2`, `next_band_avx2`, `cheapest_avx2`, `least_avx2` (integer lanes; reached through `Sums<true>`, which only the three functions above use) | whole `[u16; 16]` rows by reference; cell index is a `u8` into 256 rows | `wide_sums_match_the_plain_ones` |
 | `src/encode/psychoacoustic.rs` | `attacks_in_avx2` (no intrinsics: the safe code compiled for AVX2) | slices and arrays, bounds-checked | `attacks_are_found_where_the_definition_has_them` |

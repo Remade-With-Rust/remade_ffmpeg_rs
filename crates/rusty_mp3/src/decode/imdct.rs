@@ -19,6 +19,11 @@ struct Kernels {
     /// Long(0), Start(1), Stop(3) windows; index 2 unused (short handled apart).
     win: [[f32; 36]; 4],
     win_short: [f32; 12],
+    /// [`Self::cos12`] by line, for the outputs 0, 1, 2, 2, 6, 7, 8, 8, and the
+    /// halves of [`Self::win_short`] with the mirrored outputs' minus in them: what
+    /// `short_subband_avx` reads.
+    cos12_t: [[f32; 8]; 6],
+    win_short_t: [[f32; 8]; 2],
 }
 
 fn kernels() -> &'static Kernels {
@@ -63,11 +68,19 @@ fn kernels() -> &'static Kernels {
         for (n, w) in win_short.iter_mut().enumerate() {
             *w = sin(PI / 12.0 * (n as f64 + 0.5));
         }
+        let cos12_t = std::array::from_fn(|k| [0, 1, 2, 2, 6, 7, 8, 8].map(|n: usize| cos12[n][k]));
+        let w = &win_short;
+        let win_short_t = [
+            [w[0], w[1], w[2], -w[3], -w[4], -w[5], 0.0, 0.0],
+            [w[6], w[7], w[8], w[9], w[10], w[11], 0.0, 0.0],
+        ];
         Kernels {
             cos36,
             cos12,
             win,
             win_short,
+            cos12_t,
+            win_short_t,
         }
     })
 }
@@ -370,6 +383,77 @@ unsafe fn long_subband_avx(
     }
 }
 
+/// One short subband: three 12-point transforms, windowed, overlapped and added to the
+/// last granule's tail, as the scalar arm of `hybrid_impl` does it.
+///
+/// The six outputs a transform needs are one register that sums over the lines in the
+/// scalar order; the other six are the same sums mirrored, `(-x) * w` being
+/// `x * (-w)`. The scalar arm sums into zeroed samples, and `0 + x` makes a -0.0 a
+/// +0.0, so the same zero is added here. Pinned by `hybrid_matches_reference_bitwise`
+/// and `hybrid_matches_reference_hostile`.
+///
+/// # Safety
+/// Caller must have verified AVX is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn short_subband_avx(
+    lines: &[f32; 18],
+    t: &Kernels,
+    overlap: &mut [f32; 18],
+    out: &mut [f32; 18],
+    odd: bool,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX per this fn's contract. The tables' rows are 8 floats; `overlap` and
+    // `out` are 18, and are read and written 8 at 0 and 6, then 4 at 12 and 2 at 16.
+    unsafe {
+        let zero = _mm256_setzero_ps();
+        let [w0, w1] = &t.win_short_t;
+        let (w0, w1) = (_mm256_loadu_ps(w0.as_ptr()), _mm256_loadu_ps(w1.as_ptr()));
+        let mirror = _mm256_setr_epi32(0, 1, 2, 2, 1, 0, 0, 0);
+        // The two halves of each window's twelve samples, six lanes each.
+        let mut halves = [[zero; 2]; 3];
+        for (w, half) in halves.iter_mut().enumerate() {
+            let mut acc = zero;
+            for (k, row) in t.cos12_t.iter().enumerate() {
+                let x = _mm256_set1_ps(lines[w + 3 * k]);
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(x, _mm256_loadu_ps(row.as_ptr())));
+            }
+            let first = _mm256_permutevar_ps(_mm256_permute2f128_ps(acc, acc, 0x00), mirror);
+            let second = _mm256_permutevar_ps(_mm256_permute2f128_ps(acc, acc, 0x11), mirror);
+            *half = [_mm256_mul_ps(first, w0), _mm256_mul_ps(second, w1)];
+        }
+        let [[a0, a1], [b0, b1], [c0, c1]] = halves;
+        let s6 = _mm256_add_ps(zero, a0);
+        let s12 = _mm256_add_ps(_mm256_add_ps(zero, a1), b0);
+        let s18 = _mm256_add_ps(_mm256_add_ps(zero, b1), c0);
+        let s24 = _mm256_add_ps(zero, c1);
+
+        let flip = if odd {
+            _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0)
+        } else {
+            zero
+        };
+        let ov = overlap.as_mut_ptr();
+        let o0 = _mm256_add_ps(zero, _mm256_loadu_ps(ov));
+        let o6 = _mm256_add_ps(s6, _mm256_loadu_ps(ov.add(6)));
+        let o12 = _mm_add_ps(_mm256_castps256_ps128(s12), _mm_loadu_ps(ov.add(12)));
+        let last = _mm_castpd_ps(_mm_load_sd(ov.add(16).cast()));
+        let o16 = _mm_add_ps(_mm256_extractf128_ps(s12, 1), last);
+        // Each store's two spare lanes are overwritten by the next.
+        let o = out.as_mut_ptr();
+        let half = _mm256_castps256_ps128(flip);
+        _mm256_storeu_ps(o, _mm256_xor_ps(o0, flip));
+        _mm256_storeu_ps(o.add(6), _mm256_xor_ps(o6, flip));
+        _mm_storeu_ps(o.add(12), _mm_xor_ps(o12, half));
+        _mm_store_sd(o.add(16).cast(), _mm_castps_pd(_mm_xor_ps(o16, half)));
+        _mm256_storeu_ps(ov, s18);
+        _mm256_storeu_ps(ov.add(6), s24);
+        _mm_storeu_ps(ov.add(12), _mm_setzero_ps());
+        _mm_store_sd(ov.add(16).cast(), _mm_setzero_pd());
+    }
+}
+
 /// wasm `simd128` twin of [`long_subband_avx`]: the same lane order
 /// ([`IMDCT_N_AVX`]), the same operations in the same order, four lanes wide.
 /// Five accumulators cover the 18 outputs (the AVX order packs `n = 8` and
@@ -569,19 +653,42 @@ pub fn hybrid(
     overlap: &mut [f32; GRANULE_LINES],
 ) -> [f32; GRANULE_LINES] {
     let mut out = [0f32; GRANULE_LINES];
-    hybrid_into(gi, lines, overlap, &mut out);
+    hybrid_into(
+        gi,
+        lines,
+        SUBBANDS,
+        overlap,
+        &mut out,
+        &mut Above::default(),
+    );
     out
 }
 
-/// [`hybrid`] into a caller-owned buffer. Every one of the 576 outputs is
-/// written (each subband writes its 18), so `out` need not be zeroed: the
-/// decoder reuses one buffer per channel instead of zero-filling a fresh array
-/// every granule.
+/// What one channel's last granule left in the subbands above its spectrum, so the
+/// next need not write it again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Above {
+    /// `overlap` is +0.0 from this subband up.
+    tail: usize,
+    /// The highest subbands of `out`, this many, hold what silence after silence
+    /// gives: +0.0, but -0.0 in the odd samples of the odd subbands.
+    still: usize,
+}
+
+/// [`hybrid`] into a caller-owned buffer, for lines that are +0.0 from subband
+/// `live` up.
+///
+/// Every one of the 576 outputs is defined afterwards, whatever `out` held: it is
+/// written here, or `above` says that the last call left the same value there. So
+/// `out`, `overlap` and `above` belong together, and the decoder reuses all three
+/// from granule to granule.
 pub(crate) fn hybrid_into(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
 ) {
     // Resolved once per granule, not per subband.
     let simd = super::isa::use_simd();
@@ -610,9 +717,9 @@ pub(crate) fn hybrid_into(
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: on x86_64 `use_simd()` is true only when AVX was detected.
-        return unsafe { hybrid_avx(gi, lines, overlap, out) };
+        return unsafe { hybrid_avx(gi, lines, live, overlap, out, above) };
     }
-    hybrid_impl(gi, lines, overlap, out, simd);
+    hybrid_impl(gi, lines, live, overlap, out, above, simd);
 }
 
 /// [`hybrid_impl`] compiled with AVX enabled, so the kernel calls inside inline.
@@ -624,10 +731,70 @@ pub(crate) fn hybrid_into(
 unsafe fn hybrid_avx(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
 ) {
-    hybrid_impl(gi, lines, overlap, out, true);
+    hybrid_impl(gi, lines, live, overlap, out, above, true);
+}
+
+/// The subbands from `live` up, whose lines are +0.0: the last granule's tail plus
+/// zero, and a tail of zero for the next. `hybrid_impl` says which zero: +0.0, but
+/// -0.0 in the second half of a long block, where only the sign of a zero in the tail
+/// can show it.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn quiet(
+    gi: &GranuleSideInfo,
+    live: usize,
+    overlap: &mut [f32; GRANULE_LINES],
+    out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
+) {
+    const LONG: [f32; SUBBAND_LINES] = {
+        let mut z = [0.0; SUBBAND_LINES];
+        let mut n = 9;
+        while n < SUBBAND_LINES {
+            z[n] = -0.0;
+            n += 1;
+        }
+        z
+    };
+    const FLIP: [[u32; SUBBAND_LINES]; 2] = {
+        let mut f = [[0; SUBBAND_LINES]; 2];
+        let mut n = 1;
+        while n < SUBBAND_LINES {
+            f[1][n] = 1 << 31;
+            n += 2;
+        }
+        f
+    };
+    let short = gi.window_switching && gi.block_type == BlockType::Short;
+    let first_short = if gi.mixed_block { 2 } else { 0 };
+    let written = above.tail.max(SUBBANDS - above.still);
+    let tails = overlap.chunks_exact_mut(SUBBAND_LINES);
+    let outs = out.chunks_exact_mut(SUBBAND_LINES);
+    for (sb, (tail, o)) in tails.zip(outs).enumerate().take(written).skip(live) {
+        let flip = &FLIP[sb & 1];
+        let zero = if short && sb >= first_short {
+            &[0.0; SUBBAND_LINES]
+        } else {
+            &LONG
+        };
+        let (Some(tail), Some(o)) = (
+            tail.first_chunk_mut::<SUBBAND_LINES>(),
+            o.first_chunk_mut::<SUBBAND_LINES>(),
+        ) else {
+            return;
+        };
+        for n in 0..SUBBAND_LINES {
+            o[n] = f32::from_bits((zero[n] + tail[n]).to_bits() ^ flip[n]);
+        }
+        *tail = [0.0; SUBBAND_LINES];
+    }
+    above.still = SUBBANDS - above.tail.max(live).min(SUBBANDS);
+    above.tail = live;
 }
 
 /// The hybrid IMDCT body; `simd` selects the kernel twin (callers pass a value
@@ -639,20 +806,35 @@ unsafe fn hybrid_avx(
 fn hybrid_impl(
     gi: &GranuleSideInfo,
     lines: &[f32; GRANULE_LINES],
+    live: usize,
     overlap: &mut [f32; GRANULE_LINES],
     out: &mut [f32; GRANULE_LINES],
+    above: &mut Above,
     simd: bool,
 ) {
     let t = kernels();
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
 
-    for sb in 0..SUBBANDS {
+    quiet(gi, live, overlap, out, above);
+    for sb in 0..live.min(SUBBANDS) {
         let base = sb * SUBBAND_LINES;
-        let mut samp = [0f32; 36];
         // Mixed blocks keep the lowest two subbands long.
+        let mut samp: [f32; 36];
         let short_here = is_short && !(gi.mixed_block && sb < 2);
 
         if short_here {
+            #[cfg(target_arch = "x86_64")]
+            if simd {
+                let l: &[f32; 18] = lines[base..base + 18].try_into().expect("18 lines");
+                let ov: &mut [f32; 18] = (&mut overlap[base..base + 18])
+                    .try_into()
+                    .expect("18 lines");
+                let o: &mut [f32; 18] = (&mut out[base..base + 18]).try_into().expect("18 lines");
+                // SAFETY: `simd` came from `use_simd()`, which on x86_64 means AVX.
+                unsafe { short_subband_avx(l, t, ov, o, sb & 1 == 1) };
+                continue;
+            }
+            samp = [0f32; 36];
             for w in 0..3 {
                 let mut y = [0f32; 12];
                 // The 12-point kernel carries the same two exact symmetries:
@@ -701,6 +883,7 @@ fn hybrid_impl(
             // silent subbands of both zero signs). Encoders low-pass, so the top
             // subbands are silent in nearly every long granule.
             if silent(lines[base..base + 18].try_into().expect("18 lines")) {
+                samp = [0f32; 36];
                 samp[9..18].fill(-0.0);
             } else {
                 // **D3** — half the dot products are free. The kernel has two exact
@@ -750,6 +933,7 @@ fn hybrid_impl(
                     unsafe { long_subband(l, &t.win[wt], ov, o, sb & 1 == 1) };
                     continue;
                 }
+                samp = [0f32; 36];
                 let mut dp = [0f32; 24];
                 if simd {
                     // SAFETY: `simd` came from `use_simd()` before the loop.
@@ -991,7 +1175,15 @@ mod tests {
                     // NaN-filled: `hybrid_into` relies on writing every line, so
                     // a line it skipped would surface here as a NaN mismatch.
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert_eq!(
@@ -1025,6 +1217,8 @@ mod tests {
                 (BlockType::Start, false),
                 (BlockType::Stop, false),
                 (BlockType::Start, true),
+                (BlockType::Short, false),
+                (BlockType::Short, true),
             ] {
                 let gi = GranuleSideInfo {
                     window_switching: bt != BlockType::Long,
@@ -1038,7 +1232,15 @@ mod tests {
                     let mut ov_b = ov_a;
                     let lines: [f32; GRANULE_LINES] = std::array::from_fn(|i| hostile(g, i));
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} granule {g}");
@@ -1086,7 +1288,15 @@ mod tests {
                     let mut ov_a = [-0.0; GRANULE_LINES];
                     let mut ov_b = ov_a;
                     let mut a = [f32::NAN; GRANULE_LINES];
-                    hybrid_impl(&gi, &lines, &mut ov_a, &mut a, simd);
+                    hybrid_impl(
+                        &gi,
+                        &lines,
+                        SUBBANDS,
+                        &mut ov_a,
+                        &mut a,
+                        &mut Above::default(),
+                        simd,
+                    );
                     let b = hybrid_reference(&gi, &lines, &mut ov_b);
                     for i in 0..GRANULE_LINES {
                         assert!(same(a[i], b[i]), "out[{i}] simd={simd} {bt:?} n={n}");

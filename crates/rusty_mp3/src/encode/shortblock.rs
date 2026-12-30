@@ -14,10 +14,10 @@
 
 use crate::frame::{BlockType, GRANULE_LINES};
 use crate::header::FrameHeader;
+use crate::powers::exp2_16;
 use crate::tables;
 
 use super::quantize::QuantizedGranule;
-use crate::dmath::Det;
 
 const MAX_UNCLIPPED: i32 = 8191;
 
@@ -31,17 +31,14 @@ pub fn reorder_subband_to_bitstream(
 ) -> [f32; GRANULE_LINES] {
     let off = tables::sfb_short_offsets(sample_rate);
     let mut out = [0f32; GRANULE_LINES];
-    for sfb in 0..13 {
-        let start = off[sfb] as usize;
-        let width = (off[sfb + 1] - off[sfb]) as usize;
-        for window in 0..3 {
-            for f in 0..width {
-                let src = start * 3 + window * width + f;
-                let dst = start * 3 + window + f * 3;
-                if src < GRANULE_LINES && dst < GRANULE_LINES {
-                    out[src] = subband[dst];
-                }
-            }
+    for ends in off.windows(2) {
+        let (lo, hi) = (3 * usize::from(ends[0]), 3 * usize::from(ends[1]));
+        let width = (hi - lo) / 3;
+        let (first, rest) = out[lo..hi].split_at_mut(width);
+        let (second, third) = rest.split_at_mut(width);
+        let windows = first.iter_mut().zip(second).zip(third);
+        for (((a, b), c), line) in windows.zip(subband[lo..hi].chunks_exact(3)) {
+            (*a, *b, *c) = (line[0], line[1], line[2]);
         }
     }
     out
@@ -49,20 +46,14 @@ pub fn reorder_subband_to_bitstream(
 
 /// Uniformly quantize bitstream-order short-block lines at `global_gain`
 /// (`subblock_gain = 0`, flat scalefactors), the forward of the decoder's short
-/// requantization with those fields zero. Uses the precomputed `|freq|^(3/4)`
-/// (A1): each gain probe is a multiply-and-round, no per-line `powf`.
+/// requantization with those fields zero.
 fn quantize_uniform(
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
     gain: i32,
 ) -> [i32; GRANULE_LINES] {
-    // step = scale_inv^(3/4), scale_inv = 2^(-0.25·(gain−210)).
-    let step = 2f64.dpowf(0.75 * -0.25 * f64::from(gain - 210));
     let mut coeffs = [0i32; GRANULE_LINES];
-    for (i, &x) in freq.iter().enumerate() {
-        let mag = super::quantize::level_from(xrp[i] * step);
-        coeffs[i] = if x < 0.0 { -mag } else { mag };
-    }
+    quantize_run(freq, xrp, gain, 0, 0, GRANULE_LINES, &mut coeffs);
     coeffs
 }
 
@@ -75,30 +66,8 @@ pub fn quantize_short(
     freq_bitstream: &[f32; GRANULE_LINES],
     bit_budget: usize,
 ) -> QuantizedGranule {
-    let xrp = super::quantize::xrpow(freq_bitstream); // A1: hoist |freq|^(3/4)
-    let ok = |g: i32| {
-        let coeffs = quantize_uniform(freq_bitstream, &xrp, g);
-        coeffs.iter().all(|&c| c.abs() <= MAX_UNCLIPPED)
-            && super::huffman::cost_short(header, &coeffs) <= bit_budget
-    };
-    let (mut lo, mut hi) = (0i32, 255i32);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if ok(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let coeffs = quantize_uniform(freq_bitstream, &xrp, lo);
-    let (mut side, _) = super::huffman::select(header, &coeffs, BlockType::Short);
-    side.global_gain = lo as u8;
-    side.scalefac_compress = 0; // flat scalefactors → zero scalefactor bits
-    QuantizedGranule {
-        coeffs,
-        side,
-        scalefactors: [0; 39],
-    }
+    let xrp = super::quantize::xrpow(freq_bitstream);
+    super::quantize::flat(header, freq_bitstream, &xrp, bit_budget, BlockType::Short)
 }
 
 /// Largest short scalefactor for band `b` under the MPEG-1 table: `slen1 <= 4`
@@ -155,11 +124,8 @@ fn quantize_run(
     hi: usize,
     coeffs: &mut [i32; GRANULE_LINES],
 ) {
-    let step = 2f64.dpowf(0.75 * (-0.25 * f64::from(gain - 210) + 0.5 * f64::from(s)));
-    for i in lo..hi {
-        let mag = super::quantize::level_from(xrp[i] * step);
-        coeffs[i] = if freq[i] < 0.0 { -mag } else { mag };
-    }
+    let step = exp2_16(6 * i32::from(s) - 3 * (gain - 210));
+    super::quantize::quantize_even(lo..hi, step, freq, xrp, coeffs);
 }
 
 /// Noise energy of one (band, window) run at `gain` with scalefactor `s`.
@@ -171,12 +137,12 @@ fn run_noise(
     lo: usize,
     hi: usize,
 ) -> f32 {
-    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210) - 0.5 * f64::from(s));
+    let scale = exp2_16(4 * (gain - 210) - 8 * i32::from(s));
     let mut e = 0f64;
-    for i in lo..hi {
-        let xr =
-            f64::from(coeffs[i].signum()) * super::quantize::requant_magnitude(coeffs[i]) * scale;
-        let d = f64::from(freq[i]) - xr;
+    // A level has its line's sign, or is zero, so the magnitudes have the same
+    // difference but for the sign that squaring drops.
+    for (x, c) in freq[lo..hi].iter().zip(&coeffs[lo..hi]) {
+        let d = f64::from(x.abs()) - super::quantize::requant_magnitude(*c) * scale;
         e += d * d;
     }
     e as f32
@@ -211,12 +177,12 @@ pub fn quantize_short_slack(
     long_thresholds: &[f32; crate::frame::SFB_LONG],
     signal_energy: f32,
 ) -> QuantizedGranule {
-    let mut q = quantize_short(header, freq_bitstream, bit_budget);
+    let xrp = super::quantize::xrpow(freq_bitstream);
+    let mut q = super::quantize::flat(header, freq_bitstream, &xrp, bit_budget, BlockType::Short);
     if !short_shape_enabled() || header.version != crate::header::MpegVersion::V1 {
         return q;
     }
     let gain = i32::from(q.side.global_gain);
-    let xrp = super::quantize::xrpow(freq_bitstream);
     let off = tables::sfb_short_offsets(header.sample_rate);
     let mdct_energy: f32 = freq_bitstream.iter().map(|x| x * x).sum();
     let domain = if signal_energy > 1e-20 && mdct_energy > 1e-20 {
@@ -232,28 +198,28 @@ pub fn quantize_short_slack(
         (lo, (lo + width).min(GRANULE_LINES))
     };
     let mut sf = [[0u8; 12]; 3];
-    let mut noise = [[0f32; 12]; 3];
-    for (w, nw) in noise.iter_mut().enumerate() {
-        for (b, n) in nw.iter_mut().enumerate() {
-            let (lo, hi) = run(b, w);
-            *n = run_noise(freq_bitstream, &q.coeffs, gain, 0, lo, hi);
-        }
+    // Noise over threshold for every window and band; only the run a step refines
+    // moves. One at its largest scalefactor drops out.
+    let mut over = [0f32; 36];
+    for (i, o) in over.iter_mut().enumerate() {
+        let (w, b) = (i / 12, i % 12);
+        let (lo, hi) = run(b, w);
+        let noise = run_noise(freq_bitstream, &q.coeffs, gain, 0, lo, hi);
+        *o = noise / (thr[b] * domain).max(1e-20);
     }
     let mut coeffs = q.coeffs;
     let (mut side, mut compress) = (q.side.clone(), 0u16);
     for _ in 0..36 {
         let mut pick = None;
         let mut worst = f32::NEG_INFINITY;
-        for w in 0..3 {
-            for b in 0..12 {
-                let score = noise[w][b] / (thr[b] * domain).max(1e-20);
-                if sf[w][b] < max_sf_short(b) && score > worst {
-                    worst = score;
-                    pick = Some((w, b));
-                }
+        for (i, &o) in over.iter().enumerate() {
+            if o > worst {
+                worst = o;
+                pick = Some(i);
             }
         }
-        let Some((w, b)) = pick else { break };
+        let Some(i) = pick else { break };
+        let (w, b) = (i / 12, i % 12);
         let mut trial = sf;
         trial[w][b] += 1;
         let (t_compress, t_sf_bits) = choose_compress_short(&trial);
@@ -270,7 +236,12 @@ pub fn quantize_short_slack(
             quantize_run(freq_bitstream, &xrp, gain, sf[w][b], lo, hi, &mut coeffs);
             break;
         };
-        noise[w][b] = run_noise(freq_bitstream, &coeffs, gain, trial[w][b], lo, hi);
+        over[i] = if trial[w][b] < max_sf_short(b) {
+            let noise = run_noise(freq_bitstream, &coeffs, gain, trial[w][b], lo, hi);
+            noise / (thr[b] * domain).max(1e-20)
+        } else {
+            f32::NEG_INFINITY
+        };
         sf = trial;
         side = t_side;
         compress = t_compress;
@@ -388,14 +359,19 @@ fn short_thresholds(sample_rate: u32, long_thr: &[f32; crate::frame::SFB_LONG]) 
     let long_off = crate::tables::sfb_long_offsets(sample_rate);
     let short_off = crate::tables::sfb_short_offsets(sample_rate);
     let mut out = [f32::MAX; 13];
+    // Both grids ascend, so a band's overlap starts no earlier than the last one's.
+    let mut first = 0;
     for (b, o) in out.iter_mut().enumerate() {
         let (lo, hi) = (3 * short_off[b] as usize, 3 * short_off[b + 1] as usize);
         let mut m = f32::MAX;
-        for lb in 0..21 {
-            let (llo, lhi) = (long_off[lb] as usize, long_off[lb + 1] as usize);
-            if llo < hi && lo < lhi {
-                m = m.min(long_thr[lb]);
+        while first < 21 && long_off[first + 1] as usize <= lo {
+            first += 1;
+        }
+        for lb in first..21 {
+            if long_off[lb] as usize >= hi {
+                break;
             }
+            m = m.min(long_thr[lb]);
         }
         *o = if m == f32::MAX { long_thr[20] } else { m };
     }
@@ -414,7 +390,7 @@ fn short_band_noise(
     gain: i32,
 ) -> [f32; 13] {
     let off = crate::tables::sfb_short_offsets(sample_rate);
-    let scale = 2f64.dpowf(0.25 * f64::from(gain - 210));
+    let scale = exp2_16(4 * (gain - 210));
     let mut noise = [0f32; 13];
     for (b, n) in noise.iter_mut().enumerate() {
         let (lo, hi) = (

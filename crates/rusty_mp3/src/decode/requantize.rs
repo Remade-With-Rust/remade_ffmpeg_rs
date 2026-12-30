@@ -8,22 +8,13 @@
 //! within a band, coded `window·width + freq` maps to interleaved `window +
 //! freq·3`.
 
-use std::sync::OnceLock;
-
 use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::{FrameHeader, MpegVersion};
+use crate::powers::{self, LOW};
 use crate::tables;
 
 use super::scalefactors::ScaleFactors;
 use crate::dmath::Det;
-
-/// `|n|^(4/3)` table for the `0..=8206` Huffman magnitudes (linbits reach 8206).
-/// Returned by reference so the per-line loop indexes it directly instead of
-/// re-checking the `OnceLock` and making a call 576× per granule.
-pub(crate) fn pow43_table() -> &'static [f64] {
-    static T: OnceLock<Vec<f64>> = OnceLock::new();
-    T.get_or_init(|| (0..8207).map(|i| f64::from(i).dpowf(4.0 / 3.0)).collect())
-}
 
 /// Lowest quarter-exponent a band scale can take: `gain_w - 4 * scalefac` with
 /// `gain >= -210`, `8 * subblock_gain <= 56` and a 4-bit scalefactor at the
@@ -36,25 +27,24 @@ const Q_MAX: i32 = 64;
 ///
 /// A band's scale exponent is `0.25 * gain - sf_mult * (scalefac + pretab)`, and
 /// every term is a small integer times 1/4 or 1/2, so the f64 value is EXACTLY
-/// `q / 4` for the integer `q` that [`band_scale`] forms. Each entry is the same
-/// `powf` on the same f64 argument the per-band call evaluated, so one libm call
-/// per band per granule (22 per long granule and channel) becomes a load.
-pub(crate) fn pow2_quarter_table() -> &'static [f64] {
-    static T: OnceLock<Vec<f64>> = OnceLock::new();
-    T.get_or_init(|| {
-        (Q_MIN..=Q_MAX)
-            .map(|q| 2f64.dpowf(0.25 * f64::from(q)))
-            .collect()
-    })
-}
+/// `q / 4` for the integer `q` that [`band_scale`] forms.
+static POW2_QUARTER: [f64; (Q_MAX - Q_MIN) as usize + 1] = {
+    let mut t = [0.0; (Q_MAX - Q_MIN) as usize + 1];
+    let mut q = Q_MIN;
+    while q <= Q_MAX {
+        t[(q - Q_MIN) as usize] = powers::exp2_16(4 * q);
+        q += 1;
+    }
+    t
+};
 
 /// The band scale `2^exp` for `exp = 0.25 * gain - sf_mult * sf`, where `sf` is
 /// the scalefactor (plus pretab) and `sf_mult` is 0.5, or 1.0 with
 /// `scalefac_scale`. Returns exactly what `2f64.dpowf(exp)` returns.
 #[inline]
-pub(crate) fn band_scale(pow2q: &[f64], gain: i32, scalefac_scale: bool, sf: i32) -> f64 {
+pub(crate) fn band_scale(gain: i32, scalefac_scale: bool, sf: i32) -> f64 {
     let q = gain - if scalefac_scale { 4 * sf } else { 2 * sf };
-    match pow2q.get((q - Q_MIN) as usize) {
+    match POW2_QUARTER.get((q - Q_MIN) as usize) {
         Some(&s) => s,
         // Unreachable for side information the parser can produce; evaluated
         // directly so an out-of-range exponent still gets the reference value.
@@ -66,8 +56,92 @@ pub(crate) fn band_scale(pow2q: &[f64], gain: i32, scalefac_scale: bool, sf: i32
 /// `sign(0)=0` and `pow[0]=0`, so the product is `0.0`, identical to a guard
 /// (which kept the per-line loop from vectorizing). `pow` is the hoisted table.
 #[inline]
-pub(crate) fn dequant(c: i32, pow: &[f64], scale: f64) -> f32 {
-    (f64::from(c.signum()) * pow[c.unsigned_abs() as usize] * scale) as f32
+pub(crate) fn dequant(c: i32, low: &[f64; LOW], scale: f64) -> f32 {
+    (f64::from(c.signum()) * powers::power(low, c.unsigned_abs()) * scale) as f32
+}
+
+/// Consecutive coded values of a short block that share a scale: a window's lines of
+/// one band, or a band of the long part of a mixed block. Value `i` belongs on line
+/// `i * step - less`.
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    /// The first value past it.
+    pub end: usize,
+    pub step: usize,
+    pub less: usize,
+    pub scale: f64,
+    /// The line past those its band can write.
+    pub top: usize,
+}
+
+impl Run {
+    /// Eight long bands and ten short ones, or thirteen short ones.
+    pub const MOST: usize = 3 * 13;
+}
+
+/// The runs of a short block in coded order, and how many there are. They cover the
+/// 576 values; [`apply_coded`] is the same map written as loops.
+pub(crate) fn short_runs(
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+) -> ([Run; Run::MOST], usize) {
+    let mut runs = [Run {
+        end: usize::MAX,
+        step: 1,
+        less: usize::MAX / 2,
+        scale: 0.0,
+        top: GRANULE_LINES,
+    }; Run::MOST];
+    let mut n = 0;
+    let gain = i32::from(gi.global_gain) - 210;
+    let mut put = |run: Run| {
+        if let Some(r) = runs.get_mut(n) {
+            *r = run;
+            n += 1;
+        }
+    };
+    let first_short = if gi.mixed_block {
+        let long_end = if header.version == MpegVersion::V1 {
+            8
+        } else {
+            6
+        };
+        let off = tables::sfb_long_offsets(header.sample_rate);
+        for sfb in 0..long_end {
+            let pre = i32::from(if gi.preflag { tables::PRETAB[sfb] } else { 0 });
+            let sf = i32::from(sf.long[sfb]) + pre;
+            put(Run {
+                end: usize::from(off[sfb + 1]),
+                step: 1,
+                less: 0,
+                scale: band_scale(gain, gi.scalefac_scale, sf),
+                top: 0,
+            });
+        }
+        3
+    } else {
+        0
+    };
+    let gains = gi.subblock_gain.map(|g| gain - 8 * i32::from(g));
+    let off = tables::sfb_short_offsets(header.sample_rate);
+    for sfb in first_short..13 {
+        let (start, end) = (usize::from(off[sfb]), usize::from(off[sfb + 1]));
+        let width = end - start;
+        for window in 0..3 {
+            let from = 3 * start + window * width;
+            let sf = i32::from(sf.short[window][sfb]);
+            put(Run {
+                end: from + width,
+                step: 3,
+                // from * 3 - less == start * 3 + window
+                less: 3 * from - 3 * start - window,
+                scale: band_scale(gains[window], gi.scalefac_scale, sf),
+                top: 3 * end,
+            });
+        }
+    }
+    (runs, n)
 }
 
 /// Dequantize `coeffs` into `out` (576 lines), applying gains, scalefactors, and
@@ -102,9 +176,8 @@ pub(crate) fn apply_coded(
     out: &mut [f32; GRANULE_LINES],
 ) -> usize {
     let mut top = nz;
-    let pow = pow43_table(); // hoisted once per granule, not per line
+    let pow = powers::low(); // hoisted once per granule, not per line
     let gain = i32::from(gi.global_gain) - 210;
-    let pow2q = pow2_quarter_table(); // D11: the band scales, hoisted likewise
     let is_short = gi.window_switching && gi.block_type == BlockType::Short;
 
     // **D8** — stop at the rzero boundary. `nz` is the index past the last
@@ -140,12 +213,7 @@ pub(crate) fn apply_coded(
                 }
                 let end = (off[sfb + 1] as usize).min(nz);
                 let pre = i32::from(if gi.preflag { tables::PRETAB[sfb] } else { 0 });
-                let scale = band_scale(
-                    pow2q,
-                    gain,
-                    gi.scalefac_scale,
-                    i32::from(sf.long[sfb]) + pre,
-                );
+                let scale = band_scale(gain, gi.scalefac_scale, i32::from(sf.long[sfb]) + pre);
                 for i in start..end {
                     out[i] = dequant(coeffs[i], pow, scale);
                 }
@@ -166,12 +234,7 @@ pub(crate) fn apply_coded(
             top = top.max((start + width) * 3);
             for window in 0..3 {
                 let gain_w = gain - 8 * i32::from(gi.subblock_gain[window]);
-                let scale = band_scale(
-                    pow2q,
-                    gain_w,
-                    gi.scalefac_scale,
-                    i32::from(sf.short[window][sfb]),
-                );
+                let scale = band_scale(gain_w, gi.scalefac_scale, i32::from(sf.short[window][sfb]));
                 for f in 0..width {
                     let src = start * 3 + window * width + f;
                     if src >= nz {
@@ -194,12 +257,7 @@ pub(crate) fn apply_coded(
             }
             let end = (off[sfb + 1] as usize).min(GRANULE_LINES).min(nz);
             let pre = i32::from(if gi.preflag { tables::PRETAB[sfb] } else { 0 });
-            let scale = band_scale(
-                pow2q,
-                gain,
-                gi.scalefac_scale,
-                i32::from(sf.long[sfb]) + pre,
-            );
+            let scale = band_scale(gain, gi.scalefac_scale, i32::from(sf.long[sfb]) + pre);
             for i in start..end {
                 out[i] = dequant(coeffs[i], pow, scale);
             }
@@ -271,7 +329,6 @@ mod tests {
     #[cfg_attr(miri, ignore = "exhaustive: millions of powf calls")]
     fn band_scale_matches_powf_exactly() {
         use crate::dmath::Det;
-        let pow2q = pow2_quarter_table();
         for global_gain in 0..=255i32 {
             for sub in 0..=7i32 {
                 let gain = global_gain - 210 - 8 * sub;
@@ -282,7 +339,7 @@ mod tests {
                             let exp =
                                 0.25 * f64::from(gain) - sf_mult * (f64::from(sf) + f64::from(pre));
                             let want = 2f64.dpowf(exp);
-                            let got = band_scale(pow2q, gain, scalefac_scale, sf + pre);
+                            let got = band_scale(gain, scalefac_scale, sf + pre);
                             assert_eq!(
                                 got.to_bits(),
                                 want.to_bits(),

@@ -21,9 +21,9 @@ and II). No C, no FFI, and no runtime dependencies.
   Info/Xing tags.
 - **Good.** From 96 to 192 kbps stereo, the encoder is on average within 0.05 ODG of
   LAME by PEAQ, and its VBR scores higher ([results](#conformance-and-quality)).
-- **Fast.** On one x86-64 core, decoding runs at about 900× real time and encoding
-  at about 130× real time, both measured on a PC in use. That is about 2.4× faster
-  than FFmpeg's native decoder and 3× faster than LAME.
+- **Fast.** On one x86-64 core, decoding runs at about 2,700× real time and encoding
+  at about 400× real time. That is about 2.9× faster than FFmpeg's native decoder and
+  4× faster than LAME ([measurements](#performance)).
 - **Safe.** The only `unsafe` code is explicit SIMD, each kernel paired with a
   safe scalar reference that produces identical output, and the output buffers
   those kernels fill. The crate is fuzzed,
@@ -163,36 +163,46 @@ LAME is 0.15 ahead at 96. The method is in the
 ## Performance
 
 Measured on Linux (WSL2) on one core of an Intel Core i7-14650HX, against
-FFmpeg 8.0.1. All arms are pinned to the same core and run in rotating order for
-20 rounds; the table gives medians. rusty_mp3 reports the time of its codec work,
-FFmpeg its own run time, which includes reading the file. The input is real
-44.1 kHz stereo music, looped. Other programs were using the machine, so read the
-ratios rather than the absolute speeds.
+FFmpeg 8.0.1, with nothing else running. All arms are pinned to the same core and run
+in rotating order; the tables give medians. rusty_mp3 reports the time of its codec
+work, FFmpeg its whole run, which includes starting up and reading the file. The input
+is four five-second stereo excerpts (vocals, guitar, rock, piano) at 44.1 kHz, looped.
 
-**Decode** (a 10-minute LAME 192 kbps CBR stream, output as interleaved f32):
+**Decode** (a 10-minute LAME 192 kbps CBR stream to f32, 20 rounds):
 
 | Decoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.6.0 | 0.66 s | ~910× real time |
-| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 1.65 s | ~360× real time |
+| rusty_mp3 1.9.0 | 0.224 s | ~2,700× real time |
+| rusty_mp3 1.8.1 | 0.258 s | ~2,300× real time |
+| FFmpeg `mp3float`, `-threads 1`, `-c:a pcm_f32le` | 0.656 s | ~910× real time |
 
-rusty_mp3 is 2.4× faster, by the median round and by best run, and was faster in all
-20 rounds. FFmpeg spends 0.09 s of its time only demuxing the file (measured with
-`-c:a copy`).
-
-**Encode** (2.5 minutes at 192 kbps CBR):
+**Encode** (2.5 minutes at 192 kbps CBR, 16 rounds):
 
 | Encoder | Median | Speed |
 |---|--:|--:|
-| rusty_mp3 1.6.0 | 1.14 s | ~130× real time |
-| LAME (FFmpeg `libmp3lame`, default settings) | 3.71 s | ~40× real time |
+| rusty_mp3 1.9.0 | 0.369 s | ~410× real time |
+| rusty_mp3 1.8.1 | 0.433 s | ~350× real time |
+| LAME (FFmpeg `libmp3lame`, default settings) | 1.476 s | ~100× real time |
 
-rusty_mp3 is 3.4× faster by the median round and 3.1× by best run, and was faster in
-all 20 rounds.
+rusty_mp3 1.9.0 was ahead of every other arm in every round. The settings are equal,
+not the quality: see [Conformance and quality](#conformance-and-quality) for how the
+encoders compare by ear model.
 
-Against 1.5.0 the difference is too small for this method. Instruction counts, which
-do not depend on load, rise 0.6% for the encoder on a 10-second clip, and for the
-decoder by about 1.4 million, nearly all of it once, when its tables are built.
+How much 1.9.0 gains over 1.8.1 depends on the content (short clips, 30 rounds each;
+the output is byte-identical):
+
+| | 1.9.0 against 1.8.1 |
+|---|--:|
+| encode silence | 7.7× |
+| encode percussion, 128 kbps | 1.70× |
+| encode applause, 128 kbps | 1.65× |
+| encode speech, 22.05 kHz, 32 kbps | 1.48× |
+| decode speech, 22.05 kHz | 1.56× |
+| decode MP2, 192 kbps | 1.40× |
+| decode percussion, 192 kbps | 1.24× |
+| decode vocals, 320 kbps | no change |
+
+1.8.1 timed against itself reads within 3% in all of these.
 
 **Encoding on several threads** (1.4.0, `encode_f32_parallel`, stereo music at
 128 kbps CBR, output identical to one thread), as a speedup over one thread:

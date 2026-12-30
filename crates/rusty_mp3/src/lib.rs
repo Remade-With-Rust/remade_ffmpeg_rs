@@ -40,8 +40,10 @@ pub mod encode;
 pub mod error;
 pub mod frame;
 pub mod header;
+mod lanes;
 pub mod layer12;
 mod parallel;
+mod powers;
 pub mod tables;
 
 /// MP3 encoder experiment harness — brick tracking, corpus, metrics, variant
@@ -90,6 +92,26 @@ pub struct DecodedAudio {
 /// scale routinely (a full-scale Layer II stream peaks near 1.07) and those
 /// samples are the stream's.
 pub const MAX_OUTPUT_AMPLITUDE: f32 = 8.0;
+
+/// Whether `a` and `b` hold the same bits. Different ones mostly show at once.
+pub(crate) fn alike(a: &[f32], b: &[f32]) -> bool {
+    let (mut a, mut b) = (a.chunks_exact(16), b.chunks_exact(16));
+    let same = |a: &[f32], b: &[f32]| {
+        let pairs = a.iter().zip(b);
+        pairs.fold(0, |d, (a, b)| d | (a.to_bits() ^ b.to_bits())) == 0
+    };
+    a.len() == b.len()
+        && a.by_ref().zip(b.by_ref()).all(|(a, b)| same(a, b))
+        && a.remainder().len() == b.remainder().len()
+        && same(a.remainder(), b.remainder())
+}
+
+/// Whether `x` is all zeros, of either sign. Anything else mostly shows at once.
+pub(crate) fn silent(x: &[f32]) -> bool {
+    let mut x = x.chunks_exact(16);
+    let silent = |x: &[f32]| x.iter().fold(0, |d, x| d | x.to_bits()) << 1 == 0;
+    x.by_ref().all(silent) && silent(x.remainder())
+}
 
 /// Whether every sample of a decoded frame is finite and within
 /// [`MAX_OUTPUT_AMPLITUDE`]. Branch-free over the frame so it vectorizes; a NaN

@@ -5,8 +5,10 @@
 //! SIMD twin will be checked against.
 
 use crate::dmath::Det;
+use crate::lanes::Lanes;
 use std::cell::RefCell;
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 /// Every stage's twiddle factors for one FFT size, laid out end to end: stage
 /// `len` occupies `[len/2 - 1, len - 1)`, so the whole set is exactly `n - 1`
@@ -195,6 +197,161 @@ pub(crate) fn fft_inline(re: &mut [f32], im: &mut [f32]) {
     });
 }
 
+/// Length of the transform the hearing model runs, twice a frame.
+pub(super) const SIZE: usize = 1024;
+
+/// A complex value in every lane.
+type Pair<L> = (L, L);
+
+/// The butterfly of the stage loop in [`fft_inline`], on eight pairs.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn turn<L: Lanes>(a: Pair<L>, b: Pair<L>, (cr, ci): Pair<L>) -> (Pair<L>, Pair<L>) {
+    let tr = cr.mul(b.0).sub(ci.mul(b.1));
+    let ti = cr.mul(b.1).add(ci.mul(b.0));
+    plain(a, (tr, ti))
+}
+
+/// [`turn`] with a twiddle of 1.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn plain<L: Lanes>(a: Pair<L>, b: Pair<L>) -> (Pair<L>, Pair<L>) {
+    ((a.0.add(b.0), a.1.add(b.1)), (a.0.sub(b.0), a.1.sub(b.1)))
+}
+
+/// The eight values from `at` on.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+pub(super) fn eight<L: Lanes>(x: &[f32; SIZE], at: usize) -> L {
+    L::load(x[at..at + 8].first_chunk().expect("eight values"))
+}
+
+/// Values by eights.
+pub(super) type Eights = [[f32; 8]; SIZE / 8];
+
+/// The twiddles of [`Twiddles`] for [`SIZE`], by eights: those of the stage of
+/// length `len` start at `len / 2`. The first three stages have less than eight and
+/// share the first.
+struct Fixed {
+    re: Eights,
+    im: Eights,
+}
+
+impl Fixed {
+    fn get() -> &'static Self {
+        static TABLE: OnceLock<Fixed> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let tw = Twiddles::build(SIZE);
+            let mut out = Self {
+                re: [[0.0; 8]; SIZE / 8],
+                im: [[0.0; 8]; SIZE / 8],
+            };
+            let to = out.re.as_flattened_mut().iter_mut();
+            for ((re, im), (&r, &i)) in to
+                .zip(out.im.as_flattened_mut())
+                .skip(1)
+                .zip(tw.re.iter().zip(&tw.im))
+            {
+                (*re, *im) = (r, i);
+            }
+            out
+        })
+    }
+
+    #[allow(clippy::inline_always)] // compiled for its caller's lanes
+    #[inline(always)]
+    fn at<L: Lanes>(&self, i: usize) -> Pair<L> {
+        (L::load(&self.re[i]), L::load(&self.im[i]))
+    }
+}
+
+/// Two stages in one pass over the data: blocks of `H` eights each become blocks of
+/// four times that. What the first stage writes the second reads from registers.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+fn two_stages<L: Lanes, const H: usize>(re: &mut Eights, im: &mut Eights, tw: &Fixed) {
+    for (re, im) in re.chunks_exact_mut(4 * H).zip(im.chunks_exact_mut(4 * H)) {
+        for k in 0..H {
+            let at = |i: usize| (L::load(&re[i * H + k]), L::load(&im[i * H + k]));
+            let near = tw.at(H + k);
+            let (a, b) = turn(at(0), at(1), near);
+            let (c, d) = turn(at(2), at(3), near);
+            let (a, c) = turn(a, c, tw.at(2 * H + k));
+            let (b, d) = turn(b, d, tw.at(3 * H + k));
+            let mut put = |i: usize, x: Pair<L>| {
+                x.0.store(&mut re[i * H + k]);
+                x.1.store(&mut im[i * H + k]);
+            };
+            put(0, a);
+            put(1, b);
+            put(2, c);
+            put(3, d);
+        }
+    }
+}
+
+/// [`fft`] of `from * window`, for a caller compiled for the lanes `L` to take in. The
+/// same operations on the same values, but for the products with a twiddle of
+/// exactly 1, which are left out: a result of zero may have the other sign.
+#[allow(clippy::inline_always)] // compiled for its caller's lanes
+#[inline(always)]
+pub(super) fn fft_fixed<L: Lanes>(
+    from: [&[f32; SIZE]; 2],
+    window: &[f32; SIZE],
+    re: &mut Eights,
+    im: &mut Eights,
+) {
+    /// Three bits, reversed.
+    const FLIP: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+    let tw = Fixed::get();
+    let one = |i: usize| (L::all(tw.re[0][i]), L::all(tw.im[0][i]));
+    let (w4, w8) = (one(3), [one(5), one(6), one(7)]);
+    // The first three stages stay within blocks of eight, and block `b` takes the
+    // values 128 apart from `b` with its bits reversed on. Eight neighbouring starts
+    // are eight blocks, one a lane: no reordering beforehand.
+    for q in 0..SIZE / 64 {
+        let at = |j: usize| {
+            let i = SIZE / 8 * FLIP[j] + 8 * q;
+            let w = eight::<L>(window, i);
+            (eight::<L>(from[0], i).mul(w), eight::<L>(from[1], i).mul(w))
+        };
+        let (a, b) = plain(at(0), at(1));
+        let (c, d) = plain(at(2), at(3));
+        let (e, f) = plain(at(4), at(5));
+        let (g, h) = plain(at(6), at(7));
+        let (a, c) = plain(a, c);
+        let (b, d) = turn(b, d, w4);
+        let (e, g) = plain(e, g);
+        let (f, h) = turn(f, h, w4);
+        let (a, e) = plain(a, e);
+        let (b, f) = turn(b, f, w8[0]);
+        let (c, g) = turn(c, g, w8[1]);
+        let (d, h) = turn(d, h, w8[2]);
+        let r = L::transpose([a.0, b.0, c.0, d.0, e.0, f.0, g.0, h.0]);
+        let i = L::transpose([a.1, b.1, c.1, d.1, e.1, f.1, g.1, h.1]);
+        let low = FLIP[q % 8] * 2 + q / 8;
+        for t in 0..8 {
+            let block = FLIP[t] * (SIZE / 64) + low;
+            r[t].store(&mut re[block]);
+            i[t].store(&mut im[block]);
+        }
+    }
+    two_stages::<L, 1>(re, im, tw);
+    two_stages::<L, 4>(re, im, tw);
+    two_stages::<L, 16>(re, im, tw);
+    let half = SIZE / 16;
+    let (ra, rb) = re.split_at_mut(half);
+    let (ia, ib) = im.split_at_mut(half);
+    for (k, ((ra, rb), (ia, ib))) in ra.iter_mut().zip(rb).zip(ia.iter_mut().zip(ib)).enumerate() {
+        let (a, b) = ((L::load(ra), L::load(ia)), (L::load(rb), L::load(ib)));
+        let (a, b) = turn(a, b, tw.at(half + k));
+        a.0.store(ra);
+        a.1.store(ia);
+        b.0.store(rb);
+        b.1.store(ib);
+    }
+}
+
 /// Power spectrum `|X[k]|²` of a real signal windowed into `re` (with `im`
 /// zeroed), for the first `n/2 + 1` bins. Convenience for the psymodel.
 pub fn power_spectrum(re: &mut [f32], im: &mut [f32], out: &mut [f32]) {
@@ -286,6 +443,67 @@ mod tests {
             assert_eq!(ra, rb, "re mismatch at n={n}");
             assert_eq!(ia, ib, "im mismatch at n={n}");
         }
+    }
+
+    /// The transform for the model's size gives what the general one does.
+    fn fixed_matches_the_general_one<L: Lanes>() {
+        let mut s = 9u32;
+        let mut next = |most: f32| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32 - 0.5) * most
+        };
+        for round in 0..if cfg!(miri) { 2 } else { 40 } {
+            let level = [2.0, 1e-20, 64.0, 1e-3][round % 4];
+            let mut from = [[[0f32; 8]; SIZE / 8]; 2];
+            for x in from.as_flattened_mut().as_flattened_mut() {
+                *x = next(level);
+            }
+            match round {
+                0 => from[1] = [[0.0; 8]; SIZE / 8],
+                1 => from[0] = [[0.0; 8]; SIZE / 8],
+                2 => from[0][SIZE / 24..].fill([0.0; 8]),
+                3 => from[0] = [[-0.0; 8]; SIZE / 8],
+                _ => {}
+            }
+            let window: [f32; SIZE] = std::array::from_fn(|i| 1.0 - (i % 7) as f32 / 5.0);
+            let [mut re, mut im] = from;
+            for x in [&mut re, &mut im] {
+                for (x, w) in x.as_flattened_mut().iter_mut().zip(&window) {
+                    *x *= w;
+                }
+            }
+            fft(re.as_flattened_mut(), im.as_flattened_mut());
+            let (mut r, mut i) = (from[1], from[0]);
+            let from = [0, 1].map(|c| from[c].as_flattened().first_chunk().unwrap());
+            fft_fixed::<L>(from, &window, &mut r, &mut i);
+            // `==`: zeros of either sign are alike.
+            assert!(re == r && im == i, "{round}");
+        }
+    }
+
+    #[test]
+    fn fixed_matches_the_general_one_in_plain_lanes() {
+        fixed_matches_the_general_one::<crate::lanes::Plain>();
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fixed_matches_the_general_one_in_avx() {
+        /// # Safety
+        ///
+        /// The CPU must have AVX.
+        #[target_feature(enable = "avx")]
+        unsafe fn wide() {
+            fixed_matches_the_general_one::<crate::lanes::Avx>();
+        }
+        if !std::arch::is_x86_feature_detected!("avx") {
+            eprintln!("no AVX on this host, gate skipped");
+            return;
+        }
+        // SAFETY: gated on AVX above.
+        unsafe { wide() }
     }
 
     #[test]

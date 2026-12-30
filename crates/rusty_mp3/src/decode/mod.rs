@@ -11,9 +11,13 @@
 //! State that persists across frames lives on [`Mp3Decode`]: the bit reservoir,
 //! the per-channel IMDCT overlap, and the synthesis filterbank FIFO.
 
+use std::mem::MaybeUninit;
+
 use crate::{Error, Result};
 
-use crate::frame::{GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBAND_LINES};
+use crate::frame::{
+    GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBANDS, SUBBAND_LINES,
+};
 use crate::header::FrameHeader;
 
 pub mod antialias;
@@ -282,6 +286,11 @@ pub struct TransformState {
     /// state: `hybrid_into` writes all 576 lines before synthesis reads them, so
     /// it is reused rather than returned as a fresh zeroed array per granule.
     time: [[f32; GRANULE_LINES]; 2],
+    /// What is known of the silent top of each `imdct_overlap` and `time`.
+    above: [imdct::Above; 2],
+    /// The second channel's overlap, ring and head are the first's, which alone are
+    /// kept up to date: both channels have had the same spectra for a while.
+    twins: bool,
 }
 
 impl Default for TransformState {
@@ -291,6 +300,8 @@ impl Default for TransformState {
             synth_fifo: [[0.0; 1024]; 2],
             synth_head: [0; 2],
             time: [[0.0; GRANULE_LINES]; 2],
+            above: Default::default(),
+            twins: false,
         }
     }
 }
@@ -317,17 +328,39 @@ impl TransformState {
             synth_fifo,
             synth_head: [h0, h1],
             time,
+            above,
+            twins,
         } = self;
-        for ch in 0..channels {
-            prof::time(&prof::ANTIALIAS, || {
-                antialias::reduce(&gi[ch], &mut spectrum.lines[ch]);
+        // The same spectrum in both channels: one signal, played by both speakers.
+        // From equal states it gives equal samples and equal states.
+        let windows = |g: &GranuleSideInfo| (g.window_switching, g.block_type, g.mixed_block);
+        let [l, r] = &spectrum.lines;
+        let same = channels == 2 && windows(&gi[0]) == windows(&gi[1]) && crate::alike(l, r);
+        if same && !*twins {
+            *twins = *h0 == *h1
+                && crate::alike(&imdct_overlap[0], &imdct_overlap[1])
+                && crate::alike(&synth_fifo[0], &synth_fifo[1]);
+        } else if *twins && !same {
+            imdct_overlap[1] = imdct_overlap[0];
+            time[1] = time[0];
+            above[1] = above[0];
+            synth_fifo[1] = synth_fifo[0];
+            *h1 = *h0;
+            *twins = false;
+        }
+        for ch in 0..if *twins { 1 } else { channels } {
+            let live = prof::time(&prof::ANTIALIAS, || {
+                let lines = &mut spectrum.lines[ch];
+                antialias::reduce_live(&gi[ch], lines, live_subbands(lines))
             });
             prof::time(&prof::IMDCT, || {
                 imdct::hybrid_into(
                     &gi[ch],
                     &spectrum.lines[ch],
+                    live,
                     &mut imdct_overlap[ch],
                     &mut time[ch],
+                    &mut above[ch],
                 );
             });
         }
@@ -341,6 +374,22 @@ impl TransformState {
                 return; // unreachable: room for one stereo granule was just reserved
             };
             let [f0, f1] = synth_fifo;
+            if *twins {
+                let mut one = [MaybeUninit::uninit(); GRANULE_LINES];
+                prof::time(&prof::SYNTH, || {
+                    synthesis::polyphase_into(t0, f0, *h0, &mut one);
+                });
+                let out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES] = out;
+                for (out, one) in out.chunks_exact_mut(2).zip(one) {
+                    out.fill(one);
+                }
+                *h0 = synthesis::head_after(*h0);
+                // SAFETY: `out` was the first 1,152 spare slots, so they are within the
+                // capacity; `polyphase_into` wrote every one of `one`, and the loop two
+                // of them from each.
+                unsafe { pcm.set_len(pcm.len() + 2 * GRANULE_LINES) };
+                return;
+            }
             if h0 != h1 {
                 // The stream was mono for a while: line the second ring up.
                 f1.rotate_left((*h1 + 1024 - *h0) & 1023);
@@ -369,6 +418,13 @@ impl TransformState {
     }
 }
 
+/// The subband from which up every line is +0.0.
+fn live_subbands(lines: &[f32; GRANULE_LINES]) -> usize {
+    let silent = |sb: &&[f32]| sb.iter().fold(0, |any, x| any | x.to_bits()) == 0;
+    let subbands = lines.chunks_exact(SUBBAND_LINES);
+    SUBBANDS - subbands.rev().take_while(silent).count()
+}
+
 /// One granule handed from the entropy stage to the transform stage.
 pub struct GranuleWork {
     pub side: [GranuleSideInfo; 2],
@@ -391,17 +447,6 @@ pub struct Mp3Decode {
     /// Per channel, the line `spectrum` is +0.0 from: what the last granule wrote,
     /// and what the transform spread from it, lies below (see `touched_lines`).
     dirty: [usize; 2],
-    /// A short block's coefficients on their way to the reorder. Scratch: only the
-    /// lines a granule decodes are read back.
-    coeffs: Coeffs,
-}
-
-struct Coeffs([i32; GRANULE_LINES]);
-
-impl Default for Coeffs {
-    fn default() -> Self {
-        Self([0; GRANULE_LINES])
-    }
 }
 
 /// The line above which a granule leaves its spectrum all +0.0, given that the
@@ -464,12 +509,11 @@ impl Mp3Decode {
             last_concealed,
             spectrum,
             dirty,
-            coeffs,
         } = self;
         *last_concealed = false;
         *last_concealed = entropy(
             reservoir,
-            (spectrum, dirty, &mut coeffs.0),
+            (spectrum, dirty),
             header,
             side_info_bytes,
             frame_main_data,
@@ -509,7 +553,7 @@ impl Mp3Decode {
         self.last_concealed = false;
         self.last_concealed = entropy(
             &mut self.reservoir,
-            (&mut self.spectrum, &mut self.dirty, &mut self.coeffs.0),
+            (&mut self.spectrum, &mut self.dirty),
             header,
             side_info_bytes,
             frame_main_data,
@@ -547,11 +591,7 @@ impl Mp3Decode {
 /// `Ok(true)`: every granule was silence standing in for missing main data.
 fn entropy(
     reservoir: &mut reservoir::Reservoir,
-    (spectrum, dirty, coeffs): (
-        &mut GranuleSpectrum,
-        &mut [usize; 2],
-        &mut [i32; GRANULE_LINES],
-    ),
+    (spectrum, dirty): (&mut GranuleSpectrum, &mut [usize; 2]),
     header: &FrameHeader,
     side_info_bytes: &[u8],
     frame_main_data: &[u8],
@@ -653,15 +693,21 @@ fn entropy(
             let part2_3_end = part2_3_start + gi.part2_3_length as usize;
             let short = gi.window_switching && gi.block_type == crate::frame::BlockType::Short;
             let nz = if short {
-                // Short blocks reorder while they requantize: two passes.
-                let nz = prof::time(&prof::HUFFMAN, || {
-                    huffman::decode_coded(main, &mut bit_pos, part2_3_end, header, gi, coeffs)
+                // Huffman, requantize and reorder fused too (timed as Huffman).
+                let lines = &mut spectrum.lines[ch];
+                lines[..dirty[ch]].fill(0.0);
+                let (nz, top) = prof::time(&prof::HUFFMAN, || {
+                    huffman::decode_dequant_short(
+                        main,
+                        &mut bit_pos,
+                        part2_3_end,
+                        header,
+                        gi,
+                        &sf,
+                        lines,
+                    )
                 });
-                coded[ch] = prof::time(&prof::REQUANT, || {
-                    let lines = &mut spectrum.lines[ch];
-                    lines[..dirty[ch]].fill(0.0);
-                    requantize::apply_coded(header, gi, &sf, coeffs, nz, lines)
-                });
+                coded[ch] = top;
                 nz
             } else {
                 // D16: Huffman and requantize fused (timed as Huffman).
@@ -750,6 +796,7 @@ pub(crate) mod test_inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::BlockType;
 
     /// Streams that change channel count leave the two synthesis rings at
     /// different heads; the PCM must be what rings rotated back to 0 after every
@@ -769,6 +816,67 @@ mod tests {
                 st ^= st >> 17;
                 st ^= st << 5;
                 *x = (st >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            }
+            let mut want = vec![0f32; GRANULE_LINES * channels];
+            for ch in 0..channels {
+                let mut lines = spectrum.lines[ch];
+                antialias::reduce(&gi[ch], &mut lines);
+                let time = imdct::hybrid(&gi[ch], &lines, &mut overlap[ch]);
+                let pcm = synthesis::polyphase(&time, &mut fifo[ch]);
+                for (n, x) in pcm.into_iter().enumerate() {
+                    want[n * channels + ch] = x;
+                }
+            }
+            let mut got = Vec::new();
+            state.granule_to_pcm(&gi, &mut spectrum, channels, &mut got);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "granule {g}, {channels} channels");
+        }
+    }
+
+    /// Granules whose spectra end at every height, in every window and in one or two
+    /// channels, alike or not: skipping their silent tops must not show in the PCM.
+    #[test]
+    fn silent_tops_of_any_height_give_the_same_samples() {
+        let mut st = 0x2545_F491u32;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st
+        };
+        let mut state = TransformState::new();
+        let (mut overlap, mut fifo) = ([[0f32; GRANULE_LINES]; 2], [[0f32; 1024]; 2]);
+        for g in 0..if cfg!(miri) { 4 } else { 600 } {
+            let window = |r: u32| GranuleSideInfo {
+                window_switching: r & 4 != 0,
+                block_type: match r & 3 {
+                    _ if r & 4 == 0 => BlockType::Long,
+                    0 => BlockType::Start,
+                    1 => BlockType::Stop,
+                    _ => BlockType::Short,
+                },
+                mixed_block: r & 0b1100 == 0b1100,
+                ..Default::default()
+            };
+            let mut gi = [window(next() >> 8), window(next() >> 8)];
+            let channels = if next() >> 28 == 0 { 1 } else { 2 };
+            let mut spectrum = GranuleSpectrum::default();
+            for lines in &mut spectrum.lines[..channels] {
+                let r = next() >> 8;
+                let top = r as usize % if r & 1 == 0 { 600 } else { 60 };
+                for x in lines.iter_mut().take(if r & 0b1110 == 0 { 0 } else { top }) {
+                    let r = next();
+                    *x = if r >> 30 == 0 {
+                        -0.0
+                    } else {
+                        (r >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                    };
+                }
+            }
+            if g / 16 % 3 == 1 {
+                gi[1] = gi[0].clone();
+                spectrum.lines[1] = spectrum.lines[0];
             }
             let mut want = vec![0f32; GRANULE_LINES * channels];
             for ch in 0..channels {

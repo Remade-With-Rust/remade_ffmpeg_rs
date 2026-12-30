@@ -18,6 +18,39 @@ are in [`docs/history.md`](docs/history.md).
   header claims too long a length ends where the next good frame starts. The default
   decode is unchanged. From ishubham21 (#388).
 
+### Performance
+
+Decoding executes 35% fewer instructions than 1.8.1 and encoding 37% fewer, as
+geometric means over 23 streams and 29 encodes on an AVX2 machine. Output is
+byte-identical, on every target. No case got slower. Without AVX the same means are
+22% and 26%.
+
+On the clock, one core with AVX2: encoding music at 192 kbps is 1.17x as fast and
+decoding it 1.15x, encoding percussion 1.70x and applause 1.65x, decoding MP2 1.40x.
+Decoding a 320 kbps stream takes the same time as before.
+
+| AVX2, instructions against 1.8.1 | |
+|---|---|
+| encoding music at 44.1 and 48 kHz | -17% to -22% |
+| encoding applause, percussion | -39%, -50% |
+| encoding speech at 64 kbps | -26% |
+| encoding at 8 to 24 kHz | -33% to -43% |
+| encoding silence | -89% |
+| decoding music, 64 to 320 kbps | -16% to -31% |
+| decoding 8 and 22 kHz | -52%, -40% |
+| decoding MP2 | -35% to -41% |
+
+- **The masking model** runs eight values side by side from the transform to the
+  thresholds: one register with AVX2, two with SSE2, NEON and WebAssembly `simd128`.
+- **Two channels that are the same** are analysed and decoded once.
+- **Silence** is judged once and skips the filterbank and the search.
+- **MPEG-2 and 2.5 rates and short blocks** share the long blocks' quantizer, and a gain
+  that would clip is no longer tried.
+- **Tables are built when a stream first needs them**, and only as far as it does, so
+  short files start sooner.
+- **MP2** reads three samples at a time, and short blocks have a transform kernel of
+  their own on AVX.
+
 ## [1.8.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.0...rusty_mp3-v1.8.1) - 2026-12-24
 
 Faster MP3 decoding on aarch64, and stronger tests. All of it is from ishubham21 (#373).

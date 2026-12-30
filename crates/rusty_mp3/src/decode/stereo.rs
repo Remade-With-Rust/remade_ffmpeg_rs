@@ -55,7 +55,7 @@ fn is_table_lsf() -> &'static [[[f32; 32]; 2]; 2] {
         for i in 0..32 {
             for (j, tj) in t.iter_mut().enumerate() {
                 let e = -((j as i32 + 1) * ((i as i32 + 1) >> 1));
-                let f = 2f64.dpowf(f64::from(e) / 4.0) as f32;
+                let f = crate::powers::exp2_16(4 * e) as f32;
                 let k = i & 1;
                 tj[k ^ 1][i] = f;
                 tj[k][i] = 1.0;
