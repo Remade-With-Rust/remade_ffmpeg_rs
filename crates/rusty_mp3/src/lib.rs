@@ -91,6 +91,19 @@ pub struct DecodedAudio {
 /// samples are the stream's.
 pub const MAX_OUTPUT_AMPLITUDE: f32 = 8.0;
 
+/// Whether `a` and `b` hold the same bits. Different ones mostly show at once.
+pub(crate) fn alike(a: &[f32], b: &[f32]) -> bool {
+    let (mut a, mut b) = (a.chunks_exact(16), b.chunks_exact(16));
+    let same = |a: &[f32], b: &[f32]| {
+        let pairs = a.iter().zip(b);
+        pairs.fold(0, |d, (a, b)| d | (a.to_bits() ^ b.to_bits())) == 0
+    };
+    a.len() == b.len()
+        && a.by_ref().zip(b.by_ref()).all(|(a, b)| same(a, b))
+        && a.remainder().len() == b.remainder().len()
+        && same(a.remainder(), b.remainder())
+}
+
 /// Whether every sample of a decoded frame is finite and within
 /// [`MAX_OUTPUT_AMPLITUDE`]. Branch-free over the frame so it vectorizes; a NaN
 /// fails the comparison, so it is refused too.

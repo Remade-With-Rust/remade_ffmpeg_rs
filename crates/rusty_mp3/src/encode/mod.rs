@@ -684,11 +684,14 @@ impl Mp3Encode {
         // At most two granules a frame: fixed arrays, not two `Vec`s a frame.
         // One granule a frame (MPEG-2 and 2.5) plans no short blocks: nothing to detect.
         let mut attacks = [false; 3];
+        // One signal in both channels, as in most speech and many old recordings:
+        // whatever is worked out from the samples is worked out once.
+        let twins = nch == 2 && crate::alike(&self.heard[0], &self.heard[1]);
         if granules == 2 {
             // One sample more, to difference the first.
             let from =
                 masking::LAG - psychoacoustic::ATTACK_LEAD - psychoacoustic::ATTACK_HISTORY - 1;
-            for heard in &self.heard[..nch] {
+            for heard in &self.heard[..if twins { 1 } else { nch }] {
                 let found = psychoacoustic::attacks_in(&heard[from..]);
                 for (attack, found) in attacks.iter_mut().zip(found) {
                     *attack |= found;
@@ -703,7 +706,7 @@ impl Mp3Encode {
         self.prev_block_type = new_prev;
 
         let n_units = granules * nch;
-        let mut analyzed = Vec::with_capacity(n_units);
+        let mut analyzed: Vec<Analyzed> = Vec::with_capacity(n_units);
         let mut frame_pe = 0f32;
         for gr in 0..granules {
             let bt = block_types[gr];
@@ -728,9 +731,26 @@ impl Mp3Encode {
             // only the PCM, never the spectrum, so running it first changes
             // nothing it computes; `frame_pe` still accumulates in channel order.
             let first = analyzed.len();
+            // The same samples into the same state give the same spectrum, and leave
+            // the same state behind.
+            let [f0, f1] = &self.analysis_fifo;
+            let [o0, o1] = &self.mdct_overlap;
+            let once = twins && crate::alike(f0, f1) && crate::alike(o0, o1);
             for ch in 0..nch {
                 let hidden = hidden[gr][ch];
                 frame_pe += hidden.entropy;
+                let psy = psychoacoustic::PsyResult {
+                    block_type: bt,
+                    thresholds: hidden.thresholds,
+                    perceptual_entropy: hidden.entropy,
+                    signal_energy: 0.0,
+                };
+                if once && ch == 1 {
+                    self.analysis_fifo[1] = self.analysis_fifo[0];
+                    self.mdct_overlap[1] = self.mdct_overlap[0];
+                    analyzed.push((analyzed[first].0, psy, bt));
+                    continue;
+                }
                 let gpcm = &raw[ch][gr * GRANULE_LINES..];
                 let sub = prof::time(&prof::FILTERBANK, || {
                     filterbank::analyze(gpcm, &mut self.analysis_fifo[ch])
@@ -742,12 +762,6 @@ impl Mp3Encode {
                     freq[lowpass..].fill(0.0);
                     freq
                 });
-                let psy = psychoacoustic::PsyResult {
-                    block_type: bt,
-                    thresholds: hidden.thresholds,
-                    perceptual_entropy: hidden.entropy,
-                    signal_energy: 0.0,
-                };
                 analyzed.push((freq, psy, bt));
             }
             // Spectral M/S: M=(L+R)/√2, S=(L−R)/√2 — the inverse of the decoder's
@@ -956,10 +970,18 @@ impl Mp3Encode {
     }
 }
 
+/// One granule of one channel: its spectrum, what the hearing model says of it, and
+/// its block type.
+type Analyzed = (
+    [f32; GRANULE_LINES],
+    psychoacoustic::PsyResult,
+    BlockType,
+);
+
 /// One frame's completed analysis (post-M/S, post-block-switch), ready to quantise.
 struct FrameAnalysis {
     fheader: FrameHeader,
-    analyzed: Vec<([f32; GRANULE_LINES], psychoacoustic::PsyResult, BlockType)>,
+    analyzed: Vec<Analyzed>,
     frame_pe: f32,
 }
 
