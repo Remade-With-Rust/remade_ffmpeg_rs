@@ -55,13 +55,23 @@ fn fnv1a(frames: &[DecodedAudio]) -> u64 {
     h
 }
 
+/// A triangle wave of `period` samples peaking at `peak`: exact arithmetic,
+/// so the same samples on every target (`f32::sin` is the platform's libm).
+fn triangle(i: usize, period: usize, peak: f32) -> f32 {
+    let phase = (i % period) as f32 / period as f32;
+    peak * (4.0 * (phase - 0.5).abs() - 1.0)
+}
+
 /// Two seconds of 128 kbps stereo Layer III, and where each frame starts.
 fn layer3_stream() -> (Vec<u8>, Vec<usize>) {
     let pcm: Vec<f32> = (0..2 * 44100)
         .flat_map(|i| {
-            let click = if i % 4000 < 40 { 0.4 } else { 0.0 };
-            let l = 0.3 * (i as f32 * 0.05).sin() + click * (i as f32 * 1.3).sin();
-            [l, 0.25 * (i as f32 * 0.031).sin()]
+            let click = if i % 4000 < 40 {
+                triangle(i, 5, 0.4)
+            } else {
+                0.0
+            };
+            [triangle(i, 126, 0.3) + click, triangle(i, 203, 0.25)]
         })
         .collect();
     let mut enc = Mp3Encoder::new(Mp3EncoderConfig {
