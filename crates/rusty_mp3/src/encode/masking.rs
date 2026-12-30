@@ -370,20 +370,63 @@ impl Model {
         out
     }
 
+    /// What the frame's coding wants to know: `thresholds` on the scale of the
+    /// spectrum it codes, and the entropy.
+    #[allow(clippy::inline_always)] // see [`listen`]
+    #[inline(always)]
+    fn hidden(&self, power: &[f32; BINS], thresholds: &[f32; SFB_LONG]) -> Hidden {
+        let mut out = Hidden {
+            thresholds: *thresholds,
+            entropy: self.entropy(power, thresholds),
+        };
+        for t in &mut out.thresholds {
+            *t *= TO_MDCT;
+        }
+        out
+    }
+
     /// Bits the bands need to bring `power` down to `thresholds`, roughly.
     // `always`: part of what [`listen`] compiles twice.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn entropy(&self, power: &[f32; BINS], thresholds: &[f32; SFB_LONG]) -> f32 {
-        (0..SFB_LONG)
-            .map(|b| {
-                let (lo, hi) = self.bins[b];
-                let mean = sum_of(&power[lo..hi], |p| p) / (hi - lo) as f32;
-                let energy = mean * self.width[b];
-                self.width[b] * log2(1.0 + energy / thresholds[b])
-            })
-            .sum()
+        // Loops, not a chain of closures: those would be compiled for the baseline.
+        // Two bands more than there are, for whole eights.
+        let mut bits = [0f32; SFB_LONG.next_multiple_of(8)];
+        for (b, bits) in bits[..SFB_LONG].iter_mut().enumerate() {
+            let (lo, hi) = self.bins[b];
+            let mean = sum(&power[lo..hi]) / (hi - lo) as f32;
+            let energy = mean * self.width[b];
+            *bits = 1.0 + energy / thresholds[b];
+        }
+        for x in &mut bits {
+            *x = log2(*x);
+        }
+        let mut all = 0f32;
+        for (&width, &bits) in self.width.iter().zip(&bits) {
+            all += width * bits;
+        }
+        all
     }
+}
+
+/// [`sum_of`] the values themselves.
+#[allow(clippy::inline_always)] // see [`listen`]
+#[inline(always)]
+fn sum(values: &[f32]) -> f32 {
+    let mut lanes = [0f32; 8];
+    let mut chunks = values.chunks_exact(8);
+    for chunk in &mut chunks {
+        for i in 0..8 {
+            lanes[i] += chunk[i];
+        }
+    }
+    let mut rest = 0f32;
+    for &v in chunks.remainder() {
+        rest += v;
+    }
+    let [a, b, c, d, e, f, g, h] = lanes;
+    ((a + e) + (b + f)) + ((c + g) + (d + h)) + rest
 }
 
 /// How much of what a band sends out is left one band further down.
@@ -499,22 +542,21 @@ fn judge<L: Lanes>(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule 
     fft::fft_fixed::<L>(time, hann(), &mut re, &mut im);
     let mut power = [[0f32; BINS]; 4];
     split_powers::<L>(&re, &im, channels, &mut power);
-    let hidden = |power: &[f32; BINS], thresholds: &[f32; SFB_LONG]| Hidden {
-        thresholds: thresholds.map(|t| t * TO_MDCT),
-        entropy: model.entropy(power, thresholds),
-    };
     let left = model.thresholds(&power[0]);
     let mut out = Granule {
-        sides: [hidden(&power[0], &left), Hidden::default()],
+        sides: [model.hidden(&power[0], &left), Hidden::default()],
         sum_difference: [Hidden::default(); 2],
     };
     if channels == 2 {
         let right = model.thresholds(&power[1]);
-        out.sides[1] = hidden(&power[1], &right);
+        out.sides[1] = model.hidden(&power[1], &right);
         // Noise in mid or side comes out of both speakers, so it has to hide
         // under the one that masks it least.
-        let both = std::array::from_fn(|b| left[b].min(right[b]));
-        out.sum_difference = [hidden(&power[2], &both), hidden(&power[3], &both)];
+        let mut both = left;
+        for (both, right) in both.iter_mut().zip(right) {
+            *both = both.min(right);
+        }
+        out.sum_difference = [model.hidden(&power[2], &both), model.hidden(&power[3], &both)];
     }
     out
 }
