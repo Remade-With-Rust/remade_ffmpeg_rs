@@ -91,6 +91,8 @@ struct Model {
     /// Per scalefactor band, its bins.
     bins: [(usize, usize); SFB_LONG],
     width: [f32; SFB_LONG],
+    /// What silence comes to, in one channel and in two, once there was some.
+    silence: [OnceLock<Granule>; 2],
 }
 
 /// `log2`, to 1e-6 of the result or better, in plain arithmetic: the compiler
@@ -178,6 +180,7 @@ impl Model {
             within: [[0; 2]; SFB_LONG],
             bins: [(0, 0); SFB_LONG],
             width: [0.0; SFB_LONG],
+            silence: [const { OnceLock::new() }; 2],
         };
         for i in 0..=count {
             let (bin, into) = place(edge(i));
@@ -445,6 +448,7 @@ fn hann() -> &'static [f32; WINDOW] {
 
 /// The result of [`listen`] for one granule: left and right (mono is left), and
 /// mid and side.
+#[derive(Clone, Copy)]
 pub struct Granule {
     pub sides: [Hidden; 2],
     pub sum_difference: [Hidden; 2],
@@ -454,6 +458,15 @@ pub struct Granule {
 /// the granule.
 pub fn listen(pcm: [&[f32]; 2], channels: usize, sample_rate: u32) -> Granule {
     let model = Model::get(sample_rate);
+    if pcm[..channels].iter().all(|x| crate::silent(whole(x))) {
+        let silence = &model.silence[channels - 1];
+        return *silence.get_or_init(|| judge_here(model, pcm, channels));
+    }
+    judge_here(model, pcm, channels)
+}
+
+/// [`judge`] by this CPU's kernel.
+fn judge_here(model: &Model, pcm: [&[f32]; 2], channels: usize) -> Granule {
     #[cfg(target_arch = "x86_64")]
     if crate::decode::isa::use_avx2() {
         // SAFETY: the CPU has AVX2. The function is safe code otherwise.
@@ -687,6 +700,33 @@ mod tests {
         let g = listen([&tone(60.0, 0.5), &[]], 1, 44_100).sides[0];
         let energy = 0.5f32 * 0.5 / 2.0 * 576.0 * 0.5;
         assert!(g.thresholds[0] < energy * 0.02, "{}", g.thresholds[0]);
+    }
+
+    /// Silence is judged once for all, and a sample at either end is not silence.
+    #[test]
+    fn silence_is_what_judging_it_gives() {
+        let bits = |g: &Granule| {
+            let all = g.sides.iter().chain(&g.sum_difference);
+            let all = all.flat_map(|h| h.thresholds.into_iter().chain([h.entropy]));
+            all.map(f32::to_bits).collect::<Vec<_>>()
+        };
+        for channels in [1, 2] {
+            for (at, level) in [(0, 0.0), (0, -0.0), (1, 0.5), (WINDOW - 1, 0.5)] {
+                let mut x = [0f32; WINDOW];
+                x[at] = level;
+                let pcm = [&[0.0; WINDOW][..], &x];
+                let pcm = if channels == 1 { [&x[..], &x] } else { pcm };
+                let want = judge::<Plain>(Model::get(44_100), pcm, channels);
+                for _ in 0..2 {
+                    let got = listen(pcm, channels, 44_100);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "{channels} channels, {level} at {at}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

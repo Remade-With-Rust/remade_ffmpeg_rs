@@ -106,6 +106,13 @@ pub(crate) fn alike(a: &[f32], b: &[f32]) -> bool {
         && same(a.remainder(), b.remainder())
 }
 
+/// Whether `x` is all zeros, of either sign. Anything else mostly shows at once.
+pub(crate) fn silent(x: &[f32]) -> bool {
+    let mut x = x.chunks_exact(16);
+    let silent = |x: &[f32]| x.iter().fold(0, |d, x| d | x.to_bits()) << 1 == 0;
+    x.by_ref().all(silent) && silent(x.remainder())
+}
+
 /// Whether every sample of a decoded frame is finite and within
 /// [`MAX_OUTPUT_AMPLITUDE`]. Branch-free over the frame so it vectorizes; a NaN
 /// fails the comparison, so it is refused too.
