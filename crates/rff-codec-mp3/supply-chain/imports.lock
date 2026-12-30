@@ -2,8 +2,8 @@
 # cargo-vet imports lock
 
 [[publisher.proc-macro2]]
-version = "1.0.109"
-when = "2026-12-26"
+version = "1.0.113"
+when = "2026-12-27"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
@@ -37,22 +37,22 @@ user-login = "Ttimmahlax"
 user-name = "farmer_timmm"
 
 [[publisher.syn]]
-version = "3.0.10"
-when = "2026-11-09"
+version = "3.0.12"
+when = "2026-12-28"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.thiserror]]
-version = "2.0.24"
-when = "2026-12-23"
+version = "2.0.27"
+when = "2026-12-28"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.thiserror-impl]]
-version = "2.0.24"
-when = "2026-12-23"
+version = "2.0.27"
+when = "2026-12-28"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
