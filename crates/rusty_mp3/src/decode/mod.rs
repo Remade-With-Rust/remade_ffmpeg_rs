@@ -11,6 +11,8 @@
 //! State that persists across frames lives on [`Mp3Decode`]: the bit reservoir,
 //! the per-channel IMDCT overlap, and the synthesis filterbank FIFO.
 
+use std::mem::MaybeUninit;
+
 use crate::{Error, Result};
 
 use crate::frame::{GranuleSideInfo, GranuleSpectrum, SideInfo, GRANULE_LINES, SUBBAND_LINES};
@@ -282,6 +284,9 @@ pub struct TransformState {
     /// state: `hybrid_into` writes all 576 lines before synthesis reads them, so
     /// it is reused rather than returned as a fresh zeroed array per granule.
     time: [[f32; GRANULE_LINES]; 2],
+    /// The second channel's overlap, ring and head are the first's, which alone are
+    /// kept up to date: both channels have had the same spectra for a while.
+    twins: bool,
 }
 
 impl Default for TransformState {
@@ -291,6 +296,7 @@ impl Default for TransformState {
             synth_fifo: [[0.0; 1024]; 2],
             synth_head: [0; 2],
             time: [[0.0; GRANULE_LINES]; 2],
+            twins: false,
         }
     }
 }
@@ -317,8 +323,24 @@ impl TransformState {
             synth_fifo,
             synth_head: [h0, h1],
             time,
+            twins,
         } = self;
-        for ch in 0..channels {
+        // The same spectrum in both channels: one signal, played by both speakers.
+        // From equal states it gives equal samples and equal states.
+        let windows = |g: &GranuleSideInfo| (g.window_switching, g.block_type, g.mixed_block);
+        let [l, r] = &spectrum.lines;
+        let same = channels == 2 && windows(&gi[0]) == windows(&gi[1]) && crate::alike(l, r);
+        if same && !*twins {
+            *twins = *h0 == *h1
+                && crate::alike(&imdct_overlap[0], &imdct_overlap[1])
+                && crate::alike(&synth_fifo[0], &synth_fifo[1]);
+        } else if *twins && !same {
+            imdct_overlap[1] = imdct_overlap[0];
+            synth_fifo[1] = synth_fifo[0];
+            *h1 = *h0;
+            *twins = false;
+        }
+        for ch in 0..if *twins { 1 } else { channels } {
             prof::time(&prof::ANTIALIAS, || {
                 antialias::reduce(&gi[ch], &mut spectrum.lines[ch]);
             });
@@ -341,6 +363,22 @@ impl TransformState {
                 return; // unreachable: room for one stereo granule was just reserved
             };
             let [f0, f1] = synth_fifo;
+            if *twins {
+                let mut one = [MaybeUninit::uninit(); GRANULE_LINES];
+                prof::time(&prof::SYNTH, || {
+                    synthesis::polyphase_into(t0, f0, *h0, &mut one);
+                });
+                let out: &mut [MaybeUninit<f32>; 2 * GRANULE_LINES] = out;
+                for (out, one) in out.chunks_exact_mut(2).zip(one) {
+                    out.fill(one);
+                }
+                *h0 = synthesis::head_after(*h0);
+                // SAFETY: `out` was the first 1,152 spare slots, so they are within the
+                // capacity; `polyphase_into` wrote every one of `one`, and the loop two
+                // of them from each.
+                unsafe { pcm.set_len(pcm.len() + 2 * GRANULE_LINES) };
+                return;
+            }
             if h0 != h1 {
                 // The stream was mono for a while: line the second ring up.
                 f1.rotate_left((*h1 + 1024 - *h0) & 1023);
