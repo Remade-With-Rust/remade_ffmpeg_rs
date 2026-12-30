@@ -12,7 +12,7 @@
 #
 #   cargo audit --deny warnings          (H-09)
 #   cargo deny check  (repo deny.toml)   (H-08)
-#   cargo vet  (store: <crate>/supply-chain, committed)   (H-10)
+#   cargo vet  (store: <crate>/supply-chain, committed; publishers looked up live)   (H-10)
 #   cargo cyclonedx -> <out>/<crate>.cdx.json             (H-12)
 #
 # Exits non-zero on the first failing check.
@@ -65,12 +65,20 @@ echo "== closure"; cargo tree -e normal,dev --prefix none | sort -u
 echo "== cargo audit (H-09)"; cargo audit --deny warnings -q && echo "audit: clean"
 echo "== cargo deny (H-08)"; cargo deny --color never check 2>&1 | tail -6   # exit status is cargo-deny's (pipefail); never grep a verdict
 echo "== cargo vet (H-10)"
+# Not --locked: the closure above is the newest of everything, so a release newer than
+# the committed imports.lock has no publisher record there and would fail although
+# audits.toml trusts its publisher. Live, vet looks the publisher up on crates.io (and
+# reads the imported audit sets as they are today). What is trusted is still decided by
+# the committed audits.toml and config.toml: an untrusted publisher fails.
+vet=0
+cargo vet 2>&1 | tail -40 || vet=$?
 if [ -n "${VET_UPDATE:-}" ]; then
-  # First run / store maintenance: fetch imports, then write the store back to the crate.
-  cargo vet 2>&1 | tail -40 || true
-  cp supply-chain/*.toml supply-chain/imports.lock "$crate_dir/supply-chain/" 2>/dev/null || true
+  # Store maintenance: write the store, with the fetched records, back to the crate.
+  cp supply-chain/*.toml supply-chain/imports.lock "$crate_dir/supply-chain/"
+elif ! diff -q --strip-trailing-cr supply-chain/imports.lock "$crate_dir/supply-chain/imports.lock" >/dev/null; then
+  echo "vet: used records newer than the committed imports.lock (VET_UPDATE=1 saves them)"
 fi
-cargo vet --locked 2>&1 | tail -2
+[ "$vet" -eq 0 ] || exit "$vet"
 echo "== SBOM (H-12)"; mkdir -p "$out"
 cargo cyclonedx -q -f json --spec-version 1.5 --no-build-deps --override-filename "$name.cdx"
 cp "$name.cdx.json" "$out/" && echo "sbom: $out/$name.cdx.json"
