@@ -306,12 +306,24 @@ fn quantize_into(
         // |freq|^(3/4), instead of re-powering |freq|·scale_inv per line.
         steps[b] = step_base * SF_STEP[s as usize];
     }
+    quantize_bands(off, &steps, freq, xrp, out);
+}
+
+/// Quantize lines `off[b]..off[b + 1]` with `steps[b]` for every `b`, by this CPU's
+/// kernel.
+fn quantize_bands(
+    off: &[u16; 23],
+    steps: &[f64; 22],
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    out: &mut [i32; GRANULE_LINES],
+) {
     let simd = crate::decode::isa::use_simd();
     if simd {
-        // SAFETY: `use_simd()` checked the ISA; `off` spans exactly 0..576.
-        unsafe { quantize_lines_simd(off, &steps, freq, xrp, out) };
+        // SAFETY: `use_simd()` checked the ISA.
+        unsafe { quantize_lines_simd(off, steps, freq, xrp, out) };
     } else {
-        quantize_lines_scalar(off, &steps, freq, xrp, out);
+        quantize_lines_scalar(off, steps, freq, xrp, out);
     }
     // Kernel-reach census, once per call (never per line).
     super::prof::QUANT_CALLS[usize::from(simd)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -643,62 +655,65 @@ fn huff_cost(
     super::huffman::select(header, coeffs, block_type)
 }
 
+/// Quantize lines `..upto` at one `step`, leaving `out` as it is past them.
+fn quantize_even(
+    upto: usize,
+    step: f64,
+    freq: &[f32; GRANULE_LINES],
+    xrp: &[f64; GRANULE_LINES],
+    out: &mut [i32; GRANULE_LINES],
+) {
+    // One band instead of twenty-two, for the same kernel.
+    let mut off = [upto as u16; 23];
+    off[0] = 0;
+    quantize_bands(&off, &[step; 22], freq, xrp, out);
+}
+
+/// The finest gain for all bands that fits `huff_budget`, its coefficients in `out`,
+/// which has to come zeroed. The side info is `None` if the search never tried that
+/// gain, and `out` is then to be filled.
+///
+/// "Fits" is taken to hold from some gain on, which the bits do but for a few places;
+/// the search asks at the same gains whatever it can tell without coding.
 fn inner_gain(
     header: &FrameHeader,
     freq: &[f32; GRANULE_LINES],
     xrp: &[f64; GRANULE_LINES],
-    sf: &[u8; 22],
     huff_budget: usize,
     block_type: BlockType,
     out: &mut [i32; GRANULE_LINES],
 ) -> (i32, Option<GranuleSideInfo>) {
-    // Two buffers, and the SWAP IS ON THE REFERENCES. `mem::swap` on the arrays
-    // themselves would move 2 x 2,304 bytes and make this worse than the copy it
-    // replaces; swapping `&mut` bindings exchanges two pointers.
-    //
-    // The search previously cloned the whole coefficient array into an
-    // `InnerResult` on every FITTING probe -- about half of the eight probes --
-    // and the by-value return moved it again. Now the winner is simply whichever
-    // buffer `best` points at, and exactly one copy happens, at the end.
-    let mut buf_a = [0i32; GRANULE_LINES];
-    let mut buf_b = [0i32; GRANULE_LINES];
-    let mut probe: &mut [i32; GRANULE_LINES] = &mut buf_a;
-    let mut best: &mut [i32; GRANULE_LINES] = &mut buf_b;
-
-    let mut best_side: Option<GranuleSideInfo> = None;
-    let mut best_gain = i32::MIN;
+    // Finer than this a line would clip, so it does not fit.
+    let floor = nonclip_floor(xrp);
+    // Zeros quantize to the zeros the buffers hold.
+    let live = xrp.iter().rposition(|&x| x != 0.0).map_or(0, |i| i + 1);
+    let upto = live.next_multiple_of(8);
+    // The try at hand and the best: whichever buffer that is, swapped by reference.
+    let mut spare = [0i32; GRANULE_LINES];
+    let (mut probe, mut best) = (&mut spare, out);
+    let mut won = None;
     let (mut lo, mut hi) = (0i32, 255i32);
+    let mut swapped = false;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        quantize_into(header, freq, xrp, mid, sf, probe);
-        // Short-circuit: the cheap no-clip scan first; only then the costly
-        // `huff_cost` (table selection). The last fitting probe is the
-        // leftmost-fits winner.
-        let fits = probe.iter().all(|&c| c.abs() <= MAX_UNCLIPPED) && {
+        if mid >= floor {
+            quantize_even(upto, GAINS.0[mid as usize], freq, xrp, probe);
             let (side, bits) = huff_cost(header, probe, block_type);
-            let fits = bits <= huff_budget;
-            if fits {
+            if bits <= huff_budget {
                 std::mem::swap(&mut probe, &mut best);
-                best_side = Some(side);
-                best_gain = mid;
+                swapped = !swapped;
+                won = Some((mid, side));
+                hi = mid;
+                continue;
             }
-            fits
-        };
-        if fits {
-            hi = mid;
-        } else {
-            lo = mid + 1;
         }
+        lo = mid + 1;
     }
-    // Keep the result only if it is the winning gain (the invariant above); a
-    // mismatch (winner never evaluated as fitting) makes the caller quantize
-    // fresh, byte-identically.
-    if best_gain == lo {
-        out.copy_from_slice(best);
-        (lo, best_side)
-    } else {
-        (lo, None)
+    if swapped {
+        // `best` is the spare one, `probe` the caller's.
+        probe.copy_from_slice(best);
     }
+    (lo, won.filter(|w| w.0 == lo).map(|w| w.1))
 }
 
 /// Quantize one granule of long blocks within `bit_budget`, scalefactors
@@ -835,7 +850,7 @@ fn flat(
     let (compress, sf_bits) = choose_compress(&sf);
     let mut coeffs = [0i32; GRANULE_LINES];
     let budget = bit_budget.saturating_sub(sf_bits);
-    let (gain, side) = inner_gain(header, freq, xrp, &sf, budget, block_type, &mut coeffs);
+    let (gain, side) = inner_gain(header, freq, xrp, budget, block_type, &mut coeffs);
     // The rate loop has usually quantized at the winning gain already.
     let mut side = side.unwrap_or_else(|| {
         quantize_into(header, freq, xrp, gain, &sf, &mut coeffs);
