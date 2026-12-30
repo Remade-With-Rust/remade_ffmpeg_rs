@@ -764,6 +764,11 @@ struct Field {
     /// Of an ungrouped one, the bits of a sample, and the value that is level 0.
     bits: u32,
     zero: i32,
+    /// The same for a register: how far down each sample is, the mask of one, and
+    /// 2^52 above the zero.
+    down: [i64; 4],
+    mask: i64,
+    above: f64,
     /// What a level counts for, per channel: see [`requantize`].
     scale: [f64; 2],
 }
@@ -843,6 +848,9 @@ impl Field {
             levels,
             bits,
             zero: (1 << (bits - 1)) - 1,
+            down: [2 * i64::from(bits), i64::from(bits), 0, 0],
+            mask: (1 << bits) - 1,
+            above: 4_503_599_627_370_496.0 + f64::from((1 << (bits - 1)) - 1),
             scale,
         }
     }
@@ -861,8 +869,8 @@ impl Field {
     }
 }
 
-/// The samples of a third of a frame: four times three for every field.
-fn read_third(
+/// Three samples of every field.
+fn read_twelfth_plain(
     br: &mut BitReader<'_>,
     fields: &[Field],
     half: &mut [[f32; GRANULE_LINES]; 2],
@@ -880,6 +888,75 @@ fn read_third(
             };
             for (o, level) in out.iter_mut().zip(levels) {
                 *o = requantize(level, f.scale[ch & 1]);
+            }
+        }
+    }
+}
+
+/// [`read_twelfth_plain`], by this CPU's kernel.
+fn read_twelfth(
+    br: &mut BitReader<'_>,
+    fields: &[Field],
+    half: &mut [[f32; GRANULE_LINES]; 2],
+    v: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::decode::isa::use_avx2() {
+        // SAFETY: `use_avx2()` means the CPU has AVX2.
+        return unsafe { read_twelfth_avx2(br, fields, half, v) };
+    }
+    read_twelfth_plain(br, fields, half, v);
+}
+
+/// [`read_twelfth_plain`] with a triple in one register: the same exact `f64`
+/// products, and a floor for [`requantize`]'s cut and correction.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)] // bit patterns, and `v` < 1024
+unsafe fn read_twelfth_avx2(
+    br: &mut BitReader<'_>,
+    fields: &[Field],
+    half: &mut [[f32; GRANULE_LINES]; 2],
+    v: usize,
+) {
+    use std::arch::x86_64::*;
+    /// 2^52: a whole number below it added to its bits is that number plus it.
+    const BIG: f64 = 4_503_599_627_370_496.0;
+    // SAFETY: AVX2 per this fn's contract. Nothing here touches memory but the load of
+    // four `i8`s from an `[i8; 4]` and the stores of two floats and one into `out`, an
+    // `[f32; 3]`.
+    unsafe {
+        let (big, near) = (_mm256_set1_pd(BIG), _mm256_set1_pd(0.5));
+        let unit = _mm_set1_ps(FRAC_SCALE);
+        for f in fields {
+            let word = br.window() >> (64 - f.width);
+            br.skip(f.width);
+            let levels = if let Some(levels) = f.levels.get(word as usize) {
+                _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(
+                    levels.map(|x| x as u8),
+                ))))
+            } else {
+                let all = _mm256_set1_epi64x(word as i64);
+                let each = _mm256_and_si256(
+                    _mm256_srlv_epi64(all, _mm256_loadu_si256(f.down.as_ptr().cast())),
+                    _mm256_set1_epi64x(f.mask),
+                );
+                let each = _mm256_or_pd(_mm256_castsi256_pd(each), big);
+                _mm256_sub_pd(each, _mm256_set1_pd(f.above))
+            };
+            for ch in f.ch..=f.ch + usize::from(f.shared) {
+                let out = half[ch & 1].get_mut(f.at + v..);
+                let Some(out) = out.and_then(|o| o.first_chunk_mut::<3>()) else {
+                    return;
+                };
+                let x = _mm256_mul_pd(levels, _mm256_set1_pd(f.scale[ch & 1]));
+                let x = _mm256_cvtpd_ps(_mm256_floor_pd(_mm256_add_pd(x, near)));
+                let x = _mm_mul_ps(x, unit);
+                _mm_storel_epi64(out.as_mut_ptr().cast(), _mm_castps_si128(x));
+                _mm_store_ss(out.as_mut_ptr().add(2), _mm_movehl_ps(x, x));
             }
         }
     }
@@ -967,7 +1044,7 @@ fn read_layer2(br: &mut BitReader<'_>, header: &Layer12Header, kbps: u32, time: 
         for gr in 0..4 {
             let block = part * 12 + gr * 3;
             let half = &mut time[block / SUBBAND_LINES];
-            read_third(br, &fields[..n], half, block % SUBBAND_LINES);
+            read_twelfth(br, &fields[..n], half, block % SUBBAND_LINES);
         }
     }
 }
@@ -1064,6 +1141,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The register form against the plain one, for every class, over bits of all kinds
+    /// and past the end of them.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn twelfths_match_in_avx2() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut st = 0x9E37_79B9u32;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st
+        };
+        for round in 0..if cfg!(miri) { 2 } else { 400 } {
+            let data: Vec<u8> = (0..next() % 300)
+                .map(|_| (next() >> 24) as u8 | if round % 5 == 0 { 0xF0 } else { 0 })
+                .collect();
+            let fields: Vec<Field> = (0..54)
+                .map(|i| {
+                    let scales = [next() % 64, next() % 64].map(|s| u8::try_from(s).unwrap());
+                    let shared = next() % 2 == 0;
+                    let ch = if shared { 0 } else { i & 1 };
+                    Field::new(
+                        next() as usize % 17,
+                        scales,
+                        i / 2 * SUBBAND_LINES,
+                        ch,
+                        shared,
+                    )
+                })
+                .collect();
+            let (mut a, mut b) = (BitReader::new(&data), BitReader::new(&data));
+            let mut got = [[0f32; GRANULE_LINES]; 2];
+            let mut want = got;
+            for v in (0..SUBBAND_LINES).step_by(3) {
+                // SAFETY: AVX2 was just detected.
+                unsafe { read_twelfth_avx2(&mut a, &fields, &mut got, v) };
+                read_twelfth_plain(&mut b, &fields, &mut want, v);
+            }
+            assert_eq!(a.bit_pos(), b.bit_pos());
+            let bits = |t: &[[f32; GRANULE_LINES]; 2]| t.map(|c| c.map(f32::to_bits));
+            assert_eq!(bits(&got), bits(&want), "round {round}");
         }
     }
 
