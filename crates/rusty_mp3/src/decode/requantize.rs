@@ -70,6 +70,90 @@ pub(crate) fn dequant(c: i32, pow: &[f64], scale: f64) -> f32 {
     (f64::from(c.signum()) * pow[c.unsigned_abs() as usize] * scale) as f32
 }
 
+/// Consecutive coded values of a short block that share a scale: a window's lines of
+/// one band, or a band of the long part of a mixed block. Value `i` belongs on line
+/// `i * step - less`.
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    /// The first value past it.
+    pub end: usize,
+    pub step: usize,
+    pub less: usize,
+    pub scale: f64,
+    /// The line past those its band can write.
+    pub top: usize,
+}
+
+impl Run {
+    /// Eight long bands and ten short ones, or thirteen short ones.
+    pub const MOST: usize = 3 * 13;
+}
+
+/// The runs of a short block in coded order, and how many there are. They cover the
+/// 576 values; [`apply_coded`] is the same map written as loops.
+pub(crate) fn short_runs(
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+) -> ([Run; Run::MOST], usize) {
+    let mut runs = [Run {
+        end: usize::MAX,
+        step: 1,
+        less: usize::MAX / 2,
+        scale: 0.0,
+        top: GRANULE_LINES,
+    }; Run::MOST];
+    let mut n = 0;
+    let pow2q = pow2_quarter_table();
+    let gain = i32::from(gi.global_gain) - 210;
+    let mut put = |run: Run| {
+        if let Some(r) = runs.get_mut(n) {
+            *r = run;
+            n += 1;
+        }
+    };
+    let mut first_short = 0;
+    if gi.mixed_block {
+        let long_end = if header.version == MpegVersion::V1 {
+            8
+        } else {
+            6
+        };
+        let off = tables::sfb_long_offsets(header.sample_rate);
+        for sfb in 0..long_end {
+            let pre = i32::from(if gi.preflag { tables::PRETAB[sfb] } else { 0 });
+            let sf = i32::from(sf.long[sfb]) + pre;
+            put(Run {
+                end: usize::from(off[sfb + 1]),
+                step: 1,
+                less: 0,
+                scale: band_scale(pow2q, gain, gi.scalefac_scale, sf),
+                top: 0,
+            });
+        }
+        first_short = 3;
+    }
+    let gains = gi.subblock_gain.map(|g| gain - 8 * i32::from(g));
+    let off = tables::sfb_short_offsets(header.sample_rate);
+    for sfb in first_short..13 {
+        let (start, end) = (usize::from(off[sfb]), usize::from(off[sfb + 1]));
+        let width = end - start;
+        for window in 0..3 {
+            let from = 3 * start + window * width;
+            let sf = i32::from(sf.short[window][sfb]);
+            put(Run {
+                end: from + width,
+                step: 3,
+                // from * 3 - less == start * 3 + window
+                less: 3 * from - 3 * start - window,
+                scale: band_scale(pow2q, gains[window], gi.scalefac_scale, sf),
+                top: 3 * end,
+            });
+        }
+    }
+    (runs, n)
+}
+
 /// Dequantize `coeffs` into `out` (576 lines), applying gains, scalefactors, and
 /// — for short blocks — the reorder.
 pub fn apply(

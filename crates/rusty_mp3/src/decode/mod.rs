@@ -447,17 +447,6 @@ pub struct Mp3Decode {
     /// Per channel, the line `spectrum` is +0.0 from: what the last granule wrote,
     /// and what the transform spread from it, lies below (see `touched_lines`).
     dirty: [usize; 2],
-    /// A short block's coefficients on their way to the reorder. Scratch: only the
-    /// lines a granule decodes are read back.
-    coeffs: Coeffs,
-}
-
-struct Coeffs([i32; GRANULE_LINES]);
-
-impl Default for Coeffs {
-    fn default() -> Self {
-        Self([0; GRANULE_LINES])
-    }
 }
 
 /// The line above which a granule leaves its spectrum all +0.0, given that the
@@ -520,12 +509,11 @@ impl Mp3Decode {
             last_concealed,
             spectrum,
             dirty,
-            coeffs,
         } = self;
         *last_concealed = false;
         *last_concealed = entropy(
             reservoir,
-            (spectrum, dirty, &mut coeffs.0),
+            (spectrum, dirty),
             header,
             side_info_bytes,
             frame_main_data,
@@ -565,7 +553,7 @@ impl Mp3Decode {
         self.last_concealed = false;
         self.last_concealed = entropy(
             &mut self.reservoir,
-            (&mut self.spectrum, &mut self.dirty, &mut self.coeffs.0),
+            (&mut self.spectrum, &mut self.dirty),
             header,
             side_info_bytes,
             frame_main_data,
@@ -603,11 +591,7 @@ impl Mp3Decode {
 /// `Ok(true)`: every granule was silence standing in for missing main data.
 fn entropy(
     reservoir: &mut reservoir::Reservoir,
-    (spectrum, dirty, coeffs): (
-        &mut GranuleSpectrum,
-        &mut [usize; 2],
-        &mut [i32; GRANULE_LINES],
-    ),
+    (spectrum, dirty): (&mut GranuleSpectrum, &mut [usize; 2]),
     header: &FrameHeader,
     side_info_bytes: &[u8],
     frame_main_data: &[u8],
@@ -709,15 +693,21 @@ fn entropy(
             let part2_3_end = part2_3_start + gi.part2_3_length as usize;
             let short = gi.window_switching && gi.block_type == crate::frame::BlockType::Short;
             let nz = if short {
-                // Short blocks reorder while they requantize: two passes.
-                let nz = prof::time(&prof::HUFFMAN, || {
-                    huffman::decode_coded(main, &mut bit_pos, part2_3_end, header, gi, coeffs)
+                // Huffman, requantize and reorder fused too (timed as Huffman).
+                let lines = &mut spectrum.lines[ch];
+                lines[..dirty[ch]].fill(0.0);
+                let (nz, top) = prof::time(&prof::HUFFMAN, || {
+                    huffman::decode_dequant_short(
+                        main,
+                        &mut bit_pos,
+                        part2_3_end,
+                        header,
+                        gi,
+                        &sf,
+                        lines,
+                    )
                 });
-                coded[ch] = prof::time(&prof::REQUANT, || {
-                    let lines = &mut spectrum.lines[ch];
-                    lines[..dirty[ch]].fill(0.0);
-                    requantize::apply_coded(header, gi, &sf, coeffs, nz, lines)
-                });
+                coded[ch] = top;
                 nz
             } else {
                 // D16: Huffman and requantize fused (timed as Huffman).

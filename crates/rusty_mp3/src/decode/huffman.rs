@@ -26,6 +26,7 @@ use crate::frame::{BlockType, GranuleSideInfo, GRANULE_LINES};
 use crate::header::FrameHeader;
 use crate::tables;
 
+use super::requantize::Run;
 use super::scalefactors::ScaleFactors;
 
 use super::codebooks::{PAIR_TABLES, QUAD_A, QUAD_B};
@@ -412,21 +413,15 @@ pub fn decode(
     gi: &GranuleSideInfo,
 ) -> ([i32; GRANULE_LINES], usize) {
     let mut out = [0i32; GRANULE_LINES];
-    let nz = decode_coded(main, bit_pos, part2_3_end, header, gi, &mut out);
+    let nz = decode_into(
+        main,
+        bit_pos,
+        part2_3_end,
+        header,
+        gi,
+        &mut IntSink(&mut out),
+    );
     (out, nz)
-}
-
-/// [`decode`] into a reused buffer: writes the coefficients below the returned
-/// rzero count and leaves the rest of `out` as it was.
-pub(crate) fn decode_coded(
-    main: &[u8],
-    bit_pos: &mut usize,
-    part2_3_end: usize,
-    header: &FrameHeader,
-    gi: &GranuleSideInfo,
-    out: &mut [i32; GRANULE_LINES],
-) -> usize {
-    decode_into(main, bit_pos, part2_3_end, header, gi, &mut IntSink(out))
 }
 
 /// **D16** — [`decode`] fused with the long-block requantizer: each decoded
@@ -483,6 +478,7 @@ pub(crate) fn decode_dequant_coded(
     let mut sink = DeqSink {
         out,
         pow: super::requantize::pow43_table(),
+        small: small_powers(),
         scales,
         off,
         band: 0,
@@ -495,10 +491,21 @@ pub(crate) fn decode_dequant_coded(
 /// ([`DeqSink`]). Monomorphised, so the integer path is the code it was.
 trait LineSink {
     fn put(&mut self, i: usize, v: i32);
-    /// [`put`](Self::put) for a count1 line, whose value is -1, 0 or +1.
+    /// [`put`](Self::put) for lines `i` and `i + 1` from a plain pair entry `e`.
     #[inline]
-    fn put_unit(&mut self, i: usize, v: i32) {
-        self.put(i, v);
+    fn put_pair(&mut self, i: usize, e: u16) {
+        let e = i32::from(e);
+        self.put(i, (e << 22) >> 27);
+        self.put(i + 1, (e << 17) >> 27);
+    }
+    /// The same for the four lines, each -1, 0 or +1, of a quad entry.
+    #[inline]
+    fn put_quad(&mut self, i: usize, e: u16) {
+        let e = i32::from(e);
+        self.put(i, (e << 26) >> 30);
+        self.put(i + 1, (e << 24) >> 30);
+        self.put(i + 2, (e << 22) >> 30);
+        self.put(i + 3, (e << 20) >> 30);
     }
     /// Zero `i..i + 4` again (the dropped straddling quad).
     fn clear4(&mut self, i: usize);
@@ -521,9 +528,38 @@ impl LineSink for IntSink<'_> {
     }
 }
 
+/// The four values of a quad entry, by its bits above the length.
+static UNITS: [[f32; 4]; 256] = {
+    let of = [0.0, 1.0, 0.0, -1.0];
+    let mut t = [[0.0; 4]; 256];
+    let mut e = 0;
+    while e < 256 {
+        t[e] = [of[e & 3], of[e >> 2 & 3], of[e >> 4 & 3], of[e >> 6]];
+        e += 1;
+    }
+    t
+};
+
+/// `sign(v) * |v|^(4/3)` for the 5-bit two's-complement values of a pair entry.
+fn small_powers() -> &'static [f64; 32] {
+    static T: OnceLock<[f64; 32]> = OnceLock::new();
+    T.get_or_init(|| {
+        let pow = super::requantize::pow43_table();
+        std::array::from_fn(|v| if v < 16 { pow[v] } else { -pow[32 - v] })
+    })
+}
+
+/// [`small_powers`] of both values of plain pair entry `e`.
+#[inline]
+fn pair_powers(small: &[f64; 32], e: u16) -> [f64; 2] {
+    let at = |shift: u32| small[usize::from(e >> shift) & 31];
+    [at(5), at(10)]
+}
+
 struct DeqSink<'a> {
     out: &'a mut [f32; GRANULE_LINES],
     pow: &'static [f64],
+    small: &'static [f64; 32],
     scales: [f64; 22],
     off: &'static [u16; 23],
     /// The scalefactor band of the last line written, and its end. Lines arrive
@@ -550,15 +586,37 @@ impl LineSink for DeqSink<'_> {
         let scale = self.scale(i);
         self.out[i] = super::requantize::dequant(v, self.pow, scale);
     }
-    /// `|v|^(4/3)` is `|v|` here, so `sign(v) * |v|^(4/3)` is `v`: the same f64
-    /// product as `dequant`, without the table.
     #[inline]
-    fn put_unit(&mut self, i: usize, v: i32) {
-        debug_assert!(v.unsigned_abs() <= 1);
-        // Rounding to f32 is the format's output precision, as in `dequant`.
-        #[allow(clippy::cast_possible_truncation)]
-        let x = (f64::from(v) * self.scale(i)) as f32;
-        self.out[i] = x;
+    #[allow(clippy::cast_possible_truncation)] // the output precision, as in `dequant`
+    fn put_pair(&mut self, i: usize, e: u16) {
+        let scale = self.scale(i);
+        if i + 2 > self.band_end {
+            let e = i32::from(e);
+            self.put(i, (e << 22) >> 27);
+            self.put(i + 1, (e << 17) >> 27);
+            return;
+        }
+        let [x, y] = pair_powers(self.small, e);
+        if let Some(o) = self.out.get_mut(i..i + 2) {
+            o[0] = (x * scale) as f32;
+            o[1] = (y * scale) as f32;
+        }
+    }
+    /// `|v|^(4/3)` is `|v|` for -1, 0 and +1, and `v * scale` rounds as `scale` does.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn put_quad(&mut self, i: usize, e: u16) {
+        let scale = self.scale(i);
+        if i + 4 > self.band_end {
+            let e = i32::from(e);
+            for (k, v) in [e << 26, e << 24, e << 22, e << 20].into_iter().enumerate() {
+                self.put(i + k, v >> 30);
+            }
+            return;
+        }
+        if let Some(o) = self.out.get_mut(i..).and_then(|o| o.first_chunk_mut::<4>()) {
+            *o = UNITS[usize::from(e >> 4) & 0xFF].map(|v| v * scale as f32);
+        }
     }
     fn clear4(&mut self, i: usize) {
         self.out[i..i + 4].fill(0.0);
@@ -568,7 +626,107 @@ impl LineSink for DeqSink<'_> {
     }
 }
 
-/// The decode body shared by both sinks; returns the rzero count.
+/// [`decode_dequant_coded`] for a short block, which is also reordered on the way:
+/// each value goes straight to the line [`super::requantize::apply`] would put it on.
+/// `out` must be all +0.0. Returns the rzero count and the line `out` is still zero
+/// from. Pinned by `fused_short_blocks_match_two_pass`.
+pub(crate) fn decode_dequant_short(
+    main: &[u8],
+    bit_pos: &mut usize,
+    part2_3_end: usize,
+    header: &FrameHeader,
+    gi: &GranuleSideInfo,
+    sf: &ScaleFactors,
+    out: &mut [f32; GRANULE_LINES],
+) -> (usize, usize) {
+    let (runs, count) = super::requantize::short_runs(header, gi, sf);
+    let mut sink = ShortSink {
+        out,
+        pow: super::requantize::pow43_table(),
+        small: small_powers(),
+        runs: &runs,
+        at: 0,
+        run: runs[0],
+    };
+    let nz = decode_into(main, bit_pos, part2_3_end, header, gi, &mut sink);
+    // The reorder interleaves the windows, so a band that is only partly coded still
+    // reaches its own end.
+    let last = runs[..count].iter().find(|r| nz <= r.end);
+    (nz, last.map_or(nz, |r| r.top).max(nz).min(GRANULE_LINES))
+}
+
+/// Where a short block's values go: see [`decode_dequant_short`].
+struct ShortSink<'a> {
+    out: &'a mut [f32; GRANULE_LINES],
+    pow: &'static [f64],
+    small: &'static [f64; 32],
+    runs: &'a [Run; Run::MOST],
+    /// The run of the last line written, which only ever moves up, and its number.
+    at: usize,
+    run: Run,
+}
+
+impl ShortSink<'_> {
+    /// Where line `i` goes, and its scale.
+    #[inline]
+    fn place(&mut self, i: usize) -> (usize, f64) {
+        while i >= self.run.end {
+            self.at += 1;
+            let Some(&run) = self.runs.get(self.at) else {
+                return (GRANULE_LINES, 0.0);
+            };
+            self.run = run;
+        }
+        let Run {
+            step, less, scale, ..
+        } = self.run;
+        ((i * step).wrapping_sub(less), scale)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)] // the output precision, as in `dequant`
+    fn set(&mut self, i: usize, x: f64) {
+        let (to, scale) = self.place(i);
+        if let Some(line) = self.out.get_mut(to) {
+            *line = (x * scale) as f32;
+        }
+    }
+}
+
+impl LineSink for ShortSink<'_> {
+    #[inline]
+    fn put(&mut self, i: usize, v: i32) {
+        let x = f64::from(v.signum()) * self.pow[v.unsigned_abs() as usize];
+        self.set(i, x);
+    }
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn put_pair(&mut self, i: usize, e: u16) {
+        let (to, scale) = self.place(i);
+        let [x, y] = pair_powers(self.small, e);
+        if i + 2 > self.run.end {
+            self.set(i, x);
+            self.set(i + 1, y);
+            return;
+        }
+        let next = to + self.run.step;
+        if next < GRANULE_LINES && to < GRANULE_LINES {
+            self.out[to] = (x * scale) as f32;
+            self.out[next] = (y * scale) as f32;
+        }
+    }
+    fn clear4(&mut self, i: usize) {
+        self.at = 0;
+        self.run = self.runs[0];
+        for i in i..i + 4 {
+            self.set(i, 0.0);
+        }
+    }
+    /// They are zero already.
+    fn zero(&mut self, _: usize, _: usize) {}
+}
+
+/// The decode body shared by the sinks; returns the rzero count.
 #[inline]
 fn decode_into<S: LineSink>(
     main: &[u8],
@@ -615,12 +773,8 @@ fn decode_into<S: LineSink>(
         }
         let e = quad[r.peek(QUAD_BITS) as usize & ((1 << QUAD_BITS) - 1)];
         r.consume(u32::from(e & 0xF));
-        let e = i32::from(e);
         // Four 2-bit two's-complement values above the 4-bit length.
-        out.put_unit(i, (e << 26) >> 30);
-        out.put_unit(i + 1, (e << 24) >> 30);
-        out.put_unit(i + 2, (e << 22) >> 30);
-        out.put_unit(i + 3, (e << 20) >> 30);
+        out.put_quad(i, e);
         i += 4;
     }
     // The straddling-quad rule of the reference (see `decode_reference`).
@@ -800,11 +954,13 @@ fn decode_pairs<S: LineSink>(
         }
         let e = lut[r.peek(fast.bits) as usize & mask];
         let len = u32::from(e & 31);
-        let (x, y) = if e & E_CODE == 0 && len != 0 {
+        if e & E_CODE == 0 && len != 0 {
             r.consume(len);
-            let e = i32::from(e);
-            ((e << 22) >> 27, (e << 17) >> 27)
-        } else if len != 0 {
+            out.put_pair(*i, e);
+            *i += 2;
+            continue;
+        }
+        let (x, y) = if len != 0 {
             r.consume(len);
             if r.avail < PAIR_ESCAPE_BITS {
                 r.refill();
@@ -986,6 +1142,7 @@ pub fn decode_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header::MpegVersion;
 
     /// Build a main-data buffer from a list of (value, bit-length) tokens.
     fn pack(tokens: &[(u32, u32)]) -> Vec<u8> {
@@ -1254,6 +1411,75 @@ mod tests {
     /// by `requantize::apply`, as f32 bit patterns, with the same rzero count
     /// and cursor -- every long-window block type (mixed flag too), all gains,
     /// scalefactors, preflag and `scalefac_scale`, at every sample rate.
+    /// Short and mixed blocks at every rate, over random bits: the values, the rzero
+    /// count and the untouched top against decoding and requantizing in turn.
+    #[test]
+    #[cfg_attr(miri, ignore = "randomised sweep: too slow to interpret under Miri")]
+    #[allow(clippy::cast_possible_truncation)] // `rnd(n)` is below `n`
+    fn fused_short_blocks_match_two_pass() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let rates = [
+            (44100, MpegVersion::V1),
+            (48000, MpegVersion::V1),
+            (32000, MpegVersion::V1),
+            (22050, MpegVersion::V2),
+            (24000, MpegVersion::V2),
+            (16000, MpegVersion::V2),
+            (11025, MpegVersion::V2_5),
+            (12000, MpegVersion::V2_5),
+            (8000, MpegVersion::V2_5),
+        ];
+        let mut hdr = mono_44k();
+        for trial in 0..20_000u32 {
+            (hdr.sample_rate, hdr.version) = rates[rnd(9) as usize];
+            let gi = GranuleSideInfo {
+                big_values: rnd(320) as u16,
+                global_gain: rnd(256) as u8,
+                table_select: [rnd(32) as u8, rnd(32) as u8, rnd(32) as u8],
+                region0_count: rnd(16) as u8,
+                region1_count: rnd(8) as u8,
+                count1table_select: rnd(2) == 1,
+                window_switching: true,
+                block_type: BlockType::Short,
+                mixed_block: rnd(3) == 0,
+                subblock_gain: [rnd(8) as u8, rnd(8) as u8, rnd(8) as u8],
+                preflag: rnd(2) == 1,
+                scalefac_scale: rnd(2) == 1,
+                ..Default::default()
+            };
+            let mut sf = ScaleFactors::default();
+            for v in &mut sf.long {
+                *v = rnd(16) as u8;
+            }
+            for v in sf.short.iter_mut().flatten() {
+                *v = rnd(16) as u8;
+            }
+            let main: Vec<u8> = (0..rnd(600)).map(|_| rnd(256) as u8).collect();
+            let start = rnd(64) as usize;
+            let end = start + rnd(4096) as usize;
+            let (mut p, mut q) = (start, start);
+            let mut out = [0f32; GRANULE_LINES];
+            let (nz, top) = decode_dequant_short(&main, &mut p, end, &hdr, &gi, &sf, &mut out);
+            let (coeffs, want_nz) = decode(&main, &mut q, end, &hdr, &gi);
+            let mut want = [0f32; GRANULE_LINES];
+            let want_top =
+                super::super::requantize::apply_coded(&hdr, &gi, &sf, &coeffs, want_nz, &mut want);
+            assert_eq!((nz, p), (want_nz, q), "trial {trial}");
+            assert!(top <= want_top && want[top..].iter().all(|x| x.to_bits() == 0));
+            assert_eq!(
+                out.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "trial {trial}"
+            );
+        }
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "randomised sweep: too slow to interpret under Miri")]
     // Test-only: `rnd(n)` is below `n`, which fits every target type.
