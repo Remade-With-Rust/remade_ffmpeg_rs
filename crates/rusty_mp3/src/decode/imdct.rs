@@ -1147,7 +1147,7 @@ mod tests {
                     ..Default::default()
                 };
                 let (mut ov_a, mut ov_b) = ([0f32; GRANULE_LINES], [0f32; GRANULE_LINES]);
-                for g in 0..48 {
+                for g in 0..if cfg!(miri) { 4 } else { 48 } {
                     let top = (next() % 33) as usize;
                     let mut lines = [0f32; GRANULE_LINES];
                     for (i, l) in lines.iter_mut().enumerate() {
@@ -1226,7 +1226,7 @@ mod tests {
                     mixed_block: mixed,
                     ..Default::default()
                 };
-                for g in 0..64 {
+                for g in 0..if cfg!(miri) { 4 } else { 64 } {
                     let mut ov_a: [f32; GRANULE_LINES] =
                         std::array::from_fn(|i| hostile(g + 67, i));
                     let mut ov_b = ov_a;
