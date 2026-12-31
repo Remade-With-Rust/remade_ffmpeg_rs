@@ -9,6 +9,12 @@ are in [`docs/history.md`](docs/history.md).
 
 ## [Unreleased]
 
+## [1.9.1](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.9.0...rusty_mp3-v1.9.1) - 2026-12-31
+
+### Other
+
+- *(rusty_mp3)* let the Miri job finish within its hour ([#392](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/pull/392))
+
 ## [1.9.0](https://github.com/Remade-With-Rust/remade_ffmpeg_rs/compare/rusty_mp3-v1.8.1...rusty_mp3-v1.9.0) - 2026-12-30
 
 Faster encoding and decoding with the same output (#391), and an opt-in decoder mode
