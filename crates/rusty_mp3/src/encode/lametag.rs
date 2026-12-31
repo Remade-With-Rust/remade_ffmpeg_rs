@@ -459,7 +459,8 @@ mod tests {
     #[test]
     fn toc_sampling_stays_bounded_on_long_streams() {
         let mut s = TagStats::new(100);
-        for _ in 0..1_000_000 {
+        // Under Miri, enough to fill the bag and halve it a few times over.
+        for _ in 0..if cfg!(miri) { 4_000 } else { 1_000_000 } {
             s.add_frame(&[0u8; 4]);
         }
         assert!(s.bag.len() < NUM_BAGS);

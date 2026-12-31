@@ -1880,6 +1880,7 @@ mod q6_tests {
     fn silence_is_what_the_searches_make_of_it() {
         let mut freq = [0f32; GRANULE_LINES];
         freq[7] = -0.0;
+        let mut case = 0;
         for (version, sample_rate) in [
             (crate::header::MpegVersion::V1, 44_100),
             (crate::header::MpegVersion::V1, 32_000),
@@ -1895,6 +1896,12 @@ mod q6_tests {
                     for off in [-300, -7, 0, 7, 90, 400] {
                         for distance in [None, Some(-20), Some(60)] {
                             for hidden in [1e-9, 1.0] {
+                                // Miri interprets every search, so it takes one case in
+                                // 97: a prime, so that every value above gets its turn.
+                                case += 1;
+                                if cfg!(miri) && case % 97 != 0 {
+                                    continue;
+                                }
                                 let psy = PsyResult {
                                     block_type,
                                     thresholds: [hidden; 22],
