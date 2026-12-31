@@ -1446,7 +1446,7 @@ mod tests {
         };
         let (mut fa0, mut fa1) = ([0f32; 1024], [0f32; 1024]);
         let (mut fb0, mut fb1) = ([0f32; 1024], [0f32; 1024]);
-        for g in 0..40 {
+        for g in 0..if cfg!(miri) { 4 } else { 40 } {
             let mut t = [[0f32; GRANULE_LINES]; 2];
             for (c, tc) in t.iter_mut().enumerate() {
                 for (i, x) in tc.iter_mut().enumerate() {

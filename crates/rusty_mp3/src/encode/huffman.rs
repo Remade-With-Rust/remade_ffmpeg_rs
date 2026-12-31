@@ -1780,7 +1780,7 @@ mod tests {
                 cases.push(c);
             }
         }
-        for _ in 0..3000 {
+        for _ in 0..if cfg!(miri) { 60 } else { 3000 } {
             let mut c = [0i32; GRANULE_LINES];
             let big = rng() as usize % (GRANULE_LINES + 1);
             let tail = (big + rng() as usize % 200).min(GRANULE_LINES);
@@ -1806,7 +1806,7 @@ mod tests {
             st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             st >> 8
         };
-        for _ in 0..2000 {
+        for _ in 0..if cfg!(miri) { 100 } else { 2000 } {
             let mut c = [0i32; GRANULE_LINES];
             let lo = (rng() as usize % 300) & !1;
             let hi = (lo + 4 * (rng() as usize % 70)).min(GRANULE_LINES);
